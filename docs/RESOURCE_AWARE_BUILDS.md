@@ -13,9 +13,8 @@ Use a separate target directory for each worktree. Do not delete shared
 build directories to recover space without checking active users.
 
 This helper is advisory: it samples host memory once, does not enforce
-a cross-process lock, does not account for cgroup memory limits, and
+a cross-process lock, accounts for finite cgroup v2 ancestor limits on the standard Linux mount, and
 cannot guarantee that compiler or linker peaks fit. Do not use it as
-a container admission controller. CI integration requires separate
-cgroup-aware accounting and validation.
+a container admission controller. Legacy cgroup v1 and nonstandard mounts are not supported; the helper refuses unknown layouts. CI integration requires container validation and locking.
 
 Measure elapsed time and peak RSS before changing the policy.

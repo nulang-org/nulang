@@ -10,11 +10,37 @@ def choose_jobs(cpus, available_mib, reserve_mib, per_job_mib, cap):
         return 0
     return max(0, min(cpus, cap, (available_mib - reserve_mib) // per_job_mib))
 
+def cgroup_headroom(root, leaf):
+    """Return tightest finite ancestor headroom in bytes, or None."""
+    if not leaf.is_relative_to(root):
+        raise ValueError("cgroup outside mount")
+    limits = []
+    while True:
+        limit = leaf / "memory.max"
+        if limit.exists():
+            raw = limit.read_text().strip()
+            if raw != "max":
+                limits.append(max(0, int(raw) - int((leaf / "memory.current").read_text())))
+        if leaf == root:
+            break
+        leaf = leaf.parent
+    return min(limits) if limits else None
+
 def available_memory():
     try:
         line = next(x for x in Path("/proc/meminfo").read_text().splitlines()
                     if x.startswith("MemAvailable:"))
-        return int(line.split()[1]) // 1024
+        host = int(line.split()[1]) // 1024
+        groups = Path("/proc/self/cgroup").read_text().splitlines()
+        unified = next((x[3:] for x in groups if x.startswith("0::")), None)
+        if unified is None or any("memory" in x.split(":")[1].split(",") for x in groups):
+            return None
+        root = Path("/sys/fs/cgroup")
+        leaf = root / unified.lstrip("/")
+        if not leaf.is_dir() or not (root / "cgroup.controllers").exists():
+            return None
+        headroom = cgroup_headroom(root, leaf)
+        return host if headroom is None else min(host, headroom // (1024 * 1024))
     except (OSError, StopIteration, ValueError, IndexError):
         return None
 
