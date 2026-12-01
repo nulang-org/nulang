@@ -444,6 +444,17 @@ impl WalBackedTablet {
         self.tablet.read_latest(key)
     }
 
+    /// Check for a live key at or after `start` within an ordered key prefix.
+    pub(crate) fn has_live_key_with_prefix_from(
+        &self,
+        prefix: &[u8],
+        start: &[u8],
+        max_scanned: usize,
+    ) -> Result<bool, TabletError> {
+        self.tablet
+            .has_live_key_with_prefix_from(prefix, start, max_scanned)
+    }
+
     /// Atomically publish a checkpoint without reclaiming the WAL.
     ///
     /// This is a valid crash state and is intentionally public so operators can

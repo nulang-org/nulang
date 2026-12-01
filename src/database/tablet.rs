@@ -688,6 +688,37 @@ impl MemoryTablet {
     pub fn read_latest(&self, key: &[u8]) -> Option<&[u8]> {
         self.read_at(key, self.current_sequence).ok().flatten()
     }
+
+    /// Check for a live key at or after `start` within one ordered key prefix.
+    ///
+    /// The scan counts tombstoned rows too, so adversarial or corrupted history
+    /// cannot make this recovery check traverse an unbounded number of keys.
+    pub(crate) fn has_live_key_with_prefix_from(
+        &self,
+        prefix: &[u8],
+        start: &[u8],
+        max_scanned: usize,
+    ) -> Result<bool, TabletError> {
+        if prefix.is_empty() || !start.starts_with(prefix) {
+            return Err(TabletError::InvalidPrefixScanRange);
+        }
+
+        for (scanned, (key, versions)) in self.rows.range(start.to_vec()..).enumerate() {
+            if !key.starts_with(prefix) {
+                break;
+            }
+            if scanned == max_scanned {
+                return Err(TabletError::PrefixScanLimitExceeded { limit: max_scanned });
+            }
+            if versions
+                .last()
+                .is_some_and(|version| version.value.is_some())
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// Invariant failures detected before a tablet operation reaches storage.
@@ -730,6 +761,10 @@ pub enum TabletError {
     InvalidSnapshotHistory,
     DuplicateTransactionId(TransactionId),
     KeyOutsideTabletRange,
+    InvalidPrefixScanRange,
+    PrefixScanLimitExceeded {
+        limit: usize,
+    },
 }
 
 impl fmt::Display for TabletError {
@@ -793,6 +828,12 @@ impl fmt::Display for TabletError {
             }
             Self::KeyOutsideTabletRange => {
                 f.write_str("tablet mutation key falls outside the owned key range")
+            }
+            Self::InvalidPrefixScanRange => {
+                f.write_str("prefix scan requires a non-empty prefix that contains its start key")
+            }
+            Self::PrefixScanLimitExceeded { limit } => {
+                write!(f, "prefix scan exceeded its {limit}-key bound")
             }
         }
     }
@@ -881,6 +922,88 @@ mod snapshot_binary_lookup_tests {
         assert_eq!(
             visible_version_at(&versions, 3).unwrap().value.as_deref(),
             Some(&b"new"[..])
+        );
+    }
+}
+
+#[cfg(test)]
+mod key_prefix_scan_tests {
+    use super::{KeyRange, MemoryTablet, TabletDescriptor, TabletError, TabletId, TabletMutation};
+
+    fn tablet() -> MemoryTablet {
+        let descriptor = TabletDescriptor::new(
+            TabletId::new(1).unwrap(),
+            KeyRange::new(Vec::new(), None).unwrap(),
+            1,
+        )
+        .unwrap();
+        MemoryTablet::new(descriptor)
+    }
+
+    fn commit(tablet: &mut MemoryTablet, mutation: TabletMutation) {
+        let sequence = tablet.current_sequence();
+        let write = tablet.prepare_write(1, sequence, vec![mutation]).unwrap();
+        tablet.commit(write).unwrap();
+        assert_eq!(tablet.current_sequence(), sequence + 1);
+    }
+
+    #[test]
+    fn prefix_scan_skips_tombstones_and_stops_at_its_bound() {
+        let mut tablet = tablet();
+        let prefix = b"T\\0actor";
+        let first = [prefix.as_slice(), b"\\0\\0\\0\\0\\0\\0\\0\\1"].concat();
+        let second = [prefix.as_slice(), b"\\0\\0\\0\\0\\0\\0\\0\\2"].concat();
+
+        commit(&mut tablet, TabletMutation::Delete { key: first.clone() });
+        assert!(!tablet
+            .has_live_key_with_prefix_from(prefix, prefix, 1)
+            .unwrap());
+
+        commit(
+            &mut tablet,
+            TabletMutation::Put {
+                key: second.clone(),
+                value: b"live".to_vec(),
+            },
+        );
+        assert!(matches!(
+            tablet.has_live_key_with_prefix_from(prefix, prefix, 1),
+            Err(TabletError::PrefixScanLimitExceeded { limit: 1 })
+        ));
+        assert!(tablet
+            .has_live_key_with_prefix_from(prefix, prefix, 2)
+            .unwrap());
+
+        commit(
+            &mut tablet,
+            TabletMutation::Delete {
+                key: second.clone(),
+            },
+        );
+        assert!(!tablet
+            .has_live_key_with_prefix_from(prefix, prefix, 2)
+            .unwrap());
+    }
+
+    #[test]
+    fn prefix_scan_rejects_invalid_start_and_stops_at_next_prefix() {
+        let mut tablet = tablet();
+        let unrelated = b"Uother".to_vec();
+        commit(
+            &mut tablet,
+            TabletMutation::Put {
+                key: unrelated,
+                value: b"live".to_vec(),
+            },
+        );
+        assert!(!tablet
+            .has_live_key_with_prefix_from(b"Tactor", b"Tactor", 1)
+            .unwrap());
+        assert_eq!(
+            tablet
+                .has_live_key_with_prefix_from(b"Tactor", b"Uother", 1)
+                .unwrap_err(),
+            TabletError::InvalidPrefixScanRange
         );
     }
 }
