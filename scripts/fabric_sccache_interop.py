@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Opt-in loopback integration test for real sccache Redis artifacts."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import socket
+import shutil
+from concurrent.futures import ThreadPoolExecutor
+import subprocess
+import tempfile
+import time
+
+def port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fabric", required=True, type=Path)
+    parser.add_argument("--sccache", required=True, type=Path)
+    args = parser.parse_args()
+    fabric, client = args.fabric.resolve(), args.sccache.resolve()
+    with tempfile.TemporaryDirectory(prefix="fabric-sccache-") as directory:
+        root = Path(directory)
+        p, q = port(), port()
+        while p == q:
+            q = port()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SCCACHE_")}
+        env.update(SCCACHE_SERVER_PORT=str(q), SCCACHE_REDIS=f"redis://127.0.0.1:{p}",
+                   SCCACHE_CONF=str(root / "empty.toml"), SCCACHE_DIR=str(root / "local"))
+        (root / "empty.toml").touch()
+        (root / "probe.c").write_text("int answer(void) { return 42; }\n")
+        def run(*argv):
+            return subprocess.run([str(client), *argv], cwd=root, env=env,
+                                  check=True, capture_output=True, text=True, timeout=60).stdout
+        def compile_object():
+            obj = root / "probe.o"
+            obj.unlink(missing_ok=True)
+            run("cc", "-c", "probe.c", "-o", "probe.o")
+            return hashlib.sha256(obj.read_bytes()).hexdigest()
+        def stats(hits, misses):
+            output = run("--show-stats")
+            print(output, flush=True)
+            for name, count in [("Cache hits", hits), ("Cache misses", misses),
+                                ("Cache read errors", 0), ("Cache write errors", 0)]:
+                if not re.search(r"^" + name + r"\s+" + str(count) + r"\s*$", output, re.M):
+                    raise AssertionError(f"unexpected {name}: {output}")
+            if f"redis://127.0.0.1:{p}" not in output:
+                raise AssertionError("not using isolated Redis backend")
+        with (root / "fabric.log").open("w+") as log:
+            server = subprocess.Popen([str(fabric), "--bind", f"127.0.0.1:{p}",
+                "--mode", "memory", "--max-entries", "128", "--max-arena-bytes", "16777216"],
+                stdout=log, stderr=log)
+            try:
+                for _ in range(100):
+                    if server.poll() is not None:
+                        raise RuntimeError("Fabric exited during startup")
+                    try:
+                        with socket.create_connection(("127.0.0.1", p), .1):
+                            break
+                    except OSError:
+                        time.sleep(.05)
+                else:
+                    raise RuntimeError("Fabric startup timed out")
+                cold = compile_object()
+                if compile_object() != cold:
+                    raise AssertionError("warm artifact differs")
+                stats(1, 1)
+                run("--stop-server")
+                if compile_object() != cold:
+                    raise AssertionError("restart artifact differs")
+                stats(1, 0)
+                print("PASS: cold, warm, daemon restart, SHA256", cold)
+                rustc = shutil.which("rustc")
+                if not rustc:
+                    raise RuntimeError("rustc required for Rust qualification")
+                (root / "probe.rs").write_text("pub fn answer() -> u32 { 42 }\n")
+                def rust_object():
+                    artifact = root / "libprobe.rlib"
+                    artifact.unlink(missing_ok=True)
+                    run(rustc, "--crate-name", "probe", "--crate-type", "rlib",
+                        "--emit=link", "probe.rs", "--out-dir", ".")
+                    return hashlib.sha256(artifact.read_bytes()).hexdigest()
+                run("--zero-stats")
+                rust_cold = rust_object()
+                if rust_object() != rust_cold:
+                    raise AssertionError("Rust artifact differs")
+                stats(1, 1)
+                print("PASS: Rust cold and warm, SHA256", rust_cold)
+                for workers in (1, 4, 8, 16):
+                    run("--zero-stats")
+                    def batch(index):
+                        source = root / f"batch_{workers}_{index}.c"
+                        obj = source.with_suffix(".o")
+                        source.write_text(f"int f{index}(void) {{ return {workers * 100 + index}; }}\n")
+                        obj.unlink(missing_ok=True)
+                        run("cc", "-c", source.name, "-o", obj.name)
+                        return hashlib.sha256(obj.read_bytes()).hexdigest()
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        start = time.monotonic()
+                        cold_batch = list(pool.map(batch, range(workers)))
+                        cold_seconds = time.monotonic() - start
+                        start = time.monotonic()
+                        warm_batch = list(pool.map(batch, range(workers)))
+                        warm_seconds = time.monotonic() - start
+                    if cold_batch != warm_batch:
+                        raise AssertionError("concurrent artifact differs")
+                    stats(workers, workers)
+                    print(f"PASS: workers={workers} cold={cold_seconds:.6f}s warm={warm_seconds:.6f}s", flush=True)
+            finally:
+                subprocess.run([str(client), "--stop-server"], env=env, cwd=root,
+                               capture_output=True, timeout=15)
+                server.terminate()
+                server.wait(timeout=15)
+
+if __name__ == "__main__":
+    main()
