@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import socket
 import shutil
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import tempfile
@@ -21,6 +22,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fabric", required=True, type=Path)
     parser.add_argument("--sccache", required=True, type=Path)
+    parser.add_argument("--qualify-outage", action="store_true", help="Require a client with bounded Redis operation deadlines")
     args = parser.parse_args()
     fabric, client = args.fabric.resolve(), args.sccache.resolve()
     with tempfile.TemporaryDirectory(prefix="fabric-sccache-") as directory:
@@ -28,6 +30,9 @@ def main():
         p, q = port(), port()
         while p == q:
             q = port()
+        m = port()
+        while m in (p, q):
+            m = port()
         env = {k: v for k, v in os.environ.items() if not k.startswith("SCCACHE_")}
         env.update(SCCACHE_SERVER_PORT=str(q), SCCACHE_REDIS=f"redis://127.0.0.1:{p}",
                    SCCACHE_CONF=str(root / "empty.toml"), SCCACHE_DIR=str(root / "local"))
@@ -51,9 +56,9 @@ def main():
             if f"redis://127.0.0.1:{p}" not in output:
                 raise AssertionError("not using isolated Redis backend")
         with (root / "fabric.log").open("w+") as log:
-            server = subprocess.Popen([str(fabric), "--bind", f"127.0.0.1:{p}",
-                "--mode", "memory", "--max-entries", "128", "--max-arena-bytes", "16777216"],
-                stdout=log, stderr=log)
+            server_args = [str(fabric), "--bind", f"127.0.0.1:{p}",
+                "--mode", "memory", "--eviction", "s3fifo", "--metrics-bind", f"127.0.0.1:{m}", "--max-entries", "64", "--max-arena-bytes", "16777216"]
+            server = subprocess.Popen(server_args, stdout=log, stderr=log)
             try:
                 for _ in range(100):
                     if server.poll() is not None:
@@ -110,6 +115,55 @@ def main():
                         raise AssertionError("concurrent artifact differs")
                     stats(workers, workers)
                     print(f"PASS: workers={workers} cold={cold_seconds:.6f}s warm={warm_seconds:.6f}s", flush=True)
+                def metric(name):
+                    with urllib.request.urlopen(f"http://127.0.0.1:{m}/metrics", timeout=5) as response:
+                        body = response.read().decode()
+                    match = re.search(r"^fabric_" + name + r" (\d+)$", body, re.M)
+                    if not match:
+                        raise AssertionError(f"missing metric {name}")
+                    return int(match.group(1))
+                before = metric("cache_evictions_total")
+                for index in range(256):
+                    source = root / "pressure.c"
+                    source.write_text(f"int pressure(void) {{ return {index}; }}\n")
+                    run("cc", "-c", source.name, "-o", "pressure.o")
+                evictions = metric("cache_evictions_total") - before
+                entries = metric("cache_entries")
+                if evictions <= 0 or entries > 64:
+                    raise AssertionError(f"invalid saturation: {evictions=} {entries=}")
+                print(f"PASS: saturation {evictions=} {entries=}", flush=True)
+                run("--zero-stats")
+                if compile_object() != cold:
+                    raise AssertionError("artifact differs after pressure")
+                if args.qualify_outage:
+                    server.terminate()
+                    server.wait(timeout=15)
+                    (root / "probe.c").write_text("int answer(void) { return 43; }\n")
+                    start = time.monotonic()
+                    offline = compile_object()
+                    elapsed = time.monotonic() - start
+                    if elapsed > 5:
+                        raise AssertionError(f"fallback exceeded 5 seconds: {elapsed}")
+                    subprocess.run(["cc", "-c", "probe.c", "-o", "direct.o"], cwd=root, check=True, timeout=30)
+                    if offline != hashlib.sha256((root / "direct.o").read_bytes()).hexdigest():
+                        raise AssertionError("offline artifact differs")
+                    print(f"PASS: backend outage compiler fallback {elapsed:.3f}s", flush=True)
+                    server = subprocess.Popen(server_args, stdout=log, stderr=log)
+                    for _ in range(100):
+                        if server.poll() is not None:
+                            raise RuntimeError("Fabric restart failed")
+                        try:
+                            with socket.create_connection(("127.0.0.1", p), .1):
+                                break
+                        except OSError:
+                            time.sleep(.05)
+                    else:
+                        raise RuntimeError("Fabric restart timed out")
+                    run("--zero-stats")
+                    if compile_object() != offline or compile_object() != offline:
+                        raise AssertionError("recovery artifact differs")
+                    stats(1, 1)
+                    print("PASS: automatic backend reconnection", flush=True)
             finally:
                 subprocess.run([str(client), "--stop-server"], env=env, cwd=root,
                                capture_output=True, timeout=15)
