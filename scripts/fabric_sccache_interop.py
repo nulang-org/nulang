@@ -5,8 +5,10 @@ import hashlib
 import os
 from pathlib import Path
 import re
-import socket
 import shutil
+import socket
+import socketserver
+import threading
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 import subprocess
@@ -18,15 +20,63 @@ def port():
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
 
+
+# A refused socket only tests connect failure; this accepts Redis requests and stalls replies.
+class BlackholeRequestHandler(socketserver.BaseRequestHandler):
+    """Keep a Redis operation pending until the client deadline expires."""
+
+    def handle(self):
+        self.request.settimeout(.1)
+        while not self.server.stop_event.is_set():
+            try:
+                data = self.request.recv(65536)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            if not data:
+                return
+            with self.server.received_lock:
+                self.server.received_bytes += len(data)
+
+
+class BlackholeRedisServer(socketserver.ThreadingTCPServer):
+    """Threaded local Redis endpoint that records requests without responding."""
+
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, address):
+        self.stop_event = threading.Event()
+        self.received_lock = threading.Lock()
+        self.received_bytes = 0
+        super().__init__(address, BlackholeRequestHandler)
+
+    def total_received_bytes(self):
+        with self.received_lock:
+            return self.received_bytes
+
+    def stop(self):
+        self.stop_event.set()
+        self.shutdown()
+        self.server_close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fabric", required=True, type=Path)
     parser.add_argument("--sccache", required=True, type=Path)
-    parser.add_argument("--qualify-outage", action="store_true", help="Require a client with bounded Redis operation deadlines")
+    parser.add_argument(
+        "--qualify-outage",
+        action="store_true",
+        help="Exercise fallback against a stalled backend; requires --redis-timeout-ms",
+    )
     parser.add_argument("--redis-timeout-ms", type=int)
     args = parser.parse_args()
     if args.redis_timeout_ms is not None and not 1 <= args.redis_timeout_ms <= 60000:
         parser.error("Redis timeout must be between 1 and 60000 ms")
+    if args.qualify_outage and args.redis_timeout_ms is None:
+        parser.error("--qualify-outage requires --redis-timeout-ms")
     fabric, client = args.fabric.resolve(), args.sccache.resolve()
     with tempfile.TemporaryDirectory(prefix="fabric-sccache-") as directory:
         root = Path(directory)
@@ -43,13 +93,13 @@ def main():
             env["SCCACHE_REDIS_TIMEOUT_MS"] = str(args.redis_timeout_ms)
         (root / "empty.toml").touch()
         (root / "probe.c").write_text("int answer(void) { return 42; }\n")
-        def run(*argv):
+        def run(*argv, timeout=60):
             return subprocess.run([str(client), *argv], cwd=root, env=env,
-                                  check=True, capture_output=True, text=True, timeout=60).stdout
-        def compile_object():
+                                  check=True, capture_output=True, text=True, timeout=timeout).stdout
+        def compile_object(timeout=60):
             obj = root / "probe.o"
             obj.unlink(missing_ok=True)
-            run("cc", "-c", "probe.c", "-o", "probe.o")
+            run("cc", "-c", "probe.c", "-o", "probe.o", timeout=timeout)
             return hashlib.sha256(obj.read_bytes()).hexdigest()
         def stats(hits, misses):
             output = run("--show-stats")
@@ -64,6 +114,8 @@ def main():
             server_args = [str(fabric), "--bind", f"127.0.0.1:{p}",
                 "--mode", "memory", "--eviction", "s3fifo", "--metrics-bind", f"127.0.0.1:{m}", "--max-entries", "64", "--max-arena-bytes", "16777216"]
             server = subprocess.Popen(server_args, stdout=log, stderr=log)
+            blackhole = None
+            blackhole_thread = None
             try:
                 for _ in range(100):
                     if server.poll() is not None:
@@ -141,18 +193,49 @@ def main():
                 if compile_object() != cold:
                     raise AssertionError("artifact differs after pressure")
                 if args.qualify_outage:
+                    run("--zero-stats")
                     server.terminate()
                     server.wait(timeout=15)
+                    server = None
+                    blackhole = BlackholeRedisServer(("127.0.0.1", p))
+                    blackhole_thread = threading.Thread(target=blackhole.serve_forever, daemon=True)
+                    blackhole_thread.start()
+                    for _ in range(100):
+                        try:
+                            with socket.create_connection(("127.0.0.1", p), .1):
+                                break
+                        except OSError:
+                            time.sleep(.05)
+                    else:
+                        raise RuntimeError("stalled Redis endpoint did not start")
+                    before_bytes = blackhole.total_received_bytes()
                     (root / "probe.c").write_text("int answer(void) { return 43; }\n")
+                    fallback_budget = max(5.0, args.redis_timeout_ms / 1000 * 5 + 1)
                     start = time.monotonic()
-                    offline = compile_object()
+                    offline = compile_object(timeout=fallback_budget)
                     elapsed = time.monotonic() - start
-                    if elapsed > 5:
-                        raise AssertionError(f"fallback exceeded 5 seconds: {elapsed}")
+                    received_bytes = blackhole.total_received_bytes() - before_bytes
+                    if received_bytes <= 0:
+                        raise AssertionError("Redis operation did not reach the stalled backend")
+                    if elapsed > fallback_budget:
+                        raise AssertionError(f"fallback exceeded its {fallback_budget:.3f}s bound: {elapsed:.3f}s")
                     subprocess.run(["cc", "-c", "probe.c", "-o", "direct.o"], cwd=root, check=True, timeout=30)
                     if offline != hashlib.sha256((root / "direct.o").read_bytes()).hexdigest():
                         raise AssertionError("offline artifact differs")
-                    print(f"PASS: backend outage compiler fallback {elapsed:.3f}s", flush=True)
+                    outage_stats = run("--show-stats")
+                    print(outage_stats, flush=True)
+                    errors = 0
+                    for name in ("Cache timeouts", "Cache read errors", "Cache write errors"):
+                        match = re.search(r"^" + name + r"\s+(\d+)\s*$", outage_stats, re.M)
+                        if match:
+                            errors += int(match.group(1))
+                    if errors == 0:
+                        raise AssertionError("stalled backend produced no timeout or cache error")
+                    print(f"PASS: stalled backend fallback {elapsed:.3f}s, request_bytes={received_bytes}, errors={errors}", flush=True)
+                    blackhole.stop()
+                    blackhole_thread.join(timeout=5)
+                    blackhole = None
+                    blackhole_thread = None
                     server = subprocess.Popen(server_args, stdout=log, stderr=log)
                     for _ in range(100):
                         if server.poll() is not None:
@@ -170,10 +253,14 @@ def main():
                     stats(1, 1)
                     print("PASS: automatic backend reconnection", flush=True)
             finally:
+                if blackhole is not None:
+                    blackhole.stop()
+                    blackhole_thread.join(timeout=5)
                 subprocess.run([str(client), "--stop-server"], env=env, cwd=root,
                                capture_output=True, timeout=15)
-                server.terminate()
-                server.wait(timeout=15)
+                if server is not None:
+                    server.terminate()
+                    server.wait(timeout=15)
 
 if __name__ == "__main__":
     main()
