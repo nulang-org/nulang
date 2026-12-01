@@ -214,3 +214,69 @@ Shared-host timing is descriptive only, and this does not exercise
 RESP transport, TLS, durable writes, multi-shard concurrency or
 production distributions. Equal-memory-budget comparisons and
 allocation/ghost-history optimization remain separate tasks.
+
+
+## Equal-process-RSS compiler artifact comparison
+
+The follow-up harness uses up to 32 actual Rust incremental `.o` files
+(64 KiB–2 MiB each, at most 32 MiB total) as a fixed payload corpus.
+It fingerprints that corpus, samples cache-operation p50/p95/p99 on every
+call, verifies hot-key contents every 128 reads, and records Linux
+`VmHWM` after corpus load, cache fill, and churn. Run each policy in a fresh process.
+
+    cargo run --locked --no-default-features --release --example fabric_eviction_equal_rss -- noeviction ENTRIES ARENA_BYTES /path/to/incremental
+    cargo run --locked --no-default-features --release --example fabric_eviction_equal_rss -- s3fifo ENTRIES ARENA_BYTES /path/to/incremental
+
+Use the same artifact directory and arena limit for both policies. Tune
+the entry limit per policy until final peak RSS is within 3%, then run
+at least three alternating pairs. Compare hit retention and sampled
+operation latency at that matched process memory. The entry limit is a
+tuning input, not a process memory cap; this harness does not enforce a
+hard RSS ceiling. A different artifact fingerprint invalidates a pair.
+
+This remains a single-threaded in-memory kernel benchmark. The latency
+samples time the cache API call only; they exclude RESP, network,
+serialization and response copying. They do not qualify multi-shard
+throughput, durability, or production workloads. Results must stay
+descriptive and do not justify changing the default policy on their own.
+
+
+### Gertrude run
+
+The optimized harness ran on an AMD Ryzen 7 8745HS (16 logical CPUs,
+Linux 7.0.0-44-generic) with rustc 1.99.1. The cache source was
+84f90a45a (the million-entry qualification candidate); the payloads
+were 32 real incremental object files from the isolated Nulang build
+at 7b9dd43c. The corpus was 7,629,472 bytes with fingerprint
+`3b14469e3b096f46`.
+
+Three alternating process pairs used 2,048 entries and the same
+1,073,741,824-byte arena limit. Each process attempted 4,096 new keys
+after warming 128 hot keys, and sampled every cache API call. In every
+pair, S3-FIFO peak RSS was within 0.05% of no-eviction (the largest
+difference was 304 KiB). Both policies retained all 128 hot keys.
+Raw per-process data: `benchmarks/fabric-eviction-equal-rss-20261201.csv`.
+
+| Median across three runs | S3-FIFO | No eviction |
+|---|---:|---:|
+| Final peak RSS (KiB) | 707,024 | 706,808 |
+| Scan writes admitted | 4,096 | 0 |
+| Scan writes rejected | 0 | 4,096 |
+| Evictions | 4,096 | 0 |
+| Hot-key reads checked | 1,536 | 1,536 |
+| Hot-get p50 / p95 / p99 (ns) | 40 / 350 / 451 | 40 / 381 / 491 |
+| Miss-get p50 / p95 / p99 (ns) | 170 / 361 / 481 | 40 / 110 / 170 |
+| Scan-write p50 / p95 / p99 (ns) | 16,110 / 53,760 / 141,152 | 30 / 50 / 70 |
+
+The scan-write timings have different outcomes: S3-FIFO successfully
+copies and admits each artifact while evicting a resident entry;
+no-eviction quickly rejects every new key. The rejection latency is not
+an equivalent successful-write comparison. The S3-FIFO miss-get tail is
+also higher on this trace and deserves profiling before any default
+policy decision. These are single-threaded in-process measurements on
+one machine, and the payload set repeats 32 object files; they are not
+RESP, end-to-end compiler-cache, or production workload results.
+
+The 256-entry pilot is excluded from the CSV because it produced too
+few latency samples for useful tail percentiles. This run keeps
+no-eviction as the default and leaves S3-FIFO opt-in.
