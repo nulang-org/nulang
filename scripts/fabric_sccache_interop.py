@@ -23,7 +23,10 @@ def main():
     parser.add_argument("--fabric", required=True, type=Path)
     parser.add_argument("--sccache", required=True, type=Path)
     parser.add_argument("--qualify-outage", action="store_true", help="Require a client with bounded Redis operation deadlines")
+    parser.add_argument("--redis-timeout-ms", type=int)
     args = parser.parse_args()
+    if args.redis_timeout_ms is not None and not 1 <= args.redis_timeout_ms <= 60000:
+        parser.error("Redis timeout must be between 1 and 60000 ms")
     fabric, client = args.fabric.resolve(), args.sccache.resolve()
     with tempfile.TemporaryDirectory(prefix="fabric-sccache-") as directory:
         root = Path(directory)
@@ -36,6 +39,8 @@ def main():
         env = {k: v for k, v in os.environ.items() if not k.startswith("SCCACHE_")}
         env.update(SCCACHE_SERVER_PORT=str(q), SCCACHE_REDIS=f"redis://127.0.0.1:{p}",
                    SCCACHE_CONF=str(root / "empty.toml"), SCCACHE_DIR=str(root / "local"))
+        if args.redis_timeout_ms is not None:
+            env["SCCACHE_REDIS_TIMEOUT_MS"] = str(args.redis_timeout_ms)
         (root / "empty.toml").touch()
         (root / "probe.c").write_text("int answer(void) { return 42; }\n")
         def run(*argv):
