@@ -607,6 +607,57 @@ fn actor_history_audit_rejects_sparse_orphan_beyond_tail() {
 }
 
 #[test]
+fn actor_history_audit_rejects_sparse_orphan_without_tail() {
+    let path = temp_wal("history_audit_sparse_orphan_without_tail");
+    cleanup(&path);
+    {
+        let mut journal = NuDbTransitionJournal::open(&path).unwrap();
+        journal.commit_transition(transition(903, 1, 1)).unwrap();
+        journal.commit_transition(transition(903, 2, 1)).unwrap();
+        journal.commit_transition(transition(903, 3, 1)).unwrap();
+    }
+    mutate_raw_tablet(
+        &path,
+        TabletMutation::Delete {
+            key: raw_transition_key(903, 1),
+        },
+    );
+    mutate_raw_tablet(
+        &path,
+        TabletMutation::Delete {
+            key: raw_transition_key(903, 2),
+        },
+    );
+    mutate_raw_tablet(
+        &path,
+        TabletMutation::Delete {
+            key: raw_tail_key(903),
+        },
+    );
+
+    let mut journal = NuDbTransitionJournal::open(&path).unwrap();
+    let before = journal.tablet_sequence();
+    assert_eq!(
+        journal.load_tail_position(903).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        journal.verify_actor_history(903).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        journal
+            .commit_transition(transition(903, 1, 1))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(journal.tablet_sequence(), before);
+    drop(journal);
+    cleanup(&path);
+}
+
+#[test]
 fn commit_refuses_to_extend_an_actor_with_missing_middle_history() {
     let path = temp_wal("refuse_extend_incomplete_history");
     cleanup(&path);

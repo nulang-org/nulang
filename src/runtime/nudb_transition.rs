@@ -25,6 +25,7 @@ const TABLET_ID: u64 = 1;
 const TABLET_EPOCH: u64 = 1;
 const TAIL_PREFIX: u8 = b'L';
 const TRANSITION_PREFIX: u8 = b'T';
+const MAX_TRANSITION_PREFIX_AUDIT_KEYS: usize = 100_000;
 
 /// Proof-of-contract storage for atomic durable transitions in one NuDB tablet.
 ///
@@ -177,7 +178,7 @@ impl NuDbTransitionJournal {
             None => {
                 // Every new actor starts at sequence 1. Never reset an actor
                 // whose first transition survived but whose tail disappeared.
-                if self.load_transition(actor_id, 1)?.is_some() {
+                if self.has_live_transition_key_from(actor_id, None)? {
                     return Err(invalid_data("NuDB actor history exists without a tail"));
                 }
             }
@@ -230,11 +231,11 @@ impl NuDbTransitionJournal {
                 "NuDB actor history final activation epoch disagrees with tail",
             ));
         }
-        // A rewritten or stale tail must not suppress an already committed
-        // next transition. This also catches orphaned next records before
-        // a future actor admission would attempt to reuse that sequence.
+        // A rewritten or stale tail must not suppress any surviving
+        // transition beyond it, including one after a missing intermediate
+        // record. Start at the next key in the actor's ordered keyspace.
         if let Some(next_sequence) = tail.sequence.checked_add(1) {
-            if self.load_transition(actor_id, next_sequence)?.is_some() {
+            if self.has_live_transition_key_from(actor_id, Some(next_sequence))? {
                 return Err(invalid_data("NuDB actor transition exists beyond its tail"));
             }
         }
@@ -243,6 +244,20 @@ impl NuDbTransitionJournal {
             activation_epoch: tail.activation_epoch,
             sequence: tail.sequence,
         }))
+    }
+
+    fn has_live_transition_key_from(
+        &self,
+        actor_id: u64,
+        sequence: Option<u64>,
+    ) -> io::Result<bool> {
+        let prefix = transition_prefix(actor_id);
+        let start = sequence
+            .map(|sequence| transition_key(actor_id, sequence))
+            .unwrap_or_else(|| prefix.clone());
+        self.tablet
+            .has_live_key_with_prefix_from(&prefix, &start, MAX_TRANSITION_PREFIX_AUDIT_KEYS)
+            .map_err(invalid_data)
     }
 
     pub fn load_transition(
@@ -371,10 +386,15 @@ fn tail_key(actor_id: u64) -> Vec<u8> {
     key
 }
 
-fn transition_key(actor_id: u64, sequence: u64) -> Vec<u8> {
-    let mut key = Vec::with_capacity(17);
+fn transition_prefix(actor_id: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(9);
     key.push(TRANSITION_PREFIX);
     key.extend_from_slice(&actor_id.to_be_bytes());
+    key
+}
+
+fn transition_key(actor_id: u64, sequence: u64) -> Vec<u8> {
+    let mut key = transition_prefix(actor_id);
     key.extend_from_slice(&sequence.to_be_bytes());
     key
 }
