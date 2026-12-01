@@ -140,6 +140,89 @@ fn s3fifo_cli_reuses_matching_arena_blocks_and_preserves_unrelated_keys() {
     request(address, b"*2\r\n$3\r\nGET\r\n$1\r\nb\r\n", &reply);
 }
 
+fn pressure_set(key: &str) -> Vec<u8> {
+    let mut wire = format!("*3\r\n$3\r\nSET\r\n${}\r\n{key}\r\n$64\r\n", key.len()).into_bytes();
+    wire.extend([b'x'; 64]);
+    wire.extend(b"\r\n");
+    wire
+}
+
+fn pressure_get(key: &str) -> Vec<u8> {
+    format!("*2\r\n$3\r\nGET\r\n${}\r\n{key}\r\n", key.len()).into_bytes()
+}
+
+fn pressure_value() -> Vec<u8> {
+    let mut reply = b"$64\r\n".to_vec();
+    reply.extend([b'x'; 64]);
+    reply.extend(b"\r\n");
+    reply
+}
+
+#[test]
+fn reconnect_churn_rejects_arena_pressure_without_losing_admitted_state() {
+    let address = port();
+    let _server = Server::start(address, &["--max-entries", "8", "--max-arena-bytes", "64"]);
+    request(address, &pressure_set("keeper"), b"+OK\r\n");
+    for i in 0..512 {
+        let key = format!("n{i:04}");
+        request(
+            address,
+            &pressure_set(&key),
+            b"-OOM cache admission limit exceeded\r\n",
+        );
+        request(address, &pressure_get("keeper"), &pressure_value());
+        request(address, &pressure_get(&key), b"$-1\r\n");
+    }
+    request(address, b"*2\r\n$3\r\nDEL\r\n$6\r\nkeeper\r\n", b":1\r\n");
+    request(address, &pressure_set("new"), b"+OK\r\n");
+    request(address, &pressure_get("new"), &pressure_value());
+}
+
+#[test]
+fn reconnect_churn_with_s3fifo_reuses_bounded_arena() {
+    let address = port();
+    let metrics = port();
+    assert_ne!(address, metrics);
+    let _server = Server::start(
+        address,
+        &[
+            "--eviction",
+            "s3fifo",
+            "--max-entries",
+            "8",
+            "--max-arena-bytes",
+            "64",
+            "--metrics-bind",
+            &metrics.to_string(),
+        ],
+    );
+    for i in 0..1024 {
+        let key = format!("n{i:04}");
+        request(address, &pressure_set(&key), b"+OK\r\n");
+        request(address, &pressure_get(&key), &pressure_value());
+        if i > 0 {
+            request(
+                address,
+                &pressure_get(&format!("n{:04}", i - 1)),
+                b"$-1\r\n",
+            );
+        }
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let response = metrics_request(metrics, "/metrics");
+        if response.contains("fabric_connections_active 0\n")
+            && response.contains("fabric_connection_budget_used_bytes 0\n")
+            && response.contains("fabric_cache_entries 1\n")
+            && response.contains("fabric_cache_arena_reserved_bytes 64\n")
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{response}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 #[test]
 fn memory_mode_does_not_recover_after_process_kill() {
     let address = port();

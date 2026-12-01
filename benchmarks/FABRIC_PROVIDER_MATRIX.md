@@ -78,3 +78,26 @@ completed all eight cases (one round, two clients, 128 commands/client,
 2,048 measured replies). This was a smoke check on shared Gertrude,
 not a comparison against Fabric or a performance conclusion.
 Other engines have not yet been exercised through this matrix.
+
+## Resource-matched container follow-up (2026-12-01)
+
+All five engines ran in rootless Podman with observed affinity CPUs 0,1, memory.max 2147483648 and memory.swap.max 0 during a separate preflight of each exact recipe. The Python client was pinned to CPUs 2,3. cpuset controller was unavailable, so taskset inheritance was used and the actual process affinity was verified. Resource limits were not independently sampled on every trial. Internal engine threading and cache limits differ; this remains a short shared-host, two-client, memory-only comparison.
+
+Five balanced rounds, 1024 commands per client, 409,600 timed validated replies. Median operations per second:
+
+| Workload | Pipeline | Fabric | Redis | Valkey | Dragonfly | Garnet |
+|---|---:|---:|---:|---:|---:|---:|
+| get | 1 | 93,512 | 89,609 | 84,829 | 53,625 | 77,723 |
+| get | 32 | 1,728,239 | 1,660,517 | 1,449,507 | 549,676 | 1,052,499 |
+| set | 1 | 87,230 | 89,184 | 92,553 | 54,177 | 72,629 |
+| set | 32 | 2,084,343 | 1,577,726 | 1,577,811 | 999,069 | 1,140,709 |
+| ttl-get | 1 | 101,059 | 119,283 | 104,669 | 56,998 | 93,547 |
+| ttl-get | 32 | 2,175,070 | 1,803,103 | 1,886,346 | 1,062,720 | 1,066,140 |
+| ttl-set | 1 | 104,086 | 115,566 | 123,040 | 58,808 | 93,911 |
+| ttl-set | 32 | 1,674,281 | 1,297,951 | 1,217,400 | 804,361 | 879,576 |
+
+Fabric container: scratch image built locally with the exact previously qualified release executable (SHA-256 638290149e217769d17d7c636703f5e0e489d0feb52539e0314f41c95e91dd76) and Gertrude loader/libc/libm/libgcc_s. Image ID 0269948a89d9cb7fd932a2ed7bdadc0eff3e37a2d61e66bf79608addb99dff44. Competitor images unchanged from the preceding five-engine run; full pinned recipes are included in the raw report.
+
+The 90-second sync soak separately validated 437,248 commands, 68 checkpoints, 109,312 expirations and SIGKILL recovery; zero active connections and connection-buffer charge before crash. Two additional process regressions exercise 512 rejected writes with preservation of admitted state and 1024 S3-FIFO replacements, each using reconnects. All 18 standalone process tests passed against the same release executable; separate test driver compiled with cached Rust 1.99.1 dependencies, not the canonical Cargo suite.
+
+The default locked Cargo test attempt timed out while compiling after 150 seconds. Fresh RustSec audit found RUSTSEC-2026-0620 (issue #2894); no advisory waiver. This is candidate evidence, not authorization to merge or deploy.
