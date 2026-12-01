@@ -15,7 +15,6 @@ const MIN_ARTIFACT_BYTES: u64 = 64 * 1024;
 const MAX_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CORPUS_FILES: usize = 32;
 const MAX_CORPUS_BYTES: usize = 32 * 1024 * 1024;
-const SAMPLE_EVERY: u64 = 1;
 const VERIFY_EVERY: u64 = 128;
 
 struct Artifact {
@@ -169,13 +168,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for id in 0..entries as u64 {
         let key = key_for(id);
         let payload = &artifacts[id as usize % artifacts.len()].bytes;
-        let start = (id % SAMPLE_EVERY == 0).then(Instant::now);
+        let start = Instant::now();
         cache
             .set_bytes(&key, payload, None, 0)
             .unwrap_or_else(|error| panic!("fill admission failed: {error:?}"));
-        if let Some(start) = start {
-            fill_samples.observe(start.elapsed());
-        }
+        fill_samples.observe(start.elapsed());
     }
     let fill_seconds = fill.elapsed().as_secs_f64();
     let after_fill = rss_hwm_kib().unwrap_or_default();
@@ -198,13 +195,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for _ in 0..2 {
             for id in 0..hot as u64 {
                 let key = key_for(id);
-                let sampled = hot_reads % SAMPLE_EVERY == 0;
                 let exact = hot_reads % VERIFY_EVERY == 0;
-                let start = sampled.then(Instant::now);
+                let start = Instant::now();
                 let value = cache.get(&key, 0);
-                if let Some(start) = start {
-                    get_samples.observe(start.elapsed());
-                }
+                get_samples.observe(start.elapsed());
                 assert!(verify_payload(
                     value,
                     &artifacts[id as usize % artifacts.len()].bytes,
@@ -217,15 +211,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for offset in 0..(entries / 2) as u64 {
             let id = entries as u64 + round * (entries / 2) as u64 + offset;
             let key = key_for(id);
-            let miss_start = (attempted % SAMPLE_EVERY == 0).then(Instant::now);
+            let miss_start = Instant::now();
             assert!(cache.get(&key, 0).is_none());
-            if let Some(start) = miss_start {
-                miss_samples.observe(start.elapsed());
-            }
+            miss_samples.observe(miss_start.elapsed());
             let payload = &artifacts[id as usize % artifacts.len()].bytes;
             let evictions_before = cache.stats().evictions;
             let entries_before = cache.len();
-            let write_start = (attempted % SAMPLE_EVERY == 0).then(Instant::now);
+            let write_start = Instant::now();
             match cache.set_bytes(&key, payload, None, 0) {
                 Ok(()) => admitted += 1,
                 Err(error) => {
@@ -239,9 +231,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     assert!(!cache.exists(&key, 0));
                 }
             }
-            if let Some(start) = write_start {
-                write_samples.observe(start.elapsed());
-            }
+            write_samples.observe(write_start.elapsed());
             attempted += 1;
         }
 
@@ -265,6 +255,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(hot_reads, 12 * hot as u64);
     assert_eq!(final_memory.entries, entries);
     assert!(final_memory.arena_reserved_bytes <= arena_bytes);
+
+    // This benchmark intentionally times every operation in the measured loops.
+    // The final hot-read verification loop in each round is not timed.
+    assert_eq!(fill_samples.nanos.len(), entries);
+    assert_eq!(get_samples.nanos.len(), 8 * hot);
+    assert_eq!(miss_samples.nanos.len() as u64, attempted);
+    assert_eq!(write_samples.nanos.len() as u64, attempted);
 
     let (fill_p50, fill_p95, fill_p99) = fill_samples.percentiles();
     let (get_p50, get_p95, get_p99) = get_samples.percentiles();
