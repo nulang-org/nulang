@@ -1,0 +1,12 @@
+:root { color-scheme: light dark; font: 100%/1.5 system-ui, sans-serif; }
+body { margin: 0; }
+header { border-bottom: 1px solid currentColor; padding: 1rem; }
+main { max-width: 60rem; margin: auto; padding: 1rem; }
+.notice { border: 1px solid currentColor; padding: .75rem; border-radius: .375rem; }
+.table-scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; text-align: left; }
+caption { text-align: left; padding: .5rem; }
+th, td { padding: .75rem; border-bottom: 1px solid currentColor; }
+dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: 1rem; }
+dt { font-weight: 600; } dd { margin: .25rem 0; overflow-wrap: anywhere; }
+a:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
