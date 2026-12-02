@@ -3,6 +3,7 @@ import importlib.util
 import io
 from pathlib import Path
 import stat
+import sys
 import tempfile
 import unittest
 
@@ -47,6 +48,15 @@ class VmContract(unittest.TestCase):
         self.assertFalse(mod.marker_seen(marker, marker))
         self.assertTrue(mod.marker_seen("boot\n" + marker + "\r\n", marker))
 
+
+    def test_explicit_guest_failure_takes_precedence_over_pass(self):
+        marker = "FABRIC_VM_PASS abc write cross"
+        payload = "FABRIC_VM_FAIL contradictory evidence\n" + marker + "\n"
+        # Both lines arrive in a single write, as can happen in one polling interval.
+        script = "import os, time; os.write(1, " + repr(payload.encode()) + "); time.sleep(30)"
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RuntimeError, "guest did not reach"):
+                mod.boot_and_cut([sys.executable, "-c", script], Path(tmp) / "serial.log", marker, 5)
 
     def test_ext4_recovery_flag_requires_valid_superblock(self):
         with tempfile.TemporaryDirectory() as tmp:

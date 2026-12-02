@@ -189,6 +189,10 @@ def boot_and_cut(command, log, marker, timeout):
                 if log.stat().st_size > 2 * 1024 * 1024:
                     raise RuntimeError("guest log limit exceeded")
                 content = log.read_text(errors="replace")
+                # Contradictory evidence must fail closed even if both markers
+                # arrive during the same polling interval.
+                if "FABRIC_VM_FAIL " in content:
+                    break
                 if marker_seen(content, marker):
                     if marker.endswith(" write fault") and not marker_seen(content, "FABRIC_VM_BLOCK_ERROR_CONFIRMED"):
                         raise RuntimeError("guest did not confirm block error")
@@ -197,7 +201,7 @@ def boot_and_cut(command, log, marker, timeout):
                     if proc.returncode != -9:
                         raise RuntimeError("VM did not terminate by SIGKILL")
                     return time.monotonic() - start
-                if "FABRIC_VM_FAIL " in content or proc.poll() is not None:
+                if proc.poll() is not None:
                     break
                 time.sleep(.02)
             raise RuntimeError(f"guest did not reach {marker}:\n{log.read_text(errors='replace')[-6000:]}")
