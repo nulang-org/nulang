@@ -1,0 +1,51 @@
+// Experimental, presentation-only resource components. No Cloud dependency,
+// implicit authorization, routing, client runtime, or raw HTML conversion.
+import stdlib::web::html
+import stdlib::web::types
+
+pub fn resource_shell(heading: String, navigation: Html, notice: Html, content: Html) -> Html {
+    document(head([
+        title(heading),
+        el("meta", [("name", text("viewport")), ("content", text("width=device-width, initial-scale=1"))], []),
+        el("link", [("rel", text("stylesheet")), ("href", text("/style.css"))], [])
+    ]), body([
+        el("header", [], [el("nav", [("aria-label", text("Main navigation"))], [navigation])]),
+        el("main", [("class", text("syn-root syn-semantic resource-shell")), ("data-syn-theme", text("studio"))], [notice, el("h1", [], [text(heading)]), content])
+    ]))
+}
+
+pub fn resource_column(label: String) -> Html {
+    el("th", [("scope", text("col"))], [text(label)])
+}
+
+pub fn resource_table(caption: String, columns: [Html], rows: [Html]) -> Html {
+    el("div", [("class", text("table-scroll"))], [el("table", [], [
+        el("caption", [], [text(caption)]),
+        el("thead", [], [el("tr", [], columns)]),
+        el("tbody", [], rows)
+    ])])
+}
+
+pub fn resource_list_page(heading: String, navigation: Html, notice: Html, table: Html) -> Html {
+    resource_shell(heading, navigation, notice, table)
+}
+
+pub fn resource_detail_page(heading: String, navigation: Html, notice: Html, content: [Html]) -> Html {
+    resource_shell(heading, navigation, notice, el("section", [], content))
+}
+
+pub fn resource_property(label: String, value: Html) -> Html {
+    el("div", [], [el("dt", [], [text(label)]), el("dd", [], [value])])
+}
+
+pub fn resource_property_list(properties: [Html]) -> Html {
+    el("dl", [], properties)
+}
+
+pub fn resource_event(instant: String, label: String, description: String) -> Html {
+    el("li", [], [el("time", [("datetime", text(instant))], [text(label)]), text(" "), text(description)])
+}
+
+pub fn resource_timeline(label: String, events: [Html]) -> Html {
+    el("ol", [("aria-label", text(label)), ("class", text("resource-timeline"))], events)
+}

@@ -10,3 +10,6 @@ th, td { padding: .75rem; border-bottom: 1px solid currentColor; }
 dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: 1rem; }
 dt { font-weight: 600; } dd { margin: .25rem 0; overflow-wrap: anywhere; }
 a:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+.resource-timeline { padding-inline-start: 1.5rem; }
+.resource-timeline li { padding: .5rem 0; }
+.resource-timeline time { font-variant-numeric: tabular-nums; font-weight: 600; }
