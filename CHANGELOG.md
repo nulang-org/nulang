@@ -1,4 +1,7 @@
 # Nulang Changelog
+### Fabric VM qualification fail-closed evidence — 2026-12-02
+- Reject contradictory guest failure and success markers in a single polling interval; add real subprocess regression coverage. No runtime or dependency changes.
+
 ### Fabric guest-kernel durability qualification — 2026-11-27
 - **Add disposable QEMU/ext4 guest power-cut and block-device error qualification**, checking acknowledged data, expiration, checkpoint recovery, fail-stop on device I/O failure, and successful post-recovery mutation. No host device access, production runtime changes or new dependencies.
 
