@@ -699,6 +699,18 @@ impl MemoryTablet {
         start: &[u8],
         max_scanned: usize,
     ) -> Result<bool, TabletError> {
+        self.has_matching_live_key_with_prefix_from(prefix, start, max_scanned, |_| true)
+    }
+
+    /// Find a matching live key within a bounded prefix scan.
+    /// Count all visited rows, including tombstones and non-matching live keys.
+    pub(crate) fn has_matching_live_key_with_prefix_from(
+        &self,
+        prefix: &[u8],
+        start: &[u8],
+        max_scanned: usize,
+        matches_key: impl Fn(&[u8]) -> bool,
+    ) -> Result<bool, TabletError> {
         if prefix.is_empty() || !start.starts_with(prefix) {
             return Err(TabletError::InvalidPrefixScanRange);
         }
@@ -713,6 +725,7 @@ impl MemoryTablet {
             if versions
                 .last()
                 .is_some_and(|version| version.value.is_some())
+                && matches_key(key)
             {
                 return Ok(true);
             }

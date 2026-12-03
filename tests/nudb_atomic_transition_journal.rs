@@ -808,3 +808,118 @@ fn atomic_transition_process_kill_fixture() {
         std::thread::park();
     }
 }
+
+#[test]
+fn actor_history_audit_rejects_live_zero_sequence_key() {
+    let path = temp_wal("history_zero_key");
+    cleanup(&path);
+    {
+        let mut journal = NuDbTransitionJournal::open(&path).unwrap();
+        journal.commit_transition(transition(904, 1, 1)).unwrap();
+    }
+    mutate_raw_tablet(
+        &path,
+        TabletMutation::Put {
+            key: raw_transition_key(904, 0),
+            value: b"invalid reserved sequence".to_vec(),
+        },
+    );
+    let mut journal = NuDbTransitionJournal::open(&path).unwrap();
+    let before = journal.tablet_sequence();
+    assert_eq!(
+        journal.verify_actor_history(904).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        journal
+            .commit_transition(transition(904, 2, 1))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(journal.tablet_sequence(), before);
+    drop(journal);
+    cleanup(&path);
+}
+
+#[test]
+fn actor_history_audit_rejects_live_malformed_interleaved_key() {
+    let path = temp_wal("history_malformed_key");
+    cleanup(&path);
+    {
+        let mut journal = NuDbTransitionJournal::open(&path).unwrap();
+        journal.commit_transition(transition(905, 1, 1)).unwrap();
+        journal.commit_transition(transition(905, 2, 1)).unwrap();
+    }
+    let mut malformed = raw_transition_key(905, 1);
+    malformed.push(0);
+    mutate_raw_tablet(
+        &path,
+        TabletMutation::Put {
+            key: malformed,
+            value: b"invalid key width".to_vec(),
+        },
+    );
+    let mut journal = NuDbTransitionJournal::open(&path).unwrap();
+    let before = journal.tablet_sequence();
+    assert_eq!(
+        journal.verify_actor_history(905).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        journal
+            .commit_transition(transition(905, 3, 1))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(journal.tablet_sequence(), before);
+    drop(journal);
+    cleanup(&path);
+}
+
+#[test]
+fn actor_history_audit_isolates_foreign_keys_and_ignores_tombstoned_invalid_keys() {
+    let path = temp_wal("history_key_isolation");
+    cleanup(&path);
+    {
+        let mut journal = NuDbTransitionJournal::open(&path).unwrap();
+        journal.commit_transition(transition(906, 1, 1)).unwrap();
+        journal.commit_transition(transition(907, 1, 1)).unwrap();
+    }
+    let mut malformed = raw_transition_key(906, 1);
+    malformed.push(0);
+    mutate_raw_tablet(
+        &path,
+        TabletMutation::Put {
+            key: malformed.clone(),
+            value: b"tombstoned malformed key".to_vec(),
+        },
+    );
+    mutate_raw_tablet(&path, TabletMutation::Delete { key: malformed });
+    mutate_raw_tablet(
+        &path,
+        TabletMutation::Put {
+            key: raw_transition_key(907, 0),
+            value: b"foreign invalid record".to_vec(),
+        },
+    );
+    let mut journal = NuDbTransitionJournal::open(&path).unwrap();
+    assert_eq!(
+        journal.verify_actor_history(906).unwrap().unwrap().sequence,
+        1
+    );
+    assert_eq!(
+        journal
+            .commit_transition(transition(906, 2, 1))
+            .unwrap()
+            .sequence,
+        2
+    );
+    assert_eq!(
+        journal.verify_actor_history(907).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    drop(journal);
+    cleanup(&path);
+}
