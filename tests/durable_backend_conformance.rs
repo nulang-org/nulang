@@ -394,3 +394,78 @@ fn libsql_missing_tail_receipt_does_not_acknowledge_retry() {
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(feature = "sqlite")]
+fn assert_corrupt_tail_rejects_historical_retry(mutation: &str) {
+    use nulang::runtime::LibsqlStore;
+    let dir = fixture_dir("libsql-corrupt-tail");
+    let path = dir.join("state.sqlite");
+    {
+        let mut store = Store(LibsqlStore::new(&path).unwrap());
+        exercise(&mut store);
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let db = libsql::Builder::new_local(path.to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        db.connect().unwrap().execute(mutation, ()).await.unwrap();
+    });
+    let mut store = Store(LibsqlStore::new(&path).unwrap());
+    let historical = store.commit(transition(41, 1, 4));
+    assert_eq!(historical.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        store.commit(transition(41, 3, 5)).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_tail(&store, 42, 1, 1);
+    assert_eq!(
+        store
+            .0
+            .query(
+                "SELECT COUNT(*) FROM durable_outbox WHERE actor_id = 41",
+                &[]
+            )
+            .unwrap(),
+        vec!["[2]"]
+    );
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn libsql_historical_retry_rejects_missing_current_receipt() {
+    assert_corrupt_tail_rejects_historical_retry(
+        "DELETE FROM durable_transitions WHERE actor_id = 41 AND sequence = 2",
+    );
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn libsql_historical_retry_rejects_mismatched_current_digest() {
+    assert_corrupt_tail_rejects_historical_retry("UPDATE durable_transitions SET digest = lower(hex(zeroblob(32))) WHERE actor_id = 41 AND sequence = 2");
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn libsql_historical_retry_rejects_mismatched_current_epoch() {
+    assert_corrupt_tail_rejects_historical_retry(
+        "UPDATE durable_transitions SET activation_epoch = 4 WHERE actor_id = 41 AND sequence = 2",
+    );
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn libsql_historical_retry_rejects_mismatched_current_predecessor() {
+    assert_corrupt_tail_rejects_historical_retry("UPDATE durable_transitions SET expected_previous_sequence = 0 WHERE actor_id = 41 AND sequence = 2");
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn libsql_historical_retry_rejects_malformed_current_digest() {
+    assert_corrupt_tail_rejects_historical_retry(
+        "UPDATE durable_tails SET digest = 'invalid' WHERE actor_id = 41",
+    );
+}
