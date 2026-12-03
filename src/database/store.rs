@@ -422,6 +422,17 @@ impl WalBackedTablet {
         self.tablet.read_at(key, snapshot)
     }
 
+    #[cfg(unix)]
+    pub(crate) fn journal_transaction_receipt(
+        &self,
+        id: TransactionId,
+    ) -> Result<Option<TransactionReceipt>, TabletError> {
+        if self.recovery_required || self.wal.is_poisoned() {
+            return Err(TabletError::RecoveryRequired);
+        }
+        Ok(self.tablet.transaction_receipt(id))
+    }
+
     // Journal reads must fail closed on ambiguous WAL I/O, rather than
     // returning an older in-memory view as though it were authoritative.
     #[cfg(unix)]

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::database::managed_storage::ManagedTablet;
 use crate::database::sst_manifest::{CompactionStats, ManifestStore};
-use crate::database::tablet::{TabletMutation, TransactionId};
+use crate::database::tablet::{transaction_digest, TabletMutation, TransactionId};
 use crate::durable_effect_persistence::DurableEffectPersistenceRecord;
 
 use super::{
@@ -309,6 +309,37 @@ impl ManagedNuDbTransitionJournal {
                 if transition.actor_id != actor_id || transition.sequence != sequence {
                     return Err(invalid_data("NuDB transition key and envelope disagree"));
                 }
+                // Use original envelope bytes, not a reserialization of
+                // unordered state maps. Reconstruct the exact original tail
+                // mutation even when this is an older actor transition.
+                let digest = transition.digest().map_err(invalid_data)?;
+                let tail = serde_json::to_vec(&TailEnvelope {
+                    activation_epoch: transition.activation_epoch,
+                    sequence,
+                    digest,
+                })
+                .map_err(invalid_data)?;
+                let id = transition_id(actor_id, sequence);
+                let receipt = self
+                    .tablet
+                    .journal_transaction_receipt(id)
+                    .map_err(invalid_data)?
+                    .ok_or_else(|| invalid_data("missing managed transition storage receipt"))?;
+                if receipt.id() != id
+                    || receipt.sequence() == 0
+                    || receipt.sequence() > self.tablet.current_sequence()
+                    || receipt.digest()
+                        != transaction_digest(&transition_mutations(
+                            actor_id,
+                            sequence,
+                            bytes.to_vec(),
+                            tail,
+                        ))
+                {
+                    return Err(invalid_data(
+                        "managed transition storage receipt disagrees with envelope",
+                    ));
+                }
                 Ok(transition)
             })
             .transpose()
@@ -382,22 +413,15 @@ impl ManagedNuDbTransitionJournal {
         };
         let tail_bytes = serde_json::to_vec(&tail).map_err(invalid_data)?;
         let before = self.tablet.current_sequence();
-        let mut identity = [0u8; 16];
-        identity[..8].copy_from_slice(&transition.actor_id.to_be_bytes());
-        identity[8..].copy_from_slice(&transition.sequence.to_be_bytes());
-        let result = self.tablet.commit_idempotent(
-            TransactionId::new(identity),
-            vec![
-                TabletMutation::Put {
-                    key: transition_key(transition.actor_id, transition.sequence),
-                    value: envelope,
-                },
-                TabletMutation::Put {
-                    key: tail_key(transition.actor_id),
-                    value: tail_bytes,
-                },
-            ],
+        let id = transition_id(transition.actor_id, transition.sequence);
+        let mutations = transition_mutations(
+            transition.actor_id,
+            transition.sequence,
+            envelope,
+            tail_bytes,
         );
+        let expected_receipt_digest = transaction_digest(&mutations);
+        let result = self.tablet.commit_idempotent(id, mutations);
         // An ambiguous failure or an old transaction ID without its actor
         // record is never a successful acknowledgement. Require reopen.
         let receipt = match result {
@@ -407,7 +431,9 @@ impl ManagedNuDbTransitionJournal {
                 return Err(io::Error::other(error.to_string()));
             }
         };
-        if before.checked_add(1) != Some(receipt.sequence())
+        if receipt.id() != id
+            || receipt.digest() != expected_receipt_digest
+            || before.checked_add(1) != Some(receipt.sequence())
             || self.tablet.current_sequence() != receipt.sequence()
         {
             self.fenced = true;
@@ -444,6 +470,31 @@ impl ManagedNuDbTransitionJournal {
     }
 }
 
+fn transition_id(actor_id: u64, sequence: u64) -> TransactionId {
+    let mut identity = [0u8; 16];
+    identity[..8].copy_from_slice(&actor_id.to_be_bytes());
+    identity[8..].copy_from_slice(&sequence.to_be_bytes());
+    TransactionId::new(identity)
+}
+
+fn transition_mutations(
+    actor_id: u64,
+    sequence: u64,
+    envelope: Vec<u8>,
+    tail: Vec<u8>,
+) -> Vec<TabletMutation> {
+    vec![
+        TabletMutation::Put {
+            key: transition_key(actor_id, sequence),
+            value: envelope,
+        },
+        TabletMutation::Put {
+            key: tail_key(actor_id),
+            value: tail,
+        },
+    ]
+}
+
 fn tail_key(actor_id: u64) -> Vec<u8> {
     let mut key = Vec::with_capacity(9);
     key.push(TAIL_PREFIX);
@@ -466,4 +517,147 @@ fn transition_key(actor_id: u64, sequence: u64) -> Vec<u8> {
 
 fn invalid_data(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}
+
+#[cfg(test)]
+mod storage_receipt_binding_tests {
+    use super::*;
+    use crate::database::{
+        generation_registry::GenerationRegistry,
+        store::WalBackedTablet,
+        tablet::{KeyRange, TabletDescriptor, TabletId},
+    };
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    fn transition() -> DurableTransition {
+        DurableTransition {
+            version: crate::runtime::DURABLE_TRANSITION_VERSION,
+            actor_id: 41,
+            activation_epoch: 1,
+            sequence: 1,
+            expected_previous_sequence: 0,
+            command: None,
+            snapshot: None,
+            workflow_events: vec![],
+            domain_events: vec![],
+            durable_effects: vec![],
+            outbox: vec![],
+        }
+    }
+    fn seed(mode: u8) -> (PathBuf, ManagedNuDbTransitionJournal) {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "managed-receipt-binding-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        for name in ["old", "registry"] {
+            fs::create_dir(root.join(name)).unwrap();
+        }
+        let desc = TabletDescriptor::new(
+            TabletId::new(1).unwrap(),
+            KeyRange::new(vec![], None).unwrap(),
+            1,
+        )
+        .unwrap();
+        let mut raw = WalBackedTablet::open(desc, root.join("data.wal")).unwrap();
+        let tx = transition();
+        let digest = tx.digest().unwrap();
+        let mut id = [0; 16];
+        id[..8].copy_from_slice(&41u64.to_be_bytes());
+        id[8..].copy_from_slice(&1u64.to_be_bytes());
+        let mutations = vec![
+            TabletMutation::Put {
+                key: transition_key(41, 1),
+                value: TransitionEnvelope::encode(&tx, digest).unwrap(),
+            },
+            TabletMutation::Put {
+                key: tail_key(41),
+                value: serde_json::to_vec(&TailEnvelope {
+                    activation_epoch: 1,
+                    sequence: 1,
+                    digest,
+                })
+                .unwrap(),
+            },
+        ];
+        match mode {
+            0 => {
+                raw.commit_idempotent(TransactionId::new([9; 16]), mutations)
+                    .unwrap();
+            }
+            1 => {
+                raw.commit_idempotent(TransactionId::new(id), vec![])
+                    .unwrap();
+                raw.commit_idempotent(TransactionId::new([9; 16]), mutations)
+                    .unwrap();
+            }
+            2 => {
+                let mut wrong = mutations;
+                wrong.reverse();
+                raw.commit_idempotent(TransactionId::new(id), wrong)
+                    .unwrap();
+            }
+            3 => {
+                raw.commit_idempotent(TransactionId::new(id), mutations)
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let mut old = ManifestStore::create(root.join("old"), 1, 1).unwrap();
+        raw.flush_sst_shadow(&mut old, 64).unwrap();
+        raw.seal_sst_recovery(&mut old).unwrap();
+        raw.reclaim_to_sealed_sst(&old).unwrap();
+        let registry = GenerationRegistry::create(root.join("registry"), 1, 1).unwrap();
+        let journal = ManagedNuDbTransitionJournal::from_managed(
+            ManagedTablet::adopt(raw, registry, old).unwrap(),
+        )
+        .unwrap();
+        (root, journal)
+    }
+    fn reject(mode: u8) {
+        let (_, mut journal) = seed(mode);
+        let before = journal.tablet_sequence();
+        assert_eq!(
+            journal.verify_actor_history(41).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            journal.commit_transition(transition()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(journal.tablet_sequence(), before);
+        assert!(journal.verify_actor_history(42).unwrap().is_none());
+    }
+    #[test]
+    fn missing_storage_receipt_rejects_valid_envelope() {
+        reject(0);
+    }
+    #[test]
+    fn unrelated_storage_receipt_rejects_valid_envelope() {
+        reject(1);
+    }
+    #[test]
+    fn reordered_storage_mutations_reject_valid_envelope() {
+        reject(2);
+    }
+    #[test]
+    fn exact_storage_receipt_accepts_valid_envelope() {
+        let (_, mut journal) = seed(3);
+        let before = journal.tablet_sequence();
+        assert_eq!(
+            journal.verify_actor_history(41).unwrap().unwrap().sequence,
+            1
+        );
+        assert_eq!(
+            journal.commit_transition(transition()).unwrap().digest,
+            transition().digest().unwrap()
+        );
+        assert_eq!(journal.tablet_sequence(), before);
+    }
 }
