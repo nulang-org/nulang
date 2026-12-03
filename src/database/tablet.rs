@@ -764,6 +764,43 @@ impl MemoryTablet {
         }))
     }
 
+    /// Search only latest live keys in one fully owned prefix. Every visited
+    /// row, including tombstones and nonmatches, consumes the scan budget.
+    /// An incomplete negative result is an error, never a false negative.
+    pub(crate) fn has_matching_live_key_with_prefix_from(
+        &self,
+        prefix: &[u8],
+        start: &[u8],
+        max_scanned: usize,
+        matches_key: impl Fn(&[u8]) -> bool,
+    ) -> Result<bool, TabletError> {
+        let range = self.descriptor.range();
+        if prefix.is_empty()
+            || !start.starts_with(prefix)
+            || !range.contains(prefix)
+            || !range.contains(start)
+            || range.end().is_some_and(|end| end.starts_with(prefix))
+        {
+            return Err(TabletError::InvalidPrefixScanRange);
+        }
+        for (scanned, (key, versions)) in self.rows.range(start.to_vec()..).enumerate() {
+            if !key.starts_with(prefix) {
+                break;
+            }
+            if scanned == max_scanned {
+                return Err(TabletError::PrefixScanLimitExceeded { limit: max_scanned });
+            }
+            if versions
+                .last()
+                .is_some_and(|version| version.value.is_some())
+                && matches_key(key)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Read the newest committed value. Out-of-range keys route as absent;
     /// callers that need a routing error can use `read_at`.
     pub fn read_latest(&self, key: &[u8]) -> Option<&[u8]> {
@@ -821,6 +858,10 @@ pub enum TabletError {
         oldest_pinned: u64,
     },
     RecoveryRequired,
+    InvalidPrefixScanRange,
+    PrefixScanLimitExceeded {
+        limit: usize,
+    },
     InvalidSnapshotHistory,
     OptimisticConflict {
         key: Vec<u8>,
@@ -896,6 +937,8 @@ impl fmt::Display for TabletError {
             Self::SnapshotPinned { requested, oldest_pinned } => write!(f,
                 "retention floor {requested} exceeds active snapshot {oldest_pinned}"),
             Self::RecoveryRequired => f.write_str("tablet recovery required before further snapshot reads or writes"),
+            Self::InvalidPrefixScanRange => f.write_str("prefix scan must be nonempty and fully owned by the tablet"),
+            Self::PrefixScanLimitExceeded { limit } => write!(f, "prefix scan exhausted its {limit} row budget"),
             Self::OptimisticConflict { key, snapshot, committed } => write!(f, "point key {key:?} changed at sequence {committed} after snapshot {snapshot}"),
             Self::TooManyOptimisticReadKeys { requested, limit } => write!(f, "optimistic read set contains {requested} keys; limit is {limit}"),
             Self::InvalidReceiptHistory => f.write_str("invalid transaction receipt history"),

@@ -422,6 +422,20 @@ impl WalBackedTablet {
         self.tablet.read_at(key, snapshot)
     }
 
+    pub(crate) fn has_matching_live_key_with_prefix_from(
+        &self,
+        prefix: &[u8],
+        start: &[u8],
+        max_scanned: usize,
+        matches_key: impl Fn(&[u8]) -> bool,
+    ) -> Result<bool, TabletError> {
+        if self.recovery_required || self.wal.is_poisoned() {
+            return Err(TabletError::RecoveryRequired);
+        }
+        self.tablet
+            .has_matching_live_key_with_prefix_from(prefix, start, max_scanned, matches_key)
+    }
+
     /// Latest committed in-memory value; unaffected by history pruning.
     pub fn read_latest(&self, key: &[u8]) -> Option<&[u8]> {
         self.tablet.read_latest(key)
