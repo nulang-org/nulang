@@ -12,6 +12,12 @@
     },
     "conversation": {
       "$ref": "#/$defs/conversation"
+    },
+    "task_attempt": {
+      "$ref": "#/$defs/task_attempt"
+    },
+    "task_lease": {
+      "$ref": "#/$defs/task_lease"
     }
   },
   "$defs": {
@@ -233,6 +239,173 @@
           "format": "date-time"
         }
       }
+    },
+    "task_attempt": {
+      "type": "object",
+      "required": [
+        "id",
+        "task_id",
+        "worker_id",
+        "lease_epoch",
+        "status",
+        "created_at",
+        "updated_at"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "task_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "worker_id": {
+          "type": "string"
+        },
+        "lease_epoch": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "status": {
+          "enum": [
+            "assigned",
+            "preparing",
+            "running",
+            "awaiting_approval",
+            "blocked",
+            "verifying",
+            "succeeded",
+            "failed",
+            "cancelled",
+            "fenced"
+          ]
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "execution": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/task_attempt_execution"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "task_lease": {
+      "type": "object",
+      "required": [
+        "task_id",
+        "attempt_id",
+        "worker_id",
+        "epoch"
+      ],
+      "properties": {
+        "task_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "attempt_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "worker_id": {
+          "type": "string"
+        },
+        "epoch": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "task_attempt_execution": {
+      "type": "object",
+      "required": [
+        "attempt_number",
+        "session_id",
+        "agent_id",
+        "workspace_id",
+        "base_revision",
+        "evidence_ids"
+      ],
+      "properties": {
+        "attempt_number": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "session_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string"
+        },
+        "workspace_lease_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "base_revision": {
+          "type": "string"
+        },
+        "change_set_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "evidence_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "failure": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "started_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "heartbeat_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "completed_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        }
+      },
+      "additionalProperties": false
     }
   }
 }
