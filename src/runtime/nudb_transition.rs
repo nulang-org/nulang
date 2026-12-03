@@ -231,13 +231,29 @@ impl NuDbTransitionJournal {
                 "NuDB actor history final activation epoch disagrees with tail",
             ));
         }
-        // A rewritten or stale tail must not suppress any surviving
-        // transition beyond it, including one after a missing intermediate
-        // record. Start at the next key in the actor's ordered keyspace.
-        if let Some(next_sequence) = tail.sequence.checked_add(1) {
-            if self.has_live_transition_key_from(actor_id, Some(next_sequence))? {
-                return Err(invalid_data("NuDB actor transition exists beyond its tail"));
-            }
+        // Audit the entire ordered keyspace, not just the suffix after the
+        // tail: a reserved zero sequence or malformed key can sort between
+        // valid records and must not be silently ignored. Permit the expected
+        // live history plus bounded extra rows (including tombstones).
+        let prefix = transition_prefix(actor_id);
+        let max_scanned = usize::try_from(tail.sequence)
+            .ok()
+            .and_then(|count| count.checked_add(MAX_TRANSITION_PREFIX_AUDIT_KEYS))
+            .ok_or_else(|| invalid_data("NuDB actor history scan bound overflow"))?;
+        let invalid_key = self
+            .tablet
+            .has_matching_live_key_with_prefix_from(&prefix, &prefix, max_scanned, |key| {
+                let Ok(sequence_bytes) = <[u8; 8]>::try_from(&key[prefix.len()..]) else {
+                    return true;
+                };
+                let sequence = u64::from_be_bytes(sequence_bytes);
+                sequence == 0 || sequence > tail.sequence
+            })
+            .map_err(invalid_data)?;
+        if invalid_key {
+            return Err(invalid_data(
+                "NuDB actor transition key is outside the acknowledged history",
+            ));
         }
 
         Ok(Some(DurableTailPosition {

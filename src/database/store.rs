@@ -455,6 +455,18 @@ impl WalBackedTablet {
             .has_live_key_with_prefix_from(prefix, start, max_scanned)
     }
 
+    /// Find a matching live key within an ordered, bounded prefix scan.
+    pub(crate) fn has_matching_live_key_with_prefix_from(
+        &self,
+        prefix: &[u8],
+        start: &[u8],
+        max_scanned: usize,
+        matches_key: impl Fn(&[u8]) -> bool,
+    ) -> Result<bool, TabletError> {
+        self.tablet
+            .has_matching_live_key_with_prefix_from(prefix, start, max_scanned, matches_key)
+    }
+
     /// Atomically publish a checkpoint without reclaiming the WAL.
     ///
     /// This is a valid crash state and is intentionally public so operators can
