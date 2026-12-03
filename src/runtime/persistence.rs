@@ -638,6 +638,10 @@ pub trait PersistenceStore: Send + Sync {
     ///
     /// Backends must return `Unsupported` until they can guarantee that all
     /// Nulang-owned records in the transition commit together.
+    /// Exact retries of retained atomic receipts return the original receipt
+    /// without writing, even after a later activation. Conflicting identities
+    /// are rejected; missing historical receipts are never inferred from
+    /// legacy state. A stale epoch cannot admit a new transition.
     fn commit_transition(&mut self, _transition: DurableTransition) -> io::Result<DurableCommit> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -905,20 +909,65 @@ impl PersistenceStore for MemoryStore {
         let digest = transition.digest()?;
 
         if let Some(tail) = self.durable_tails.get(&transition.actor_id).copied() {
-            if transition.activation_epoch == tail.activation_epoch
-                && transition.sequence == tail.sequence
+            // Verify the current receipt before acknowledging an older record
+            // or admitting a successor. A valid historical receipt alone is
+            // not evidence that the current durable tail is intact.
+            let current = self
+                .committed_transitions(transition.actor_id)
+                .last()
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "missing current atomic durable transition",
+                    )
+                })?;
+            if current.actor_id != transition.actor_id
+                || current.sequence != tail.sequence
+                || current.activation_epoch != tail.activation_epoch
+                || current.digest()? != tail.digest
             {
-                if digest == tail.digest {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "current durable receipt disagrees with tail",
+                ));
+            }
+            // An exact historical receipt is an acknowledgement, not a new
+            // write from an old activation. Never manufacture receipts for
+            // legacy sequences that have no atomic record.
+            if transition.sequence <= tail.sequence {
+                let history = self.committed_transitions(transition.actor_id);
+                let index = history
+                    .binary_search_by_key(&transition.sequence, |record| record.sequence)
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "missing historical atomic durable transition",
+                        )
+                    })?;
+                let stored = &history[index];
+                let stored_digest = stored.digest()?;
+                if stored.activation_epoch > tail.activation_epoch
+                    || (stored.sequence == tail.sequence
+                        && (stored.activation_epoch != tail.activation_epoch
+                            || stored_digest != tail.digest))
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "durable transition receipt disagrees with tail",
+                    ));
+                }
+                if stored.activation_epoch == transition.activation_epoch && stored_digest == digest
+                {
                     return Ok(DurableCommit {
                         actor_id: transition.actor_id,
-                        activation_epoch: tail.activation_epoch,
-                        sequence: tail.sequence,
+                        activation_epoch: stored.activation_epoch,
+                        sequence: stored.sequence,
                         digest,
                     });
                 }
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
-                    "conflicting durable transition already committed at this epoch/sequence",
+                    "conflicting durable transition already committed at this sequence",
                 ));
             }
             if transition.activation_epoch < tail.activation_epoch {
@@ -1969,14 +2018,95 @@ impl PersistenceStore for LibsqlStore {
             };
 
             if let Some((epoch, sequence, stored_digest)) = &current_tail {
-                if transition.activation_epoch == *epoch && transition.sequence == *sequence {
-                    if stored_digest == &digest_hex {
+                // Read the current immutable receipt inside the same write
+                // transaction, even when the requested retry is older.
+                // Never acknowledge or extend a tail lacking its receipt.
+                let current_receipt = {
+                    let mut rows = tx.query(
+                        "SELECT activation_epoch, expected_previous_sequence, digest
+                         FROM durable_transitions WHERE actor_id = ?1 AND sequence = ?2",
+                        libsql::params![transition.actor_id as i64, *sequence as i64],
+                    ).await.map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+                    match rows.next().await
+                        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))? {
+                        Some(row) => {
+                            let receipt_epoch: i64 = row.get(0)
+                                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                            let predecessor: i64 = row.get(1)
+                                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                            let receipt_digest: String = row.get(2)
+                                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                            Some((receipt_epoch as u64, predecessor as u64, receipt_digest))
+                        }
+                        None => None,
+                    }
+                };
+                let valid_current_receipt = current_receipt.as_ref().is_some_and(
+                    |(receipt_epoch, predecessor, receipt_digest)| {
+                        *epoch != 0 && *receipt_epoch == *epoch
+                            && sequence.checked_sub(1) == Some(*predecessor)
+                            && receipt_digest == stored_digest
+                            && receipt_digest.len() == 64
+                            && receipt_digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    },
+                );
+                if !valid_current_receipt {
+                    let _ = tx.rollback().await;
+                    return Err(io::Error::new(io::ErrorKind::InvalidData,
+                        "current durable transition receipt disagrees with tail"));
+                }
+                // The existing immutable receipt table is written in the same
+                // transaction as the tail and all transition components.
+                // Exact historical acknowledgements never mutate the store.
+                if transition.sequence <= *sequence {
+                    let receipt = if transition.sequence == *sequence {
+                        current_receipt
+                    } else {
+                        let mut rows = tx
+                            .query(
+                                "SELECT activation_epoch, expected_previous_sequence, digest
+                                 FROM durable_transitions WHERE actor_id = ?1 AND sequence = ?2",
+                                libsql::params![transition.actor_id as i64, transition.sequence as i64],
+                            )
+                            .await
+                            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+                        match rows.next().await
+                            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))? {
+                            Some(row) => {
+                                let receipt_epoch: i64 = row.get(0)
+                                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                                let predecessor: i64 = row.get(1)
+                                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                                let receipt_digest: String = row.get(2)
+                                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                                Some((receipt_epoch as u64, predecessor as u64, receipt_digest))
+                            }
+                            None => None,
+                        }
+                    };
+                    let Some((receipt_epoch, predecessor, receipt_digest)) = receipt else {
+                        let _ = tx.rollback().await;
+                        return Err(io::Error::new(io::ErrorKind::InvalidData,
+                            "missing historical atomic durable transition"));
+                    };
+                    if receipt_epoch == 0 || receipt_epoch > *epoch
+                        || predecessor != transition.expected_previous_sequence
+                        || receipt_digest.len() != 64
+                        || !receipt_digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                        || (transition.sequence == *sequence
+                            && (receipt_epoch != *epoch || &receipt_digest != stored_digest))
+                    {
+                        let _ = tx.rollback().await;
+                        return Err(io::Error::new(io::ErrorKind::InvalidData,
+                            "durable transition receipt disagrees with tail or sequence"));
+                    }
+                    if receipt_epoch == transition.activation_epoch && receipt_digest == digest_hex {
                         tx.commit()
                             .await
                             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
                         return Ok(DurableCommit {
                             actor_id: transition.actor_id,
-                            activation_epoch: transition.activation_epoch,
+                            activation_epoch: receipt_epoch,
                             sequence: transition.sequence,
                             digest,
                         });
@@ -1984,7 +2114,7 @@ impl PersistenceStore for LibsqlStore {
                     let _ = tx.rollback().await;
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
-                        "conflicting durable transition already committed at this epoch/sequence",
+                        "conflicting durable transition already committed at this sequence",
                     ));
                 }
                 if transition.activation_epoch < *epoch {
