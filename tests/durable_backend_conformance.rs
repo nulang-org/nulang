@@ -224,24 +224,173 @@ fn libsql_common_atomic_transition_contract_reopens() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[test]
-fn historical_retry_contract_difference_is_explicit() {
-    let dir = fixture_dir("history");
-    let mut nudb = NuDbTransitionJournal::open(dir.join("state.wal")).unwrap();
-    let mut memory = Store(MemoryStore::new());
-    exercise(&mut nudb);
-    exercise(&mut memory);
+// Historical retries acknowledge only a previously committed exact identity.
+// They do not authorize a new transition from a fenced activation.
+fn assert_historical_retry(backend: &mut impl Backend) {
     let historical = transition(41, 1, 4);
+    let digest = historical.digest().unwrap();
+    let receipt = backend.commit(historical.clone()).unwrap();
     assert_eq!(
-        nudb.commit(historical.clone()).unwrap().digest,
-        historical.digest().unwrap()
+        receipt,
+        DurableCommit {
+            actor_id: 41,
+            sequence: 1,
+            activation_epoch: 4,
+            digest,
+        }
+    );
+    let mut conflict = historical;
+    conflict.outbox[0].behavior_id = 99;
+    assert_eq!(
+        backend.commit(conflict).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
     );
     assert_eq!(
-        memory.commit(historical).unwrap_err().kind(),
+        backend.commit(transition(41, 3, 4)).unwrap_err().kind(),
         io::ErrorKind::PermissionDenied
     );
-    assert_tail(&nudb, 41, 2, 5);
-    assert_tail(&memory, 41, 2, 5);
+    assert_tail(backend, 41, 2, 5);
+    assert_tail(backend, 42, 1, 1);
+}
+
+#[test]
+fn memory_historical_retry_is_read_only() {
+    let mut memory = Store(MemoryStore::new());
+    exercise(&mut memory);
+    assert_historical_retry(&mut memory);
+    assert_eq!(memory.0.committed_transitions(41).len(), 2);
+}
+
+#[test]
+fn nudb_historical_retry_is_read_only_after_reopen() {
+    let dir = fixture_dir("history");
+    let path = dir.join("state.wal");
+    {
+        let mut nudb = NuDbTransitionJournal::open(&path).unwrap();
+        exercise(&mut nudb);
+        nudb.checkpoint().unwrap();
+    }
+    let mut nudb = NuDbTransitionJournal::open(&path).unwrap();
+    let before = nudb.tablet_sequence();
+    assert_historical_retry(&mut nudb);
+    assert_eq!(nudb.tablet_sequence(), before);
     drop(nudb);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn libsql_historical_retry_is_read_only_after_reopen() {
+    use nulang::runtime::LibsqlStore;
+    let dir = fixture_dir("libsql-history");
+    let path = dir.join("state.sqlite");
+    {
+        let mut store = Store(LibsqlStore::new(&path).unwrap());
+        exercise(&mut store);
+    }
+    let mut store = Store(LibsqlStore::new(&path).unwrap());
+    assert_historical_retry(&mut store);
+    for table in ["durable_transitions", "durable_outbox"] {
+        assert_eq!(
+            store
+                .0
+                .query(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE actor_id = 41"),
+                    &[]
+                )
+                .unwrap(),
+            vec!["[2]"]
+        );
+    }
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn assert_legacy_receipt_is_not_invented<S: PersistenceStore>(store: &mut S) {
+    store
+        .save_snapshot(ActorSnapshot {
+            actor_id: 41,
+            sequence: 5,
+            activation_epoch: 4,
+            ..ActorSnapshot::default()
+        })
+        .unwrap();
+    let committed = store.commit_transition(transition(41, 6, 5)).unwrap();
+    assert_eq!(
+        store
+            .commit_transition(transition(41, 5, 4))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        store.commit_transition(transition(41, 6, 5)).unwrap(),
+        committed
+    );
+    assert_eq!(
+        store
+            .load_durable_tail_position(41)
+            .unwrap()
+            .unwrap()
+            .sequence,
+        6
+    );
+}
+
+#[test]
+fn memory_does_not_invent_legacy_receipt() {
+    assert_legacy_receipt_is_not_invented(&mut MemoryStore::new());
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn libsql_does_not_invent_legacy_receipt() {
+    use nulang::runtime::LibsqlStore;
+    assert_legacy_receipt_is_not_invented(&mut LibsqlStore::in_memory().unwrap());
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn libsql_missing_tail_receipt_does_not_acknowledge_retry() {
+    use nulang::runtime::LibsqlStore;
+    let dir = fixture_dir("libsql-missing-receipt");
+    let path = dir.join("state.sqlite");
+    {
+        let mut store = Store(LibsqlStore::new(&path).unwrap());
+        exercise(&mut store);
+    }
+    // Corrupt only the disposable fixture, using an independent connection.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let db = libsql::Builder::new_local(path.to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "DELETE FROM durable_transitions WHERE actor_id = 41 AND sequence = 2",
+                (),
+            )
+            .await
+            .unwrap();
+    });
+    let mut store = Store(LibsqlStore::new(&path).unwrap());
+    assert_eq!(
+        store.commit(transition(41, 2, 5)).unwrap_err().kind(),
+        io::ErrorKind::InvalidData,
+    );
+    assert_tail(&store, 41, 2, 5);
+    assert_eq!(
+        store
+            .0
+            .query(
+                "SELECT COUNT(*) FROM durable_outbox WHERE actor_id = 41",
+                &[]
+            )
+            .unwrap(),
+        vec!["[2]"]
+    );
+    drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
