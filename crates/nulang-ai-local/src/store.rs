@@ -32,6 +32,10 @@ pub enum StoreError {
     AttemptIdentityConflict(Uuid),
     #[error("workspace lease not found: {0}")]
     WorkspaceLeaseNotFound(Uuid),
+    #[error("workspace lease identity or terminal state conflict: {0}")]
+    WorkspaceLeaseConflict(Uuid),
+    #[error("workspace lease epoch exceeds SQLite integer range: {0}")]
+    WorkspaceLeaseEpochOutOfRange(u64),
 }
 
 pub struct SqliteStore {
@@ -472,28 +476,51 @@ impl SqliteStore {
             .collect()
     }
 
+    /// Store workspace lease history. This does not grant access to a workspace.
+    /// A renewal or ownership change requires a new lease identity.
     pub fn upsert_workspace_lease(&self, lease: &WorkspaceLease) -> Result<(), StoreError> {
+        let epoch = i64::try_from(lease.lease_epoch)
+            .map_err(|_| StoreError::WorkspaceLeaseEpochOutOfRange(lease.lease_epoch))?;
         let conn = Connection::open(&self.path)?;
-        conn.execute(
+        let changed = conn.execute(
             r#"INSERT INTO workspace_leases (
                    id, project_id, workspace_id, holder_attempt_id, lease_epoch, payload, acquired_at
                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                ON CONFLICT(id) DO UPDATE SET
-                   project_id=excluded.project_id,
-                   workspace_id=excluded.workspace_id,
-                   holder_attempt_id=excluded.holder_attempt_id,
-                   lease_epoch=excluded.lease_epoch,
-                   payload=excluded.payload"#,
+                   payload=excluded.payload
+               WHERE workspace_leases.project_id = excluded.project_id
+                 AND workspace_leases.workspace_id = excluded.workspace_id
+                 AND workspace_leases.holder_attempt_id = excluded.holder_attempt_id
+                 AND workspace_leases.lease_epoch = excluded.lease_epoch
+                 AND workspace_leases.acquired_at = excluded.acquired_at
+                 AND (workspace_leases.payload -> '$.id') = (excluded.payload -> '$.id')
+                 AND (workspace_leases.payload -> '$.project_id') = (excluded.payload -> '$.project_id')
+                 AND (workspace_leases.payload -> '$.workspace_id') = (excluded.payload -> '$.workspace_id')
+                 AND (workspace_leases.payload -> '$.holder_attempt_id') = (excluded.payload -> '$.holder_attempt_id')
+                 AND (workspace_leases.payload -> '$.lease_epoch') = (excluded.payload -> '$.lease_epoch')
+                 AND (workspace_leases.payload -> '$.base_revision') = (excluded.payload -> '$.base_revision')
+                 AND (workspace_leases.payload -> '$.acquired_at') = (excluded.payload -> '$.acquired_at')
+                 AND (workspace_leases.payload -> '$.expires_at') IS (excluded.payload -> '$.expires_at')
+                 AND (
+                   workspace_leases.payload = excluded.payload
+                   OR (
+                     json_extract(workspace_leases.payload, '$.status') = 'active'
+                     AND json_extract(excluded.payload, '$.status') IN ('released', 'expired', 'revoked')
+                   )
+                 )"#,
             params![
                 lease.id.to_string(),
                 lease.project_id,
                 lease.workspace_id,
                 lease.holder_attempt_id.to_string(),
-                lease.lease_epoch as i64,
+                epoch,
                 serde_json::to_string(lease)?,
                 lease.acquired_at.to_rfc3339(),
             ],
         )?;
+        if changed != 1 {
+            return Err(StoreError::WorkspaceLeaseConflict(lease.id));
+        }
         Ok(())
     }
 

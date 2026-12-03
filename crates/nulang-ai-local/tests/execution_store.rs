@@ -168,3 +168,38 @@ fn history_upsert_cannot_rebind_a_fenced_attempt() {
     ));
     assert_eq!(store.get_task_attempt(attempt.id).unwrap(), attempt);
 }
+
+#[test]
+fn workspace_lease_history_rejects_rebinding_and_resurrection_after_reopen() {
+    use nulang_ai_core::WorkspaceLeaseStatus;
+    let tmp = std::env::temp_dir().join(format!("nulang-workspace-lease-{}", Uuid::new_v4()));
+    let store = SqliteStore::open(&tmp).unwrap();
+    let lease = WorkspaceLease::new("project", "work", Uuid::new_v4(), "rev", 7, None);
+    store.upsert_workspace_lease(&lease).unwrap();
+    let mut rebound = lease.clone();
+    rebound.holder_attempt_id = Uuid::new_v4();
+    assert!(matches!(
+        store.upsert_workspace_lease(&rebound),
+        Err(StoreError::WorkspaceLeaseConflict(_))
+    ));
+    let mut ended = lease.clone();
+    ended.status = WorkspaceLeaseStatus::Revoked;
+    ended.released_at = Some(Utc::now());
+    store.upsert_workspace_lease(&ended).unwrap();
+    drop(store);
+    let reopened = SqliteStore::open(&tmp).unwrap();
+    assert!(matches!(
+        reopened.upsert_workspace_lease(&lease),
+        Err(StoreError::WorkspaceLeaseConflict(_))
+    ));
+    assert_eq!(reopened.get_workspace_lease(lease.id).unwrap(), ended);
+    let mut overflow =
+        WorkspaceLease::new("project", "work", Uuid::new_v4(), "rev", u64::MAX, None);
+    assert!(matches!(
+        reopened.upsert_workspace_lease(&overflow),
+        Err(StoreError::WorkspaceLeaseEpochOutOfRange(_))
+    ));
+    overflow.lease_epoch = i64::MAX as u64;
+    reopened.upsert_workspace_lease(&overflow).unwrap();
+    assert_eq!(reopened.get_workspace_lease(overflow.id).unwrap(), overflow);
+}

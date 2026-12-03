@@ -44,3 +44,20 @@ and upsert SQL against an isolated in-memory SQLite database. They are not
 a substitute for the native Rust suite, actual bundled SQLite integration,
 actor density, crash recovery, or independent review. No production
 activation is implied.
+
+Workspace lease history also rejects identity rebinding and terminal-state
+resurrection. In this integration candidate, renewal requires a new lease
+identity; the historical record does not grant workspace access. The local
+workspace-lease INTEGER index supports epochs through i64::MAX, and rejects
+larger values rather than silently wrapping them. Task-attempt fencing still
+uses the full u64 range.
+
+Additional bounded SQLite qualification:
+```sh
+python3 -B -m unittest scripts/qualification/nlap_workspace_lease_sql.py
+# Use a private existing evidence directory; the script retains its fixture.
+NLAP_RECOVERY_EVIDENCE_DIR=/path/to/private/evidence python3 -B scripts/qualification/nlap_workspace_lease_recovery.py
+```
+The recovery script commits a terminal record, kills only its own child
+process, then reopens the database and verifies stale/rebound writes fail.
+This does not qualify the Rust executor or distributed lease authority.
