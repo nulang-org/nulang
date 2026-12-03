@@ -168,14 +168,21 @@ def paired_lower_is_better(base: list[float], candidate: list[float]) -> dict[st
         ):
             raise RuntimeError(f"pair {index}: values must be positive and finite")
         improvement = base_value / candidate_value
+        reduction = (1.0 - candidate_value / base_value) * 100.0
+        if not math.isfinite(improvement) or not math.isfinite(reduction):
+            raise RuntimeError(f"pair {index}: non-finite derived comparison")
         improvements.append(improvement)
-        reductions.append((1.0 - candidate_value / base_value) * 100.0)
+        reductions.append(reduction)
 
     lower, upper = _bootstrap_median_ci(improvements)
+    median_improvement = statistics.median(improvements)
+    median_reduction = statistics.median(reductions)
+    if not all(map(math.isfinite, (median_improvement, median_reduction, lower, upper))):
+        raise RuntimeError("non-finite derived aggregate statistics")
     return {
         "pairs": len(improvements),
-        "median_improvement_x": statistics.median(improvements),
-        "median_reduction_pct": statistics.median(reductions),
+        "median_improvement_x": median_improvement,
+        "median_reduction_pct": median_reduction,
         "ci95_lower": lower,
         "ci95_upper": upper,
     }

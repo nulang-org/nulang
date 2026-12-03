@@ -173,6 +173,16 @@ class EvidenceValidationTests(unittest.TestCase):
             {"actor_count": 10000}, 10000, variant="base", mode="construct"
         )
 
+    def test_rejects_overflowing_finite_measurement_ratios(self):
+        for base, candidate in ((1e308, 1e-308), (1e-308, 1e308), (1.0, 1e307)):
+            with self.subTest(base=base, candidate=candidate):
+                with self.assertRaisesRegex(RuntimeError, "non-finite derived"):
+                    actor_density_ab_bench.paired_lower_is_better([base], [candidate])
+
+    def test_rejects_overflowing_aggregate_statistics(self):
+        with self.assertRaisesRegex(RuntimeError, "non-finite derived"):
+            actor_density_ab_bench.paired_lower_is_better([1e308, 1e308], [1.0, 1.0])
+
     def test_rejects_nonfinite_paired_comparison(self):
         with self.assertRaisesRegex(RuntimeError, "values must be positive and finite"):
             actor_density_ab_bench.paired_lower_is_better([100.0], [float("nan")])
