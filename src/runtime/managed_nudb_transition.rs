@@ -256,7 +256,7 @@ impl ManagedNuDbTransitionJournal {
             .ok_or_else(|| invalid_data("NuDB actor history scan bound overflow"))?;
         let invalid_key = self
             .tablet
-            .journal_has_matching_live_key(&prefix, &prefix, max_scanned, |key| {
+            .has_matching_live_key_with_prefix_from(&prefix, &prefix, max_scanned, |key| {
                 let Ok(sequence_bytes) = <[u8; 8]>::try_from(&key[prefix.len()..]) else {
                     return true;
                 };
@@ -286,7 +286,7 @@ impl ManagedNuDbTransitionJournal {
             .map(|sequence| transition_key(actor_id, sequence))
             .unwrap_or_else(|| prefix.clone());
         self.tablet
-            .journal_has_matching_live_key(
+            .has_matching_live_key_with_prefix_from(
                 &prefix,
                 &start,
                 MAX_TRANSITION_PREFIX_AUDIT_KEYS,

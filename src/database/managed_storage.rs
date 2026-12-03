@@ -114,7 +114,10 @@ impl ManagedTablet {
         self.tablet.journal_read_latest(key)
     }
 
-    pub(crate) fn journal_has_matching_live_key(
+    /// Bounded read-only search of live keys in a fully owned prefix at the
+    /// latest committed snapshot. Fenced or poisoned storage fails closed;
+    /// exhausted budgets never report absence. No mutable storage escapes.
+    pub fn has_matching_live_key_with_prefix_from(
         &self,
         prefix: &[u8],
         start: &[u8],
