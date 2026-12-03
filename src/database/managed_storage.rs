@@ -107,6 +107,16 @@ impl ManagedTablet {
         self.tablet.descriptor()
     }
 
+    pub(crate) fn journal_transaction_receipt(
+        &self,
+        id: TransactionId,
+    ) -> Result<Option<TransactionReceipt>, TabletError> {
+        if self.fenced {
+            return Err(TabletError::RecoveryRequired);
+        }
+        self.tablet.journal_transaction_receipt(id)
+    }
+
     pub(crate) fn journal_read_latest(&self, key: &[u8]) -> Result<Option<&[u8]>, TabletError> {
         if self.fenced {
             return Err(TabletError::RecoveryRequired);

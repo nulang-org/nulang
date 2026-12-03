@@ -9046,3 +9046,73 @@ fn confirmed_node_removal_forgets_crdt_receiver_knowledge() {
         "a peer that rejoins after confirmed removal must receive full state"
     );
 }
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn workflow_replay_refuses_corrupt_event_history() {
+    let path = std::env::temp_dir().join(format!(
+        "nulang-workflow-read-{}-{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut rt = Runtime::new();
+    rt.persistence = Box::new(LibsqlStore::new(&path).unwrap());
+    let actor_id = rt
+        .try_spawn_workflow_actor("checked_replay", Box::new(Vec::new), HashMap::new())
+        .unwrap();
+    let activation = workflow::commit_workflow_command(&mut rt, actor_id, 0, vec![]).unwrap();
+    rt.actors
+        .get_mut(&actor_id)
+        .unwrap()
+        .current_workflow_activation = Some(activation);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "INSERT INTO workflow_events (actor_id, sequence, event) VALUES (?1, ?2, 'invalid JSON')",
+        rusqlite::params![actor_id as i64, 100_i64],
+    )
+    .unwrap();
+    assert!(rt
+        .persistence
+        .read_workflow_events_checked(actor_id)
+        .is_err());
+    assert!(rt.append_timer_set(actor_id, "retry", 250).is_err());
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM workflow_events WHERE actor_id = ?1 AND sequence > 100",
+            [actor_id as i64],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(rt.actors[&actor_id].workflow_replay_event_ordinal, 0);
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn workflow_command_refuses_sequence_read_failure() {
+    let path = std::env::temp_dir().join(format!(
+        "nulang-workflow-sequence-{}-{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut rt = Runtime::new();
+    rt.persistence = Box::new(LibsqlStore::new(&path).unwrap());
+    let actor_id = rt
+        .try_spawn_workflow_actor("checked_sequence", Box::new(Vec::new), HashMap::new())
+        .unwrap();
+    workflow::commit_workflow_command(&mut rt, actor_id, 0, vec![]).unwrap();
+    let before = rt.persistence.load_durable_tail_position(actor_id).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("DROP TABLE events", []).unwrap();
+    assert!(workflow::commit_workflow_command(&mut rt, actor_id, 0, vec![]).is_err());
+    assert_eq!(
+        rt.persistence.load_durable_tail_position(actor_id).unwrap(),
+        before
+    );
+}

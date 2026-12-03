@@ -838,6 +838,12 @@ pub trait PersistenceStore: Send + Sync {
     /// Highest sequence number known for the actor.
     fn latest_sequence(&self, actor_id: u64) -> u64;
 
+    /// Fallible sequence admission. Legacy backends retain the compatibility
+    /// default until their read paths can distinguish absence from failure.
+    fn latest_sequence_checked(&self, actor_id: u64) -> io::Result<u64> {
+        Ok(self.latest_sequence(actor_id))
+    }
+
     /// Remove all data for an actor.
     fn clear(&mut self, actor_id: u64) -> io::Result<()>;
 
@@ -2622,75 +2628,43 @@ impl PersistenceStore for LibsqlStore {
     }
 
     fn latest_sequence(&self, actor_id: u64) -> u64 {
+        self.latest_sequence_checked(actor_id)
+            .unwrap_or_else(|error| {
+                warn!(
+                    "nulang-persist: sequence read for actor {} failed: {}",
+                    actor_id, error
+                );
+                0
+            })
+    }
+
+    fn latest_sequence_checked(&self, actor_id: u64) -> io::Result<u64> {
         let conn = self.conn();
         self.rt.block_on(async {
-            let snapshot_seq: Option<i64> = async {
-                let mut rows = conn
-                    .query(
-                        "SELECT sequence FROM snapshots WHERE actor_id = ?1",
-                        libsql::params![actor_id as i64],
-                    )
-                    .await
-                    .ok()?;
-                let row = rows.next().await.ok()??;
-                row.get(0).ok()
-            }
-            .await;
-            let journal_seq: Option<i64> = async {
-                let mut rows = conn
-                    .query(
-                        "SELECT sequence FROM journal WHERE actor_id = ?1 ORDER BY sequence DESC LIMIT 1",
-                        libsql::params![actor_id as i64],
-                    )
-                    .await
-                    .ok()?;
-                let row = rows.next().await.ok()??;
-                row.get(0).ok()
-            }
-            .await;
-            let wf_event_seq: Option<i64> = async {
-                let mut rows = conn
-                    .query(
-                        "SELECT sequence FROM workflow_events WHERE actor_id = ?1 ORDER BY sequence DESC LIMIT 1",
-                        libsql::params![actor_id as i64],
-                    )
-                    .await
-                    .ok()?;
-                let row = rows.next().await.ok()??;
-                row.get(0).ok()
-            }
-            .await;
-            let event_seq: Option<i64> = async {
-                let mut rows = conn
-                    .query(
-                        "SELECT sequence FROM events WHERE actor_id = ?1 ORDER BY sequence DESC LIMIT 1",
-                        libsql::params![actor_id as i64],
-                    )
-                    .await
-                    .ok()?;
-                let row = rows.next().await.ok()??;
-                row.get(0).ok()
-            }
-            .await;
-            let atomic_seq: Option<i64> = async {
-                let mut rows = conn
-                    .query(
-                        "SELECT sequence FROM durable_tails WHERE actor_id = ?1",
-                        libsql::params![actor_id as i64],
-                    )
-                    .await
-                    .ok()?;
-                let row = rows.next().await.ok()??;
-                row.get(0).ok()
-            }
-            .await;
-
-            snapshot_seq
-                .unwrap_or(0)
-                .max(journal_seq.unwrap_or(0))
-                .max(wf_event_seq.unwrap_or(0))
-                .max(event_seq.unwrap_or(0))
-                .max(atomic_seq.unwrap_or(0)) as u64
+            let mut rows = conn
+                .query(
+                    "SELECT COALESCE(MAX(sequence), 0) FROM (
+                    SELECT sequence FROM snapshots WHERE actor_id = ?1
+                    UNION ALL SELECT sequence FROM journal WHERE actor_id = ?1
+                    UNION ALL SELECT sequence FROM workflow_events WHERE actor_id = ?1
+                    UNION ALL SELECT sequence FROM events WHERE actor_id = ?1
+                    UNION ALL SELECT sequence FROM durable_tails WHERE actor_id = ?1
+                )",
+                    libsql::params![actor_id as i64],
+                )
+                .await
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            let row = rows
+                .next()
+                .await
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "missing sequence result")
+                })?;
+            let sequence: i64 = row
+                .get(0)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            u64::try_from(sequence).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
         })
     }
 
