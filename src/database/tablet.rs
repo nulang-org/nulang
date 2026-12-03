@@ -769,6 +769,37 @@ impl MemoryTablet {
     pub fn read_latest(&self, key: &[u8]) -> Option<&[u8]> {
         self.read_at(key, self.current_sequence).ok().flatten()
     }
+    /// Find a matching live key within a bounded prefix scan.
+    /// Count all visited rows, including tombstones and non-matching live keys.
+    #[cfg(unix)]
+    pub(crate) fn has_matching_live_key_with_prefix_from(
+        &self,
+        prefix: &[u8],
+        start: &[u8],
+        max_scanned: usize,
+        matches_key: impl Fn(&[u8]) -> bool,
+    ) -> Result<bool, TabletError> {
+        if prefix.is_empty() || !start.starts_with(prefix) {
+            return Err(TabletError::InvalidPrefixScanRange);
+        }
+
+        for (scanned, (key, versions)) in self.rows.range(start.to_vec()..).enumerate() {
+            if !key.starts_with(prefix) {
+                break;
+            }
+            if scanned == max_scanned {
+                return Err(TabletError::PrefixScanLimitExceeded { limit: max_scanned });
+            }
+            if versions
+                .last()
+                .is_some_and(|version| version.value.is_some())
+                && matches_key(key)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// Invariant failures detected before a tablet operation reaches storage.
@@ -821,6 +852,10 @@ pub enum TabletError {
         oldest_pinned: u64,
     },
     RecoveryRequired,
+    InvalidPrefixScanRange,
+    PrefixScanLimitExceeded {
+        limit: usize,
+    },
     InvalidSnapshotHistory,
     OptimisticConflict {
         key: Vec<u8>,
@@ -895,6 +930,8 @@ impl fmt::Display for TabletError {
                 "retention floor {requested} is below current floor {oldest_retained}"),
             Self::SnapshotPinned { requested, oldest_pinned } => write!(f,
                 "retention floor {requested} exceeds active snapshot {oldest_pinned}"),
+            Self::InvalidPrefixScanRange => f.write_str("invalid bounded prefix scan range"),
+            Self::PrefixScanLimitExceeded { limit } => write!(f, "bounded prefix scan exceeded {limit} visited keys"),
             Self::RecoveryRequired => f.write_str("tablet recovery required before further snapshot reads or writes"),
             Self::OptimisticConflict { key, snapshot, committed } => write!(f, "point key {key:?} changed at sequence {committed} after snapshot {snapshot}"),
             Self::TooManyOptimisticReadKeys { requested, limit } => write!(f, "optimistic read set contains {requested} keys; limit is {limit}"),
@@ -1047,5 +1084,75 @@ mod recovered_snapshot_lookup_tests {
             tablet.read_at(b"key", 3073),
             Err(TabletError::SnapshotAhead { .. })
         ));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod journal_prefix_scan_tests {
+    use super::*;
+
+    #[test]
+    fn prefix_scan_counts_tombstones_and_nonmatching_live_rows() {
+        let descriptor = TabletDescriptor::new(
+            TabletId::new(1).unwrap(),
+            KeyRange::new(vec![], None).unwrap(),
+            1,
+        )
+        .unwrap();
+        let mut tablet = MemoryTablet::new(descriptor);
+        for mutation in [
+            TabletMutation::Put {
+                key: b"T01".to_vec(),
+                value: vec![1],
+            },
+            TabletMutation::Delete {
+                key: b"T01".to_vec(),
+            },
+            TabletMutation::Put {
+                key: b"T02".to_vec(),
+                value: vec![2],
+            },
+            TabletMutation::Put {
+                key: b"T03".to_vec(),
+                value: vec![3],
+            },
+            TabletMutation::Put {
+                key: b"U01".to_vec(),
+                value: vec![4],
+            },
+        ] {
+            let write = tablet
+                .prepare_write(1, tablet.current_sequence(), vec![mutation])
+                .unwrap();
+            tablet.commit(write).unwrap();
+        }
+        assert_eq!(
+            tablet.has_matching_live_key_with_prefix_from(b"T", b"T", 2, |key| key == b"T03"),
+            Err(TabletError::PrefixScanLimitExceeded { limit: 2 })
+        );
+        assert_eq!(
+            tablet.has_matching_live_key_with_prefix_from(b"T", b"T", 3, |key| key == b"T03"),
+            Ok(true)
+        );
+        assert_eq!(
+            tablet.has_matching_live_key_with_prefix_from(b"T", b"T", 3, |_| false),
+            Ok(false)
+        );
+        assert_eq!(
+            tablet.has_matching_live_key_with_prefix_from(b"T", b"T04", 0, |_| true),
+            Ok(false)
+        );
+        assert_eq!(
+            tablet.has_matching_live_key_with_prefix_from(b"T", b"T03", 0, |_| true),
+            Err(TabletError::PrefixScanLimitExceeded { limit: 0 })
+        );
+        assert_eq!(
+            tablet.has_matching_live_key_with_prefix_from(b"T", b"U", 1, |_| true),
+            Err(TabletError::InvalidPrefixScanRange)
+        );
+        assert_eq!(
+            tablet.has_matching_live_key_with_prefix_from(b"", b"", 1, |_| true),
+            Err(TabletError::InvalidPrefixScanRange)
+        );
     }
 }

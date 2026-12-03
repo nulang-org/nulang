@@ -422,6 +422,31 @@ impl WalBackedTablet {
         self.tablet.read_at(key, snapshot)
     }
 
+    // Journal reads must fail closed on ambiguous WAL I/O, rather than
+    // returning an older in-memory view as though it were authoritative.
+    #[cfg(unix)]
+    pub(crate) fn journal_read_latest(&self, key: &[u8]) -> Result<Option<&[u8]>, TabletError> {
+        if self.recovery_required || self.wal.is_poisoned() {
+            return Err(TabletError::RecoveryRequired);
+        }
+        self.tablet.read_at(key, self.current_sequence())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn journal_has_matching_live_key(
+        &self,
+        prefix: &[u8],
+        start: &[u8],
+        limit: usize,
+        predicate: impl Fn(&[u8]) -> bool,
+    ) -> Result<bool, TabletError> {
+        if self.recovery_required || self.wal.is_poisoned() {
+            return Err(TabletError::RecoveryRequired);
+        }
+        self.tablet
+            .has_matching_live_key_with_prefix_from(prefix, start, limit, predicate)
+    }
+
     /// Latest committed in-memory value; unaffected by history pruning.
     pub fn read_latest(&self, key: &[u8]) -> Option<&[u8]> {
         self.tablet.read_latest(key)
