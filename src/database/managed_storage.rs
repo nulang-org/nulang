@@ -117,6 +117,23 @@ impl ManagedTablet {
         self.tablet.read_at(key, snapshot)
     }
 
+    /// Bounded read-only search of live keys in a fully owned prefix, at the
+    /// latest committed snapshot. A fenced or poisoned tablet fails closed;
+    /// exhausted budgets never report absence. No mutable storage escapes.
+    pub fn has_matching_live_key_with_prefix_from(
+        &self,
+        prefix: &[u8],
+        start: &[u8],
+        max_scanned: usize,
+        matches_key: impl Fn(&[u8]) -> bool,
+    ) -> Result<bool, TabletError> {
+        if self.fenced {
+            return Err(TabletError::RecoveryRequired);
+        }
+        self.tablet
+            .has_matching_live_key_with_prefix_from(prefix, start, max_scanned, matches_key)
+    }
+
     pub fn pin_snapshot(&mut self, snapshot: u64) -> Result<SnapshotPin, TabletError> {
         if self.fenced {
             return Err(TabletError::RecoveryRequired);

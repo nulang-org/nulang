@@ -1722,6 +1722,10 @@ fn managed_wal_storage_full_preserves_receipts_and_blocks_further_writes() {
                 ..
             }))
         ));
+        assert_eq!(
+            managed.has_matching_live_key_with_prefix_from(b"k", b"k", 10, |_| true),
+            Err(super::tablet::TabletError::RecoveryRequired),
+        );
         assert_eq!(managed.current_sequence(), 1);
         let bytes = fs::read(&path).unwrap();
         assert!(managed
