@@ -70,6 +70,8 @@ mod http_server;
 #[cfg(feature = "ai-runtime")]
 mod llm;
 #[cfg(unix)]
+mod managed_nudb_persistence;
+#[cfg(unix)]
 mod managed_nudb_transition;
 mod metrics;
 mod persistence;
@@ -122,6 +124,8 @@ pub use grain::*;
 pub use heap::*;
 pub use http_server::{render_route_handler, HttpMethod, HttpServerState, WebDevServer, WebRoute};
 pub use mailbox::*;
+#[cfg(unix)]
+pub use managed_nudb_persistence::ManagedNuDbPersistence;
 #[cfg(unix)]
 pub use managed_nudb_transition::ManagedNuDbTransitionJournal;
 pub use network::NetworkTransport;
