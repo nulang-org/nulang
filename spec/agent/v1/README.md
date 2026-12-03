@@ -61,3 +61,15 @@ NLAP_RECOVERY_EVIDENCE_DIR=/path/to/private/evidence python3 -B scripts/qualific
 The recovery script commits a terminal record, kills only its own child
 process, then reopens the database and verifies stale/rebound writes fail.
 This does not qualify the Rust executor or distributed lease authority.
+
+Artifact records are immutable by ID; exact retries are allowed. Evidence
+records can transition from pending to passed/failed/inconclusive without
+changing ownership, criterion or kind. Existing artifact references cannot
+be replaced; a pending record with no artifact may attach an artifact owned
+by the same attempt at completion. Terminal records allow exact retries
+only. Re-evaluation uses a new evidence ID. This local custody constraint
+does not authorize verification completion or grant external effect access.
+
+```sh
+python3 -B -m unittest scripts/qualification/nlap_evidence_custody_sql.py
+```

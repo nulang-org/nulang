@@ -203,3 +203,64 @@ fn workspace_lease_history_rejects_rebinding_and_resurrection_after_reopen() {
     reopened.upsert_workspace_lease(&overflow).unwrap();
     assert_eq!(reopened.get_workspace_lease(overflow.id).unwrap(), overflow);
 }
+
+#[test]
+fn evidence_custody_rejects_rebinding_and_terminal_overwrite_after_reopen() {
+    let tmp = std::env::temp_dir().join(format!("nulang-evidence-custody-{}", Uuid::new_v4()));
+    let store = SqliteStore::open(&tmp).unwrap();
+    let attempt = Uuid::new_v4();
+    let artifact = ArtifactRef::new(
+        attempt,
+        ArtifactKind::TestReport,
+        "artifact://report",
+        "application/json",
+        "sha256:original",
+    );
+    store.upsert_artifact(&artifact).unwrap();
+    let mut rewritten = artifact.clone();
+    rewritten.digest = "sha256:replacement".into();
+    assert!(matches!(
+        store.upsert_artifact(&rewritten),
+        Err(StoreError::ArtifactCustodyConflict(_))
+    ));
+    let foreign = Evidence::new(
+        Uuid::new_v4(),
+        EvidenceKind::Test,
+        EvidenceStatus::Pending,
+        "foreign",
+        Some(artifact.id),
+    );
+    assert!(matches!(
+        store.upsert_evidence(&foreign),
+        Err(StoreError::EvidenceCustodyConflict(_))
+    ));
+    let pending = Evidence::new(
+        attempt,
+        EvidenceKind::Test,
+        EvidenceStatus::Pending,
+        "pending",
+        None,
+    );
+    store.upsert_evidence(&pending).unwrap();
+    let mut passed = pending.clone();
+    passed.status = EvidenceStatus::Passed;
+    passed.artifact_id = Some(artifact.id);
+    passed.summary = "passed".into();
+    store.upsert_evidence(&passed).unwrap();
+    drop(store);
+    let reopened = SqliteStore::open(&tmp).unwrap();
+    assert!(matches!(
+        reopened.upsert_evidence(&pending),
+        Err(StoreError::EvidenceCustodyConflict(_))
+    ));
+    reopened.upsert_evidence(&passed).unwrap();
+    reopened.upsert_artifact(&artifact).unwrap();
+    assert_eq!(
+        reopened.list_evidence_for_attempt(attempt).unwrap(),
+        vec![passed]
+    );
+    assert_eq!(
+        reopened.list_artifacts_for_attempt(attempt).unwrap(),
+        vec![artifact]
+    );
+}

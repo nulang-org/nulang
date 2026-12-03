@@ -36,6 +36,10 @@ pub enum StoreError {
     WorkspaceLeaseConflict(Uuid),
     #[error("workspace lease epoch exceeds SQLite integer range: {0}")]
     WorkspaceLeaseEpochOutOfRange(u64),
+    #[error("artifact custody conflict: {0}")]
+    ArtifactCustodyConflict(Uuid),
+    #[error("evidence custody conflict or invalid artifact reference: {0}")]
+    EvidenceCustodyConflict(Uuid),
 }
 
 pub struct SqliteStore {
@@ -539,14 +543,16 @@ impl SqliteStore {
         Ok(serde_json::from_str(&payload)?)
     }
 
+    /// An artifact ID identifies immutable evidence content and ownership.
     pub fn upsert_artifact(&self, artifact: &ArtifactRef) -> Result<(), StoreError> {
         let conn = Connection::open(&self.path)?;
-        conn.execute(
+        let changed = conn.execute(
             r#"INSERT INTO artifacts (id, attempt_id, payload, created_at)
                VALUES (?1, ?2, ?3, ?4)
-               ON CONFLICT(id) DO UPDATE SET
-                   attempt_id=excluded.attempt_id,
-                   payload=excluded.payload"#,
+               ON CONFLICT(id) DO UPDATE SET payload=excluded.payload
+               WHERE artifacts.attempt_id = excluded.attempt_id
+                 AND artifacts.created_at = excluded.created_at
+                 AND artifacts.payload = excluded.payload"#,
             params![
                 artifact.id.to_string(),
                 artifact.attempt_id.to_string(),
@@ -554,6 +560,9 @@ impl SqliteStore {
                 artifact.created_at.to_rfc3339(),
             ],
         )?;
+        if changed != 1 {
+            return Err(StoreError::ArtifactCustodyConflict(artifact.id));
+        }
         Ok(())
     }
 
@@ -575,14 +584,40 @@ impl SqliteStore {
             .collect()
     }
 
+    /// Persist evidence history, not an authority to complete an attempt.
+    /// Only a pending record may receive a terminal result; terminal records
+    /// and artifact custody are immutable except for exact retries.
     pub fn upsert_evidence(&self, evidence: &Evidence) -> Result<(), StoreError> {
         let conn = Connection::open(&self.path)?;
-        conn.execute(
+        let changed = conn.execute(
             r#"INSERT INTO evidence (id, attempt_id, payload, created_at)
-               VALUES (?1, ?2, ?3, ?4)
-               ON CONFLICT(id) DO UPDATE SET
-                   attempt_id=excluded.attempt_id,
-                   payload=excluded.payload"#,
+               SELECT ?1, ?2, ?3, ?4
+               WHERE json_type(?3, '$.artifact_id') = 'null'
+                  OR EXISTS (
+                    SELECT 1 FROM artifacts AS a
+                    WHERE a.id = json_extract(?3, '$.artifact_id')
+                      AND a.attempt_id = ?2
+                      AND json_extract(a.payload, '$.id') = a.id
+                      AND json_extract(a.payload, '$.attempt_id') = ?2
+                  )
+               ON CONFLICT(id) DO UPDATE SET payload=excluded.payload
+               WHERE evidence.attempt_id = excluded.attempt_id
+                 AND evidence.created_at = excluded.created_at
+                 AND (evidence.payload -> '$.id') = (excluded.payload -> '$.id')
+                 AND (evidence.payload -> '$.attempt_id') = (excluded.payload -> '$.attempt_id')
+                 AND (evidence.payload -> '$.kind') = (excluded.payload -> '$.kind')
+                 AND (evidence.payload -> '$.criterion') IS (excluded.payload -> '$.criterion')
+                 AND (
+                   evidence.payload = excluded.payload
+                   OR (
+                     json_extract(evidence.payload, '$.status') = 'pending'
+                     AND json_extract(excluded.payload, '$.status') IN ('passed', 'failed', 'inconclusive')
+                     AND (
+                       json_type(evidence.payload, '$.artifact_id') = 'null'
+                       OR (evidence.payload -> '$.artifact_id') = (excluded.payload -> '$.artifact_id')
+                     )
+                   )
+                 )"#,
             params![
                 evidence.id.to_string(),
                 evidence.attempt_id.to_string(),
@@ -590,6 +625,9 @@ impl SqliteStore {
                 evidence.created_at.to_rfc3339(),
             ],
         )?;
+        if changed != 1 {
+            return Err(StoreError::EvidenceCustodyConflict(evidence.id));
+        }
         Ok(())
     }
 
