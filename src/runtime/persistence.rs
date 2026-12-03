@@ -888,6 +888,28 @@ impl PersistenceStore for MemoryStore {
         let digest = transition.digest()?;
 
         if let Some(tail) = self.durable_tails.get(&transition.actor_id).copied() {
+            // Verify the current receipt before acknowledging an older record
+            // or admitting a successor. A valid historical receipt alone is
+            // not evidence that the current durable tail is intact.
+            let current = self
+                .committed_transitions(transition.actor_id)
+                .last()
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "missing current atomic durable transition",
+                    )
+                })?;
+            if current.actor_id != transition.actor_id
+                || current.sequence != tail.sequence
+                || current.activation_epoch != tail.activation_epoch
+                || current.digest()? != tail.digest
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "current durable receipt disagrees with tail",
+                ));
+            }
             // An exact historical receipt is an acknowledgement, not a new
             // write from an old activation. Never manufacture receipts for
             // legacy sequences that have no atomic record.
@@ -1973,11 +1995,50 @@ impl PersistenceStore for LibsqlStore {
             };
 
             if let Some((epoch, sequence, stored_digest)) = &current_tail {
+                // Read the current immutable receipt inside the same write
+                // transaction, even when the requested retry is older.
+                // Never acknowledge or extend a tail lacking its receipt.
+                let current_receipt = {
+                    let mut rows = tx.query(
+                        "SELECT activation_epoch, expected_previous_sequence, digest
+                         FROM durable_transitions WHERE actor_id = ?1 AND sequence = ?2",
+                        libsql::params![transition.actor_id as i64, *sequence as i64],
+                    ).await.map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+                    match rows.next().await
+                        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))? {
+                        Some(row) => {
+                            let receipt_epoch: i64 = row.get(0)
+                                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                            let predecessor: i64 = row.get(1)
+                                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                            let receipt_digest: String = row.get(2)
+                                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                            Some((receipt_epoch as u64, predecessor as u64, receipt_digest))
+                        }
+                        None => None,
+                    }
+                };
+                let valid_current_receipt = current_receipt.as_ref().is_some_and(
+                    |(receipt_epoch, predecessor, receipt_digest)| {
+                        *epoch != 0 && *receipt_epoch == *epoch
+                            && sequence.checked_sub(1) == Some(*predecessor)
+                            && receipt_digest == stored_digest
+                            && receipt_digest.len() == 64
+                            && receipt_digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    },
+                );
+                if !valid_current_receipt {
+                    let _ = tx.rollback().await;
+                    return Err(io::Error::new(io::ErrorKind::InvalidData,
+                        "current durable transition receipt disagrees with tail"));
+                }
                 // The existing immutable receipt table is written in the same
                 // transaction as the tail and all transition components.
                 // Exact historical acknowledgements never mutate the store.
                 if transition.sequence <= *sequence {
-                    let receipt = {
+                    let receipt = if transition.sequence == *sequence {
+                        current_receipt
+                    } else {
                         let mut rows = tx
                             .query(
                                 "SELECT activation_epoch, expected_previous_sequence, digest
