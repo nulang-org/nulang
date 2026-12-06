@@ -2,11 +2,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use nulang::database::store::{WalBackedError, WalBackedTablet};
-use nulang::database::tablet::{
+use nudb::database::store::{WalBackedError, WalBackedTablet};
+use nudb::database::tablet::{
     KeyRange, TabletDescriptor, TabletError, TabletId, TabletMutation, TabletWrite,
 };
-use nulang::database::wal::{FileWal, WalError};
+use nudb::database::wal::{FileWal, WalError};
 
 static NEXT_STORE: AtomicU64 = AtomicU64::new(1);
 

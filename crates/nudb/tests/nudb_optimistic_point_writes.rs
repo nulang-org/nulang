@@ -7,8 +7,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use nulang::database::store::{WalBackedError, WalBackedTablet};
-use nulang::database::tablet::{
+use nudb::database::store::{WalBackedError, WalBackedTablet};
+use nudb::database::tablet::{
     KeyRange, TabletDescriptor, TabletError, TabletId, TabletMutation, TransactionId,
 };
 
@@ -255,8 +255,8 @@ fn deleted_key_still_conflicts_even_when_latest_read_is_absent() {
 
 #[test]
 fn read_set_admission_is_bounded_and_wrong_tablet_writes_fail_closed() {
-    use nulang::database::optimistic::MAX_POINT_READ_KEYS;
-    use nulang::database::tablet::MemoryTablet;
+    use nudb::database::optimistic::MAX_POINT_READ_KEYS;
+    use nudb::database::tablet::MemoryTablet;
 
     let mut db = MemoryTablet::new(descriptor());
     assert_eq!(
@@ -338,7 +338,7 @@ fn independent_writes_from_many_threads_preserve_every_durable_result() {
 
 #[test]
 fn retry_receipts_must_not_bypass_tablet_epoch_or_snapshot_fences() {
-    use nulang::database::tablet::MemoryTablet;
+    use nudb::database::tablet::MemoryTablet;
 
     let fixture = TestWal::new();
     let mut db = fixture.open();
@@ -487,7 +487,7 @@ fn tracked_point_txn_rejects_foreign_tablets_and_stale_writes() {
         EPOCH,
     )
     .unwrap();
-    let foreign = nulang::database::tablet::MemoryTablet::new(foreign_descriptor);
+    let foreign = nudb::database::tablet::MemoryTablet::new(foreign_descriptor);
     assert_eq!(
         tx.read(&foreign, b"k").unwrap_err(),
         TabletError::WrongTablet {
@@ -503,7 +503,7 @@ fn tracked_point_txn_rejects_foreign_tablets_and_stale_writes() {
 
 #[test]
 fn tracked_read_set_deduplicates_keys_and_bounds_distinct_reads() {
-    use nulang::database::optimistic::MAX_POINT_READ_KEYS;
+    use nudb::database::optimistic::MAX_POINT_READ_KEYS;
 
     let fixture = TestWal::new();
     let db = fixture.open();

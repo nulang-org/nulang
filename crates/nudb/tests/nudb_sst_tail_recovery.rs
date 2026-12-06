@@ -1,5 +1,5 @@
 #![cfg(unix)]
-use nulang::database::{
+use nudb::database::{
     sst_manifest::ManifestStore,
     store::WalBackedTablet,
     tablet::{KeyRange, TabletDescriptor, TabletId, TabletMutation, TransactionId},
@@ -217,7 +217,7 @@ fn unsealed_manifest_and_changed_range_are_rejected() {
 
 #[test]
 fn checkpoint_and_sealed_tail_recovery_preserve_equivalent_history_and_receipts() {
-    use nulang::database::indexed_sst::DiskLookup;
+    use nudb::database::indexed_sst::DiskLookup;
     let a = Fixture::new();
     let b = Fixture::new();
     let mut disk = a.open();
@@ -943,7 +943,7 @@ fn quarantine_refuses_corrupt_backup_and_unrelated_files_or_existing_target() {
 
 #[test]
 fn durable_registry_keeps_old_and_new_references_until_exact_wal_reconciliation() {
-    use nulang::database::generation_registry::{
+    use nudb::database::generation_registry::{
         GenerationRegistry, GenerationStatus, ReferenceKind,
     };
     let f = Fixture::new();
@@ -1006,7 +1006,7 @@ fn durable_registry_keeps_old_and_new_references_until_exact_wal_reconciliation(
 
 #[test]
 fn registry_rejects_wrong_identity_duplicate_reference_and_corruption() {
-    use nulang::database::generation_registry::{
+    use nudb::database::generation_registry::{
         GenerationRegistry, GenerationStatus, ReferenceKind,
     };
     let f = Fixture::new();
@@ -1037,10 +1037,10 @@ fn registry_rejects_wrong_identity_duplicate_reference_and_corruption() {
 
 #[test]
 fn managed_rotation_automatically_reconciles_and_quarantine_respects_references() {
-    use nulang::database::generation_registry::{
+    use nudb::database::generation_registry::{
         GenerationRegistry, GenerationStatus, ReferenceKind,
     };
-    use nulang::database::managed_storage::ManagedTablet;
+    use nudb::database::managed_storage::ManagedTablet;
     let f = Fixture::new();
     let mut db = f.open();
     let receipt = db.commit_idempotent(id(1), vec![put(b"first")]).unwrap();
@@ -1096,10 +1096,10 @@ fn managed_rotation_automatically_reconciles_and_quarantine_respects_references(
 
 #[test]
 fn managed_open_requires_registered_wal_and_backup_reserves_reference() {
-    use nulang::database::generation_registry::{
+    use nudb::database::generation_registry::{
         GenerationRegistry, GenerationStatus, ReferenceKind,
     };
-    use nulang::database::managed_storage::ManagedTablet;
+    use nudb::database::managed_storage::ManagedTablet;
     let f = Fixture::new();
     let mut db = f.open();
     db.commit_idempotent(id(1), vec![put(b"first")]).unwrap();
@@ -1148,9 +1148,7 @@ fn managed_open_requires_registered_wal_and_backup_reserves_reference() {
 
 #[test]
 fn unregistered_managed_open_leaves_torn_wal_unchanged() {
-    use nulang::database::{
-        generation_registry::GenerationRegistry, managed_storage::ManagedTablet,
-    };
+    use nudb::database::{generation_registry::GenerationRegistry, managed_storage::ManagedTablet};
     let f = Fixture::new();
     let mut db = f.open();
     db.commit_idempotent(id(1), vec![put(b"first")]).unwrap();
@@ -1196,9 +1194,7 @@ fn sealed_recovery_rejects_noncanonical_wal_name_before_lock_creation() {
 
 #[test]
 fn durable_enrollment_rejects_raw_recovery_and_alternate_registry() {
-    use nulang::database::{
-        generation_registry::GenerationRegistry, managed_storage::ManagedTablet,
-    };
+    use nudb::database::{generation_registry::GenerationRegistry, managed_storage::ManagedTablet};
     let f = Fixture::new();
     let mut db = f.open();
     db.commit_idempotent(id(1), vec![put(b"first")]).unwrap();
@@ -1234,9 +1230,7 @@ fn durable_enrollment_rejects_raw_recovery_and_alternate_registry() {
 
 #[test]
 fn malformed_enrollment_marker_blocks_raw_and_managed_recovery_before_wal_repair() {
-    use nulang::database::{
-        generation_registry::GenerationRegistry, managed_storage::ManagedTablet,
-    };
+    use nudb::database::{generation_registry::GenerationRegistry, managed_storage::ManagedTablet};
     let f = Fixture::new();
     let mut db = f.open();
     db.commit_idempotent(id(1), vec![put(b"first")]).unwrap();
@@ -1271,9 +1265,7 @@ fn malformed_enrollment_marker_blocks_raw_and_managed_recovery_before_wal_repair
 
 #[test]
 fn wal5_self_identifies_even_if_enrollment_sidecar_is_empty_and_backups_are_portable() {
-    use nulang::database::{
-        generation_registry::GenerationRegistry, managed_storage::ManagedTablet,
-    };
+    use nudb::database::{generation_registry::GenerationRegistry, managed_storage::ManagedTablet};
     let f = Fixture::new();
     let mut db = f.open();
     let receipt = db.commit_idempotent(id(1), vec![put(b"first")]).unwrap();
@@ -1330,9 +1322,7 @@ fn wal5_self_identifies_even_if_enrollment_sidecar_is_empty_and_backups_are_port
 
 #[test]
 fn wal5_migration_refuses_valid_but_changed_tail_before_replacing_live_wal() {
-    use nulang::database::{
-        generation_registry::GenerationRegistry, managed_storage::ManagedTablet,
-    };
+    use nudb::database::{generation_registry::GenerationRegistry, managed_storage::ManagedTablet};
     let f = Fixture::new();
     let other = Fixture::new();
     let mut db = f.open();
@@ -1363,9 +1353,7 @@ fn wal5_migration_refuses_valid_but_changed_tail_before_replacing_live_wal() {
 
 #[test]
 fn explicit_wal5_sidecar_repair_is_guarded_and_preserves_torn_tail() {
-    use nulang::database::{
-        generation_registry::GenerationRegistry, managed_storage::ManagedTablet,
-    };
+    use nudb::database::{generation_registry::GenerationRegistry, managed_storage::ManagedTablet};
     let f = Fixture::new();
     let mut db = f.open();
     let receipt = db.commit_idempotent(id(1), vec![put(b"first")]).unwrap();
@@ -1435,9 +1423,7 @@ fn explicit_wal5_sidecar_repair_is_guarded_and_preserves_torn_tail() {
 
 #[test]
 fn sidecar_repair_rejects_wal4_conflicting_marker_alias_and_active_lock() {
-    use nulang::database::{
-        generation_registry::GenerationRegistry, managed_storage::ManagedTablet,
-    };
+    use nudb::database::{generation_registry::GenerationRegistry, managed_storage::ManagedTablet};
     let f = Fixture::new();
     let mut db = f.open();
     db.commit_idempotent(id(1), vec![put(b"first")]).unwrap();
@@ -1496,7 +1482,7 @@ fn sidecar_repair_rejects_wal4_conflicting_marker_alias_and_active_lock() {
 
 #[test]
 fn retirement_reservation_survives_reopen_and_blocks_new_references() {
-    use nulang::database::{
+    use nudb::database::{
         generation_registry::{GenerationRegistry, GenerationStatus, ReferenceKind},
         managed_storage::ManagedTablet,
     };
@@ -1578,7 +1564,7 @@ fn retirement_reservation_survives_reopen_and_blocks_new_references() {
 
 #[test]
 fn retirement_reservation_rejects_different_physical_copy_and_registry_downgrade() {
-    use nulang::database::{
+    use nudb::database::{
         generation_registry::{GenerationRegistry, GenerationStatus},
         managed_storage::ManagedTablet,
     };
@@ -1647,7 +1633,7 @@ fn retirement_reservation_rejects_different_physical_copy_and_registry_downgrade
 
 #[test]
 fn journaled_deletion_requires_reserved_exact_generation_and_current_backup() {
-    use nulang::database::{
+    use nudb::database::{
         generation_registry::{GenerationRegistry, GenerationStatus},
         managed_storage::ManagedTablet,
     };
@@ -1881,7 +1867,7 @@ fn compacted_shadow_rejects_input_budget_and_nonempty_destination() {
 
 #[test]
 fn managed_compaction_rebinds_same_base_and_preserves_nonempty_wal_tail() {
-    use nulang::database::{
+    use nudb::database::{
         generation_registry::{GenerationRegistry, GenerationStatus, ReferenceKind},
         managed_storage::ManagedTablet,
     };
@@ -1973,7 +1959,7 @@ fn managed_compaction_rebinds_same_base_and_preserves_nonempty_wal_tail() {
 
 #[test]
 fn managed_compaction_empty_tail_preserves_pins_and_retires_proven_predecessor() {
-    use nulang::database::{
+    use nudb::database::{
         generation_registry::{GenerationRegistry, GenerationStatus},
         managed_storage::ManagedTablet,
     };
@@ -2043,7 +2029,7 @@ fn managed_compaction_empty_tail_preserves_pins_and_retires_proven_predecessor()
 
 #[test]
 fn committed_compaction_lineage_survives_later_rotation_and_reopen() {
-    use nulang::database::{
+    use nudb::database::{
         generation_registry::{GenerationRegistry, GenerationStatus, ReferenceKind},
         managed_storage::ManagedTablet,
     };
@@ -2121,7 +2107,7 @@ fn committed_compaction_lineage_survives_later_rotation_and_reopen() {
 
 #[test]
 fn multi_output_compaction_splits_at_sequence_boundaries_and_recovers() {
-    use nulang::database::{
+    use nudb::database::{
         generation_registry::{GenerationRegistry, GenerationStatus},
         managed_storage::ManagedTablet,
     };
@@ -2313,7 +2299,7 @@ fn multi_output_compaction_rejects_excessive_output_count_before_writing() {
 
 #[test]
 fn compaction_budget_rejects_before_output_and_preserves_live_writes() {
-    use nulang::database::{
+    use nudb::database::{
         generation_registry::GenerationRegistry, managed_storage::ManagedTablet,
         storage_admission::CompactionBudget,
     };

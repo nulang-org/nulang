@@ -1,4 +1,4 @@
-use nulang::database::tablet::{
+use nudb::database::tablet::{
     KeyRange, TabletDescriptor, TabletError, TabletId, TabletMutation, TabletWrite,
 };
 

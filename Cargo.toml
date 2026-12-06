@@ -1,5 +1,6 @@
 [workspace]
-members = ["crates/nulang-ai", "crates/nulang-ai-core", "crates/nulang-ai-protocol", "crates/nulang-ai-local", "crates/nulang-ai-director", "crates/nulang-ai-manager", "crates/nulang-ai-worker", "crates/nulang-ai-mcp", "crates/nulang-capacity", "crates/nulang-ui-protocol"]
+resolver = "2"
+members = ["crates/nudb", "crates/nulang-ai", "crates/nulang-ai-core", "crates/nulang-ai-protocol", "crates/nulang-ai-local", "crates/nulang-ai-director", "crates/nulang-ai-manager", "crates/nulang-ai-worker", "crates/nulang-ai-mcp", "crates/nulang-capacity", "crates/nulang-ui-protocol"]
 # The browser-playground crate re-uses compiler sources via #[path] includes
 # and builds only for wasm32-unknown-unknown; it is intentionally standalone
 # (its own lockfile, minimal pure-Rust dep set) and excluded from workspace
@@ -98,6 +99,7 @@ postgres = ["dep:postgres"]
 difffuzz = ["native-codegen"]
 
 [dependencies]
+nudb = { path = "crates/nudb", version = "=0.1.0", default-features = false }
 # Memory & concurrency
 mimalloc = "0.1"
 crossbeam = "0.8"
@@ -251,6 +253,7 @@ lto = false
 codegen-units = 16
 
 [dev-dependencies]
+nudb = { path = "crates/nudb", version = "=0.1.0", features = ["fault-injection"] }
 criterion = "0.5"
 rcgen = "0.14"
 
@@ -262,3 +265,76 @@ harness = false
 # Its Hyper 0.14 http2 feature pulls vulnerable h2 0.3.x; keep HTTP/1.1 Hrana.
 [patch.crates-io]
 libsql = { path = "vendor/libsql" }
+
+# Preserve historical root integration test target names during extraction.
+[[test]]
+name = "checkpoint_reclamation"
+path = "crates/nudb/tests/checkpoint_reclamation.rs"
+
+[[test]]
+name = "nudb_crash_recovery"
+path = "crates/nudb/tests/nudb_crash_recovery.rs"
+
+[[test]]
+name = "nudb_format_golden"
+path = "crates/nudb/tests/nudb_format_golden.rs"
+
+[[test]]
+name = "nudb_group_commit"
+path = "crates/nudb/tests/nudb_group_commit.rs"
+
+[[test]]
+name = "nudb_group_commit_limits"
+path = "crates/nudb/tests/nudb_group_commit_limits.rs"
+
+[[test]]
+name = "nudb_indexed_sst"
+path = "crates/nudb/tests/nudb_indexed_sst.rs"
+
+[[test]]
+name = "nudb_legacy_checkpoint"
+path = "crates/nudb/tests/nudb_legacy_checkpoint.rs"
+
+[[test]]
+name = "nudb_mvcc_retention"
+path = "crates/nudb/tests/nudb_mvcc_retention.rs"
+
+[[test]]
+name = "nudb_optimistic_point_writes"
+path = "crates/nudb/tests/nudb_optimistic_point_writes.rs"
+
+[[test]]
+name = "nudb_sst_manifest"
+path = "crates/nudb/tests/nudb_sst_manifest.rs"
+
+[[test]]
+name = "nudb_sst_recovery_meta"
+path = "crates/nudb/tests/nudb_sst_recovery_meta.rs"
+
+[[test]]
+name = "nudb_sst_tail_recovery"
+path = "crates/nudb/tests/nudb_sst_tail_recovery.rs"
+
+[[test]]
+name = "nudb_wal_sst_shadow"
+path = "crates/nudb/tests/nudb_wal_sst_shadow.rs"
+
+[[test]]
+name = "tablet_foundation"
+path = "crates/nudb/tests/tablet_foundation.rs"
+
+[[test]]
+name = "tablet_mvcc"
+path = "crates/nudb/tests/tablet_mvcc.rs"
+
+[[test]]
+name = "tablet_wal"
+path = "crates/nudb/tests/tablet_wal.rs"
+
+[[test]]
+name = "wal_backed_tablet"
+path = "crates/nudb/tests/wal_backed_tablet.rs"
+
+[[test]]
+name = "nudb_managed_history_scan"
+path = "crates/nudb/tests/nudb_managed_history_scan.rs"

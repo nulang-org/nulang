@@ -1,4 +1,4 @@
-use nulang::database::indexed_sst::{DiskLookup, IndexedSst};
+use nudb::database::indexed_sst::{DiskLookup, IndexedSst};
 use std::{
     fs,
     io::{Seek, SeekFrom, Write},
@@ -160,7 +160,7 @@ fn invalid_tables_fail_closed_even_with_recomputed_checksum() {
 #[cfg(unix)]
 #[test]
 fn streaming_writer_matches_independent_encoding_and_roundtrips() {
-    use nulang::database::indexed_sst::{write_immutable_table, SstHeader};
+    use nudb::database::indexed_sst::{write_immutable_table, SstHeader};
     let f = Fixture::new();
     let rows: Vec<Row<'_>> = vec![
         (b"a", vec![(2, Some(b"first")), (4, None), (7, Some(b""))]),
@@ -197,7 +197,7 @@ fn streaming_writer_matches_independent_encoding_and_roundtrips() {
 #[cfg(unix)]
 #[test]
 fn writer_rejects_invalid_input_without_publication_or_staging_leak() {
-    use nulang::database::indexed_sst::{write_immutable_table, SstHeader};
+    use nudb::database::indexed_sst::{write_immutable_table, SstHeader};
     let f = Fixture::new();
     let header = SstHeader {
         generation: 1,
@@ -232,7 +232,7 @@ fn writer_rejects_invalid_input_without_publication_or_staging_leak() {
 #[cfg(unix)]
 #[test]
 fn writer_never_overwrites_existing_table_and_handles_metadata_only() {
-    use nulang::database::indexed_sst::{write_immutable_table, SstHeader};
+    use nudb::database::indexed_sst::{write_immutable_table, SstHeader};
     let f = Fixture::new();
     let header = SstHeader {
         generation: 1,
@@ -261,7 +261,7 @@ fn writer_never_overwrites_existing_table_and_handles_metadata_only() {
 #[cfg(unix)]
 #[test]
 fn writer_streams_large_value_and_reader_reopens() {
-    use nulang::database::indexed_sst::{write_immutable_table, SstHeader};
+    use nudb::database::indexed_sst::{write_immutable_table, SstHeader};
     let f = Fixture::new();
     let value = vec![23; 4 * 1024 * 1024];
     let versions = [(2, Some(value.as_slice()))];

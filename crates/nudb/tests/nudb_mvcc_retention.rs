@@ -3,8 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use nulang::database::store::WalBackedTablet;
-use nulang::database::tablet::{KeyRange, TabletDescriptor, TabletError, TabletId, TabletMutation};
+use nudb::database::store::WalBackedTablet;
+use nudb::database::tablet::{KeyRange, TabletDescriptor, TabletError, TabletId, TabletMutation};
 
 static NEXT_TEST: AtomicU64 = AtomicU64::new(1);
 

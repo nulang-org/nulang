@@ -8,11 +8,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use nulang::database::store::{WalBackedError, WalBackedTablet};
-use nulang::database::tablet::{
+use nudb::database::store::{WalBackedError, WalBackedTablet};
+use nudb::database::tablet::{
     KeyRange, TabletDescriptor, TabletId, TabletMutation, TabletWrite, TransactionId,
 };
-use nulang::database::wal::FileWal;
+use nudb::database::wal::FileWal;
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 const EPOCH: u64 = 3;
@@ -197,7 +197,7 @@ fn oversized_record_count_is_rejected_without_advancing_the_wal() {
 
     assert_eq!(
         wal.append_batch(&writes).unwrap_err(),
-        nulang::database::wal::WalError::BatchTooLarge {
+        nudb::database::wal::WalError::BatchTooLarge {
             records: 65,
             bytes: 0,
         }
