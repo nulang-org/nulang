@@ -2,9 +2,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use nulang::database::store::WalBackedTablet;
-use nulang::database::tablet::{KeyRange, TabletDescriptor, TabletId, TabletMutation};
-use nulang::database::wal::FileWal;
+use nudb::database::store::WalBackedTablet;
+use nudb::database::tablet::{KeyRange, TabletDescriptor, TabletId, TabletMutation};
+use nudb::database::wal::FileWal;
 
 static NEXT_TEST: AtomicU64 = AtomicU64::new(1);
 

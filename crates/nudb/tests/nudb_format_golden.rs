@@ -4,10 +4,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use nulang::database::checkpoint::CheckpointError;
-use nulang::database::store::{WalBackedError, WalBackedTablet};
-use nulang::database::tablet::{KeyRange, TabletDescriptor, TabletId, TabletMutation};
-use nulang::database::wal::{FileWal, WalError};
+use nudb::database::checkpoint::CheckpointError;
+use nudb::database::store::{WalBackedError, WalBackedTablet};
+use nudb::database::tablet::{KeyRange, TabletDescriptor, TabletId, TabletMutation};
+use nudb::database::wal::{FileWal, WalError};
 
 const FULL: &[u8] = include_bytes!("fixtures/nudb/wal3-full.bin");
 const RECLAIMED: &[u8] = include_bytes!("fixtures/nudb/wal3-reclaimed.bin");

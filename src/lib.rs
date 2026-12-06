@@ -36,7 +36,7 @@ pub mod core_vm;
 pub mod cranelift_utils;
 pub mod crdt_peer_sync;
 pub mod dap;
-pub mod database;
+pub use nudb::database;
 pub mod diagnostic;
 #[cfg(feature = "native-codegen")]
 pub mod difffuzz;

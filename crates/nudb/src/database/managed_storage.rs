@@ -103,11 +103,11 @@ impl ManagedTablet {
         }
     }
 
-    pub(crate) fn journal_descriptor(&self) -> &TabletDescriptor {
+    pub fn journal_descriptor(&self) -> &TabletDescriptor {
         self.tablet.descriptor()
     }
 
-    pub(crate) fn journal_transaction_receipt(
+    pub fn journal_transaction_receipt(
         &self,
         id: TransactionId,
     ) -> Result<Option<TransactionReceipt>, TabletError> {
@@ -117,14 +117,17 @@ impl ManagedTablet {
         self.tablet.journal_transaction_receipt(id)
     }
 
-    pub(crate) fn journal_read_latest(&self, key: &[u8]) -> Result<Option<&[u8]>, TabletError> {
+    pub fn journal_read_latest(&self, key: &[u8]) -> Result<Option<&[u8]>, TabletError> {
         if self.fenced {
             return Err(TabletError::RecoveryRequired);
         }
         self.tablet.journal_read_latest(key)
     }
 
-    pub(crate) fn journal_has_matching_live_key(
+    /// Bounded read-only search of live keys in a fully owned prefix at the
+    /// latest committed snapshot. Fenced or poisoned storage fails closed;
+    /// exhausted budgets never report absence. No mutable storage escapes.
+    pub fn journal_has_matching_live_key(
         &self,
         prefix: &[u8],
         start: &[u8],
