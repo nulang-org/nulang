@@ -1,29 +1,18 @@
-// SPEC2 10.10: `perform Timer.sleep(name, ms)` is runtime-backed and
-// available today. The two-argument form schedules a durable workflow
-// timer: the step completes immediately and the runtime keeps running
-// until the timer fires, so later steps still execute. A 0ms timer keeps
-// the case fast and deterministic.
 workflow TimedWf {
   step arm_timer {
     {
-      perform IO.print("scheduling-timer")
+      self.trace = 1
       perform Timer.sleep("durable", 0)
-      perform IO.print("scheduled")
+      self.trace = self.trace * 10 + 2
     }
   }
-
-  step after_timer {
-    perform IO.print("after-timer")
-  }
+  step after_timer { self.trace = self.trace * 10 + 3 }
+  step read_trace { self.trace }
 }
-
-actor Dummy {
-  behavior noop() { 0 }
-}
-
+actor Dummy { behavior noop() { 0 } }
 fn main() {
   let w = spawn TimedWf {}
   send w arm_timer()
   send w after_timer()
-  perform IO.print("main-done")
+  perform IO.print(ask w read_trace())
 }

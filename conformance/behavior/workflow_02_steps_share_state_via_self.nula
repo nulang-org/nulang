@@ -1,25 +1,11 @@
-// SPEC2 10.3: steps take no parameters; data is passed through actor state.
-// A later step reads a field written by an earlier step.
+// Replay-safe state observation: durable steps never perform ambient IO.
 workflow StatePassing {
-  step set_total {
-    {
-      self.total = 42
-      perform IO.print("set-total")
-    }
-  }
-
-  step get_total {
-    perform IO.print("total=" + perform Int.to_string(self.total))
-  }
+  step set_total { self.total = 42 }
+  step get_total { self.total }
 }
-
-actor Dummy {
-  behavior noop() { 0 }
-}
-
+actor Dummy { behavior noop() { 0 } }
 fn main() {
   let w = spawn StatePassing {}
   send w set_total()
-  send w get_total()
-  perform IO.print("main-done")
+  perform IO.print(ask w get_total())
 }

@@ -1,28 +1,13 @@
-// SPEC2 10.5: ordinary `if` expressions within step bodies select which
-// side effect runs. Step one takes the then-branch, step two the else-branch.
+// Replay-safe state observation: durable steps never perform ambient IO.
 workflow ConditionalWf {
-  step then_branch {
-    {
-      let flag = true in
-      if flag then perform IO.print("cond-true") else perform IO.print("cond-false")
-    }
-  }
-
-  step else_branch {
-    {
-      let flag = false in
-      if flag then perform IO.print("cond-true") else perform IO.print("cond-false")
-    }
-  }
+  step then_branch { if true then self.trace = 1 else self.trace = 9 }
+  step else_branch { if false then self.trace = 9 else self.trace = self.trace * 10 + 2 }
+  step read_trace { self.trace }
 }
-
-actor Dummy {
-  behavior noop() { 0 }
-}
-
+actor Dummy { behavior noop() { 0 } }
 fn main() {
   let w = spawn ConditionalWf {}
   send w then_branch()
   send w else_branch()
-  perform IO.print("main-done")
+  perform IO.print(ask w read_trace())
 }
