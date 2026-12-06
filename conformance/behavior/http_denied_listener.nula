@@ -1,0 +1,8 @@
+// A genuine listener requires an explicit net capability even with an
+// ephemeral port and a pure handler. Never bind when authority is absent.
+actor Ping {}
+fn echo(body: String) -> String { body }
+fn main() {
+    let port = perform Http.serve(0, echo)
+    perform IO.print(port)
+}

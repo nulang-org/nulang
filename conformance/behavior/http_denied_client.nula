@@ -1,0 +1,5 @@
+// Loopback is not exempt from the net grant.
+fn main() {
+    let response = perform Http.get("http://127.0.0.1:1/")
+    perform IO.print(response == nil)
+}
