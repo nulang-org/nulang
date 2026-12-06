@@ -19,7 +19,9 @@ It retains #2921 and #2910 ancestry. The fully owned prefix guard and its regres
 and managed history scan tests are explicitly ported from independent #2908
 `afb7becee8e552271c6c9c22de61de53bb42f150`; the newer receipt-bound adapter is retained. The donor shared backend
 conformance tests are restored byte-for-byte on the consumer side.
-This is not a full merge of the independent #2908 persistence branch.
+The independent #2908 lineage is retained as a second merge parent. Its older
+method spelling is reconciled against the newer receipt-bound adapter; the
+checked sequence/recovery code from #2910 remains unchanged.
 No format, receipt encoding, ownership protocol, or default runtime backend change
 is intended. Repository migration requires independent review, exact candidate
 qualification, and separate cross-repository checks. No production storage migration.
