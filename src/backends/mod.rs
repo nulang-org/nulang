@@ -761,9 +761,12 @@ mod tests {
     #[test]
     fn test_default_crypto_provider_sign_verify() {
         use ed25519_dalek::SigningKey;
-        use rand_core::OsRng;
-        let mut csprng = OsRng;
-        let signing_key = SigningKey::generate(&mut csprng);
+        use rand_core::RngCore;
+        // Keep the repository's rand_core 0.6 OS CSPRNG boundary instead of
+        // coupling Ed25519 key generation to ed25519-dalek's rand_core version.
+        let mut secret = [0u8; 32];
+        rand_core::OsRng.fill_bytes(&mut secret);
+        let signing_key = SigningKey::from_bytes(&secret);
         let verifying_key = signing_key.verifying_key();
         let cp = DefaultCryptoProvider::with_signing_key(signing_key);
 
