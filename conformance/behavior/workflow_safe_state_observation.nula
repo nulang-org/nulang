@@ -1,0 +1,17 @@
+// Observe the workflow's result outside replayable steps; do not print from the workflow.
+workflow Counter {
+  step bump {
+    {
+      self.step_index = self.step_index + 1
+      self.step_index
+    }
+  }
+  step read { self.step_index }
+}
+actor Dummy { behavior noop() { 0 } }
+fn main() {
+  let w = spawn Counter {}
+  perform IO.print(ask w bump())
+  perform IO.print(ask w bump())
+  perform IO.print(ask w read())
+}

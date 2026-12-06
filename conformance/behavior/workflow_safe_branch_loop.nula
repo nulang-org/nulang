@@ -1,0 +1,18 @@
+workflow Computation {
+  step calculate {
+    {
+      let items = [1, 2, 3, 4]
+      var total = 0 in {
+        for x in items {
+          if x % 2 == 0 then total = total + x else ()
+        }
+        total
+      }
+    }
+  }
+}
+actor Dummy { behavior noop() { 0 } }
+fn main() {
+  let w = spawn Computation {}
+  perform IO.print(ask w calculate())
+}
