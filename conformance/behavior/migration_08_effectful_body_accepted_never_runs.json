@@ -1,1 +1,0 @@
-{ "exit_code": 4, "stdout": "", "stderr": "migration 1 -> 2 of entity 'Counter': 'perform IO.print' is forbidden in RFC 0008 migrations", "proves": "RFC 0008 migration purity is enforced by the public effect-checking pipeline: direct effects inside migrations fail compilation before runtime/MIR lowering." }

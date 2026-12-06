@@ -1,0 +1,1 @@
+{"exit_code": 5, "stdout": "", "stderr": "'perform IO.print' is forbidden in RFC 0008 migrations", "proves": "Effectful migration must be rejected before runtime, not accepted as a dormant migration."}
