@@ -1,1 +1,1 @@
-{ "exit_code": 4, "stdout": "", "stderr": "Error: Type error", "proves": "RFC 0008 migration pairs now enforce W == V + 1, so downgrade migrations such as 2 -> 1 are rejected at compile time." }
+{"exit_code": 4, "stdout": "", "stderr": "migration must advance exactly one schema version; found 2 -> 1", "proves": "RFC 0008 migration pairs now enforce W == V + 1, so downgrade migrations such as 2 -> 1 are rejected at compile time."}

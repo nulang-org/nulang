@@ -1,4 +1,7 @@
 # Nulang Changelog
+### Fabric VM qualification fail-closed evidence — 2026-12-02
+- Reject contradictory guest failure and success markers in a single polling interval; add real subprocess regression coverage. No runtime or dependency changes.
+
 ### Fabric resident-adaptive probation — 2026-11-28
 - **Scale the S3-FIFO probationary target to resident occupancy at victim-plan start**, recovering tight-arena hot-set retention without changing scan or admission bounds.
 
