@@ -6,11 +6,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use nulang::database::store::{WalBackedError, WalBackedTablet};
-use nulang::database::tablet::{
-    KeyRange, TabletDescriptor, TabletId, TabletMutation, TransactionId,
-};
-use nulang::database::wal::WalError;
+use nudb::database::store::{WalBackedError, WalBackedTablet};
+use nudb::database::tablet::{KeyRange, TabletDescriptor, TabletId, TabletMutation, TransactionId};
+use nudb::database::wal::WalError;
 
 static NEXT_CASE: AtomicU64 = AtomicU64::new(1);
 

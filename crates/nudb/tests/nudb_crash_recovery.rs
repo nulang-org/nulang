@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nulang::database::store::{WalBackedError, WalBackedTablet};
-use nulang::database::tablet::{KeyRange, TabletDescriptor, TabletId, TabletMutation};
-use nulang::database::wal::WalError;
+use nudb::database::store::{WalBackedError, WalBackedTablet};
+use nudb::database::tablet::{KeyRange, TabletDescriptor, TabletId, TabletMutation};
+use nudb::database::wal::WalError;
 
 static NEXT_TEST: AtomicU64 = AtomicU64::new(1);
 
@@ -322,7 +322,7 @@ fn acknowledgement_timeout_reaps_the_child() {
 }
 
 #[cfg(unix)]
-use nulang::database::{
+use nudb::database::{
     generation_registry::{GenerationRegistry, GenerationStatus, ReferenceKind},
     managed_storage::ManagedTablet,
     sst_manifest::ManifestStore,

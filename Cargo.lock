@@ -2277,6 +2277,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nudb"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nulang"
 version = "0.1.0"
 dependencies = [
@@ -2307,6 +2317,7 @@ dependencies = [
  "mimalloc",
  "mio",
  "native-tls",
+ "nudb",
  "nulang-ai",
  "nulang-ai-local",
  "nulang-ui-protocol",

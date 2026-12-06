@@ -996,7 +996,7 @@ impl FileWal {
         drop(replacement);
 
         fs::rename(&temp, &self.path)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "fault-injection"))]
         super::interruption::hit(
             super::interruption::StorageInterruptionPoint::WalReclaimAfterRename,
         )?;
@@ -1171,7 +1171,7 @@ impl FileWal {
         drop(replacement);
         fs::rename(stage.0.as_ref().expect("staged bound WAL"), &self.path)?;
         stage.0 = None;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "fault-injection"))]
         super::interruption::hit(
             super::interruption::StorageInterruptionPoint::WalReclaimAfterRename,
         )?;
@@ -1304,10 +1304,9 @@ impl FileWal {
 
         self.file.sync_data()?;
         #[cfg(test)]
-        {
-            self.maybe_fail_append_for_test(AppendFailPoint::AfterSync)?;
-            super::interruption::hit(super::interruption::StorageInterruptionPoint::WalAfterSync)?;
-        }
+        self.maybe_fail_append_for_test(AppendFailPoint::AfterSync)?;
+        #[cfg(any(test, feature = "fault-injection"))]
+        super::interruption::hit(super::interruption::StorageInterruptionPoint::WalAfterSync)?;
 
         let end = self.file.stream_position()?;
         self.tablet_id = Some(record.tablet_id);

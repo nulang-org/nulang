@@ -327,7 +327,7 @@ fn publish(dir: &Path, bytes: &[u8], initial: bool) -> io::Result<()> {
     let (mut stage, mut f) = staged.ok_or_else(|| invalid("registry staging collision limit"))?;
     f.write_all(bytes)?;
     f.sync_all()?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fault-injection"))]
     super::interruption::hit(super::interruption::StorageInterruptionPoint::RegistryBeforeRename)?;
     drop(f);
     fs::rename(stage.0.as_ref().expect("stage"), &target)?;

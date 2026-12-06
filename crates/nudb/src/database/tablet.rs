@@ -164,7 +164,7 @@ impl TabletMutation {
 
 /// Stable hash of the exact ordered mutation list, including key/value lengths.
 /// The domain separator prevents reuse of this digest for unrelated records.
-pub(crate) fn transaction_digest(mutations: &[TabletMutation]) -> [u8; 32] {
+pub fn transaction_digest(mutations: &[TabletMutation]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"nudb/transaction-mutations/v1");
     hasher.update(&(mutations.len() as u64).to_le_bytes());
@@ -229,7 +229,7 @@ impl TransactionReceipt {
         self.sequence
     }
 
-    pub(crate) fn digest(self) -> [u8; 32] {
+    pub fn digest(self) -> [u8; 32] {
         self.digest
     }
 }
@@ -779,7 +779,13 @@ impl MemoryTablet {
         max_scanned: usize,
         matches_key: impl Fn(&[u8]) -> bool,
     ) -> Result<bool, TabletError> {
-        if prefix.is_empty() || !start.starts_with(prefix) {
+        let range = self.descriptor.range();
+        if prefix.is_empty()
+            || !start.starts_with(prefix)
+            || !range.contains(prefix)
+            || !range.contains(start)
+            || range.end().is_some_and(|end| end.starts_with(prefix))
+        {
             return Err(TabletError::InvalidPrefixScanRange);
         }
 
@@ -1155,4 +1161,29 @@ mod journal_prefix_scan_tests {
             Err(TabletError::InvalidPrefixScanRange)
         );
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn journal_prefix_scan_rejects_partial_owned_range() {
+    let descriptor = TabletDescriptor::new(
+        TabletId::new(9).unwrap(),
+        KeyRange::new(b"a".to_vec(), Some(b"p2".to_vec())).unwrap(),
+        1,
+    )
+    .unwrap();
+    let tablet = MemoryTablet::new(descriptor);
+    for (prefix, start) in [
+        (&b"p"[..], &b"p"[..]),
+        (&b"z"[..], &b"z"[..]),
+        (&b"0"[..], &b"0"[..]),
+    ] {
+        assert_eq!(
+            tablet.has_matching_live_key_with_prefix_from(prefix, start, 10, |_| true),
+            Err(TabletError::InvalidPrefixScanRange)
+        );
+    }
+    assert!(!tablet
+        .has_matching_live_key_with_prefix_from(b"o", b"o", 0, |_| true)
+        .unwrap());
 }
