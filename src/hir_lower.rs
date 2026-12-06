@@ -25,7 +25,11 @@ pub fn lower_module(
     // Preserve statically-known nominal actor identity before HIR erases the
     // protocol environment. The pass is idempotent because the canonical
     // compiler pipeline already runs it during type checking.
-    let annotated_ast = crate::actor_protocol::annotate_module(ast).ok();
+    let annotated_ast = if crate::actor_protocol::has_actor_protocols(ast) {
+        crate::actor_protocol::annotate_module(ast).ok()
+    } else {
+        None
+    };
     let ast = annotated_ast.as_ref().unwrap_or(ast);
 
     let mut module = hir::Module::new(&ast.name);

@@ -33,6 +33,15 @@ struct Env {
     current_actor: Option<String>,
 }
 
+/// Whether this module defines actor protocols requiring call annotations.
+/// Pure/function-only modules can skip cloning and recursively walking their
+/// entire AST during HIR lowering.
+pub fn has_actor_protocols(module: &AstModule) -> bool {
+    let mut protocols = FxHashMap::default();
+    collect_protocols(&module.decls, &mut protocols);
+    !protocols.is_empty()
+}
+
 /// Clone a parsed module and enrich statically resolvable actor calls with type
 /// annotations. Unknown actor identities are left untouched for compatibility.
 pub fn annotate_module(module: &AstModule) -> NuResult<AstModule> {
