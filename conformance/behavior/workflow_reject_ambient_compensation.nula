@@ -1,0 +1,10 @@
+workflow UnsafeSaga {
+  step reserve { 1 } compensate {
+    perform IO.print("must not run")
+  }
+}
+actor Dummy { behavior noop() { 0 } }
+fn main() {
+  let w = spawn UnsafeSaga {}
+  send w reserve()
+}

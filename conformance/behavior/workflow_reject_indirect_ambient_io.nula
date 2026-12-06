@@ -1,0 +1,9 @@
+fn ambient() { perform IO.print("must not run") }
+workflow UnsafeWorkflow {
+  step unsafe_step { ambient() }
+}
+actor Dummy { behavior noop() { 0 } }
+fn main() {
+  let w = spawn UnsafeWorkflow {}
+  send w unsafe_step()
+}
