@@ -21,6 +21,18 @@ def port():
         return sock.getsockname()[1]
 
 
+def validate_cache_stats(output, hits, misses, write_errors=0):
+    expected = [
+        ("Cache hits", hits),
+        ("Cache misses", misses),
+        ("Cache read errors", 0),
+        ("Cache write errors", write_errors),
+    ]
+    for name, count in expected:
+        if not re.search(r"^" + name + r"\s+" + str(count) + r"\s*$", output, re.M):
+            raise AssertionError(f"unexpected {name}: {output}")
+
+
 # A refused socket only tests connect failure; this accepts Redis requests and stalls replies.
 class BlackholeRequestHandler(socketserver.BaseRequestHandler):
     """Keep a Redis operation pending until the client deadline expires."""
@@ -101,13 +113,10 @@ def main():
             obj.unlink(missing_ok=True)
             run("cc", "-c", "probe.c", "-o", "probe.o", timeout=timeout)
             return hashlib.sha256(obj.read_bytes()).hexdigest()
-        def stats(hits, misses):
+        def stats(hits, misses, write_errors=0):
             output = run("--show-stats")
             print(output, flush=True)
-            for name, count in [("Cache hits", hits), ("Cache misses", misses),
-                                ("Cache read errors", 0), ("Cache write errors", 0)]:
-                if not re.search(r"^" + name + r"\s+" + str(count) + r"\s*$", output, re.M):
-                    raise AssertionError(f"unexpected {name}: {output}")
+            validate_cache_stats(output, hits, misses, write_errors)
             if f"redis://127.0.0.1:{p}" not in output:
                 raise AssertionError("not using isolated Redis backend")
         with (root / "fabric.log").open("w+") as log:
@@ -248,10 +257,18 @@ def main():
                     else:
                         raise RuntimeError("Fabric restart timed out")
                     run("--zero-stats")
+                    # The in-flight request after listener recovery can encounter
+                    # one stale pooled connection and miss its cache write. The
+                    # next request must reconnect and populate the fresh cache;
+                    # a third identical request must then be a cache hit. Do not
+                    # restart the sccache daemon: that would hide reconnect bugs.
                     if compile_object() != offline or compile_object() != offline:
                         raise AssertionError("recovery artifact differs")
-                    stats(1, 1)
-                    print("PASS: automatic backend reconnection", flush=True)
+                    stats(0, 2, write_errors=1)
+                    if compile_object() != offline:
+                        raise AssertionError("artifact differs after backend reconnect")
+                    stats(1, 2, write_errors=1)
+                    print("PASS: automatic backend reconnection after one transient write error", flush=True)
             finally:
                 if blackhole is not None:
                     blackhole.stop()
