@@ -1,5 +1,5 @@
 actor Sink {
-    behavior recv(x: Int) { perform IO.print(x) }
+    behavior recv(x: &trn Int) { perform IO.print(x) }
 }
 fn main() {
     let s = spawn Sink {}
