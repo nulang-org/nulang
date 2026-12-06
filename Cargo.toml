@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/nulang-ai", "crates/nulang-ai-core", "crates/nulang-ai-protocol", "crates/nulang-ai-local", "crates/nulang-ai-director", "crates/nulang-ai-manager", "crates/nulang-ai-worker", "crates/nulang-ai-mcp", "crates/nulang-capacity", "crates/nulang-ui-protocol"]
+members = ["crates/nulang-ai", "crates/nulang-ai-core", "crates/nulang-ai-protocol", "crates/nulang-ai-local", "crates/nulang-ai-director", "crates/nulang-ai-manager", "crates/nulang-ai-worker", "crates/nulang-ai-mcp", "crates/nulang-capacity", "crates/nulang-ui-protocol", "crates/nulang-fabric"]
 # The browser-playground crate re-uses compiler sources via #[path] includes
 # and builds only for wasm32-unknown-unknown; it is intentionally standalone
 # (its own lockfile, minimal pure-Rust dep set) and excluded from workspace
@@ -85,7 +85,7 @@ tcp = []
 # Dedicated RESP cache reactor. Kept separate from the existing std-only TCP
 # surfaces so embedders do not pay for an OS readiness reactor unless they
 # actually serve the cache protocol.
-cache-server = ["tcp", "dep:mio"]
+cache-server = ["tcp", "nulang-fabric/cache-server"]
 # Synchronous HTTP client for `Http.get`/`Http.post` builtin effects, the
 # package registry client, and `nula deploy`. Disable for a minimal build
 # without the `ureq` dependency.
@@ -98,11 +98,11 @@ postgres = ["dep:postgres"]
 difffuzz = ["native-codegen"]
 
 [dependencies]
+nulang-fabric = { path = "crates/nulang-fabric", version = "0.1.0", default-features = false }
 # Memory & concurrency
 mimalloc = "0.1"
 crossbeam = "0.8"
 parking_lot = "0.12"
-mio = { version = "1.2", features = ["os-poll", "net"], optional = true }
 # OS primitives (core affinity for thread-per-core pinning, unix-only)
 libc = "0.2"
 httparse = "1"
