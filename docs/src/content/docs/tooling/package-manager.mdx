@@ -177,8 +177,18 @@ commit = "1ea88549599b9950c0e084bf6068ed91d126db03"
 The `source` prefix records where the package came from: `path+<dir>` for
 local dependencies, `git+<url>#<rev>` for git ones (with the full commit
 SHA recorded separately in `commit` so a moved branch or tag is detected
-and re-fetched), and `reg+<url>` for registry packages. Path dependencies
-also carry a BLAKE3 `content_hash` of their `.nula` sources.
+and re-fetched), and `reg+<url>` for registry packages.
+
+For local dependencies, the historical BLAKE3 `content_hash` covers only
+root-level `.nula` files, not nested source modules. Its version-1 meaning
+is retained for compatibility and it is not a strong integrity identity.
+The lockfile's separate `[[identity]]` entry contains a canonical
+`source_id` for available path dependencies. This tracks the manifest,
+nested `.nula` files, their relative paths and file boundaries, excluding
+build and cache directories. Use this field to compare source identity;
+an unchanged legacy hash does not imply unchanged package source.
+A normal build re-resolves and rewrites the lockfile, so this identity
+alone is not a locked-mode verification guarantee.
 
 `nulang nula list` prints the locked dependencies:
 
