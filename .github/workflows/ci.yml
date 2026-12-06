@@ -112,9 +112,9 @@ jobs:
         run: |
           sudo apt-get install -y redis-server
           redis-server --version
-          cargo test --locked --no-default-features --features cache-server --lib runtime::cache
-          cargo test --locked --no-default-features --features cache-server --lib runtime::resp_cache
-          cargo test --locked --no-default-features --features cache-server --bin nulang-fabric --test fabric_standalone
+          cargo test --locked -p nulang-fabric --no-default-features
+          cargo test --locked -p nulang-fabric --features cache-server
+          cargo test --locked --no-default-features --features cache-server --bin nulang-fabric --test fabric_standalone --test fabric_workspace_boundary
           NULANG_RESP_ORACLE=redis-server cargo run --locked --no-default-features --example resp_cache_oracle
 
       - name: Test doctests

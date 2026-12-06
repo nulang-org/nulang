@@ -1,0 +1,30 @@
+[package]
+name = "nulang-fabric"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Portable NuLang Fabric cache and RESP engine"
+repository = "https://github.com/nulang-org/nulang"
+publish = false
+
+[features]
+default = []
+cache-server = ["dep:mio", "dep:rustls", "dep:rustls-pemfile"]
+
+[dependencies]
+rustc-hash = "2"
+mio = { version = "1.2", features = ["os-poll", "net"], optional = true }
+rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "ring", "logging"], optional = true }
+rustls-pemfile = { version = "2", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+blake3 = "1.8"
+libc = "0.2"
+
+[dev-dependencies]
+rcgen = "0.14"
+
+[[bin]]
+name = "nulang-fabric-server"
+path = "src/bin/nulang-fabric-server.rs"
+required-features = ["cache-server"]

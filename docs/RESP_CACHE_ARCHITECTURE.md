@@ -28,7 +28,7 @@ contiguous ownership keeps cluster topology compact without giving up expected
 key balance. Cluster placement may move logical slots between physical owners
 without changing the client-visible hash function.
 
-`src/runtime/cache_routing.rs` holds the placement snapshot. Each slot maps
+`crates/nulang-fabric/src/cache_routing.rs` holds the placement snapshot. Each slot maps
 directly to a `(node_id, shard)` owner, so the steady-state routing lookup is
 one indexed read after CRC16. Control-plane changes are installed as
 monotonically increasing epochs; an entire batch is validated for bounds and
@@ -44,7 +44,7 @@ Multi-key behavior is intentionally tiered:
 
 ## Memory model
 
-The first cache kernel in `src/runtime/cache.rs` establishes the representation
+The first cache kernel in `crates/nulang-fabric/src/cache.rs` establishes the representation
 boundary:
 
 - small byte strings are inline;
@@ -75,11 +75,11 @@ revisit the same bucket each rotation.
 
 ## RESP ingress and command execution
 
-`src/runtime/resp.rs` parses RESP2 array-of-bulk-string commands into borrowed
+`crates/nulang-fabric/src/resp.rs` parses RESP2 array-of-bulk-string commands into borrowed
 slices. It validates the complete frame while avoiding a per-command argument
 vector. Pipelined frames report their exact consumed length.
 
-`src/runtime/resp_cache.rs` executes the initial compatibility surface directly
+`crates/nulang-fabric/src/resp_cache.rs` executes the initial compatibility surface directly
 against the shard-local kernel: PING, GET, SET (including EX/PX), DEL, EXISTS,
 INCR, EXPIRE, TTL, MGET, and MSET. Multi-key commands validate Redis logical
 slot equality before execution; cross-slot commands return CROSSSLOT before any
@@ -87,7 +87,7 @@ mutation. Same-slot MSET is atomic with respect to other commands because the
 owning shard executes one command to completion without yielding.
 
 The network server should retain ownership of the receive buffer until the
-local command finishes. `src/runtime/cache_dispatch.rs` classifies the parsed
+local command finishes. `crates/nulang-fabric/src/cache_dispatch.rs` classifies the parsed
 command before execution: same-shard commands call the cache kernel directly,
 other local shards receive one owned frame through a bounded cache-specific
 queue, and remote owners produce an explicit transport handoff containing the
@@ -130,7 +130,7 @@ identity. Replicas will be added to these responses when cache replication is
 implemented.
 
 When built with the optional `cache-server` feature,
-`src/runtime/cache_server.rs` provides a dedicated Mio readiness reactor for
+`crates/nulang-fabric/src/cache_server.rs` provides a dedicated Mio readiness reactor for
 one physical cache shard. The reactor owns the shard's listener, connections,
 `CacheStore`, expiration sweep, and ordered RESP pipelines on one thread. It
 does not call `Runtime::run_scheduler` and therefore does not inherit the

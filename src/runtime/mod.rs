@@ -13,17 +13,17 @@ use tracing::warn;
 mod actor;
 mod behavior_ownership;
 mod blocking_executor;
-pub mod cache;
-pub mod cache_cluster;
-pub mod cache_dispatch;
+pub use nulang_fabric::cache;
+pub use nulang_fabric::cache_cluster;
+pub use nulang_fabric::cache_dispatch;
 #[cfg(unix)]
-pub mod cache_durable;
-pub mod cache_pipeline;
-pub mod cache_routing;
+pub use nulang_fabric::cache_durable;
+pub use nulang_fabric::cache_pipeline;
+pub use nulang_fabric::cache_routing;
 #[cfg(feature = "cache-server")]
-pub mod cache_server;
+pub use nulang_fabric::cache_server;
 #[cfg(unix)]
-pub mod cache_wal;
+pub use nulang_fabric::cache_wal;
 mod foreign_call;
 mod foreign_executor;
 mod gc;
@@ -77,8 +77,8 @@ mod metrics;
 mod persistence;
 mod process_groups;
 mod registry;
-pub mod resp;
-pub mod resp_cache;
+pub use nulang_fabric::resp;
+pub use nulang_fabric::resp_cache;
 mod spawn;
 #[cfg(feature = "sqlite")]
 mod sqlite_compat;
