@@ -2024,12 +2024,32 @@ impl Runtime {
         // context so sends it performs continue the chain. The call is fully
         // synchronous (LLM suspension forced off), so the transient context
         // cannot leak into a concurrent resume path.
+        let saved_actor = self.current_actor;
         let saved_trace = self.current_trace;
         self.current_trace = saved_trace.as_ref().map(|t| t.child());
         let result = self.ask_actor_sync_inner(actor_id, behavior_id, args);
+        self.current_actor = saved_actor;
         self.current_trace = saved_trace;
         self.suspend_enabled = saved_suspend;
         result
+    }
+
+    /// Compatibility boundary for VM callbacks: workflow admission failures
+    /// are errors, not successful nil observations. Other actor asks keep
+    /// their historical nil-on-error behavior until their protocol migrates.
+    pub(crate) fn ask_actor_checked(
+        &mut self,
+        actor_id: u64,
+        behavior_id: u16,
+        args: &[Value],
+    ) -> crate::types::NuResult<Value> {
+        let workflow = self.actor_is_workflow(actor_id);
+        let result = self.ask_actor_sync(actor_id, behavior_id, args);
+        if workflow {
+            result
+        } else {
+            Ok(result.unwrap_or(Value::nil()))
+        }
     }
 
     fn ask_actor_sync_inner(
@@ -2192,7 +2212,11 @@ impl Runtime {
         // ask sees the updated state.  Without this, sends sit in the mailbox
         // until the scheduler runs (which happens after the top-level program
         // completes).
-        self.flush_actor_mailbox(actor_id);
+        if self.actor_is_workflow(actor_id) {
+            self.flush_workflow_mailbox(actor_id)?;
+        } else {
+            self.flush_actor_mailbox(actor_id);
+        }
 
         let is_native = self
             .actors
@@ -2228,6 +2252,60 @@ impl Runtime {
         }
         self.current_actor = None;
         Ok(Value::nil())
+    }
+
+    /// Use the scheduler's command admission and terminal-event path when
+    /// a synchronous ask needs to drain queued workflow commands. Do not
+    /// execute a queued handler directly: that loses its journal identity,
+    /// failure event and saga compensation.
+    fn flush_workflow_mailbox(&mut self, actor_id: u64) -> crate::types::NuResult<()> {
+        let error = |msg: &str| NuError::VMError {
+            msg: msg.into(),
+            span: Span::default(),
+        };
+        for _ in 0..32 {
+            let actor = self
+                .actors
+                .get(&actor_id)
+                .ok_or_else(|| error("workflow mailbox target is unavailable"))?;
+            if self.current_actor == Some(actor_id) || actor.current_workflow_activation.is_some() {
+                return Err(error(
+                    "reentrant synchronous workflow dispatch is unsupported",
+                ));
+            }
+            if actor.suspended_execution.is_some()
+                || !matches!(
+                    actor.state,
+                    ActorState::Running | ActorState::Created | ActorState::Waiting
+                )
+            {
+                return Err(error("workflow is suspended or unavailable"));
+            }
+            if actor.mailbox.is_empty() {
+                return Ok(());
+            }
+            let saved_actor = self.current_actor;
+            let saved_trace = self.current_trace;
+            let result = self.step_actor_with_mode(actor_id, false);
+            self.current_actor = saved_actor;
+            self.current_trace = saved_trace;
+            result?;
+        }
+        // Do not allow the ask to overtake unprocessed queued commands.
+        match self.actors.get(&actor_id) {
+            Some(actor)
+                if actor.mailbox.is_empty()
+                    && actor.suspended_execution.is_none()
+                    && actor.current_workflow_activation.is_none()
+                    && matches!(
+                        actor.state,
+                        ActorState::Running | ActorState::Created | ActorState::Waiting
+                    ) =>
+            {
+                Ok(())
+            }
+            _ => Err(error("synchronous workflow mailbox drain did not finish")),
+        }
     }
 
     /// Process all pending messages in an actor's mailbox synchronously.
@@ -3863,6 +3941,16 @@ impl Runtime {
 
     #[tracing::instrument(level = "trace", skip(self))]
     pub fn step_actor(&mut self, actor_id: u64) {
+        if let Err(error) = self.step_actor_with_mode(actor_id, true) {
+            tracing::error!(actor_id, %error, "actor dispatch failed");
+        }
+    }
+
+    fn step_actor_with_mode(
+        &mut self,
+        actor_id: u64,
+        allow_suspend: bool,
+    ) -> crate::types::NuResult<()> {
         self.current_actor = Some(actor_id);
 
         // If the actor yielded at a JIT safepoint, resume it inline before
@@ -3887,7 +3975,7 @@ impl Runtime {
                 Some(a) => a,
                 None => {
                     self.current_actor = None;
-                    return;
+                    return Ok(());
                 }
             };
             match actor.state {
@@ -3908,7 +3996,7 @@ impl Runtime {
                 }
                 _ => {
                     self.current_actor = None;
-                    return;
+                    return Ok(());
                 }
             }
         };
@@ -3976,7 +4064,10 @@ impl Runtime {
                                 "nulang-workflow: refusing command execution after durable admission failed"
                             );
                             self.current_actor = None;
-                            return;
+                            return Err(NuError::VMError {
+                                msg: format!("durable workflow dispatch failed: {error}"),
+                                span: Span::default(),
+                            });
                         }
                         Err(_) => {}
                     }
@@ -3999,7 +4090,7 @@ impl Runtime {
                 }
                 self.checkpoint_actor(actor_id);
                 self.current_actor = None;
-                return;
+                return Ok(());
             }
 
             // Intercept procedural-memory behaviors generated by compile_agent.
@@ -4033,7 +4124,10 @@ impl Runtime {
                                 "nulang-workflow: refusing command execution after durable admission failed"
                             );
                             self.current_actor = None;
-                            return;
+                            return Err(NuError::VMError {
+                                msg: format!("durable workflow dispatch failed: {error}"),
+                                span: Span::default(),
+                            });
                         }
                         Err(_) => {}
                     }
@@ -4143,7 +4237,7 @@ impl Runtime {
                 }
                 self.checkpoint_actor(actor_id);
                 self.current_actor = None;
-                return;
+                return Ok(());
             }
 
             // Backend dispatch: WASM component actors are handled by the
@@ -4153,12 +4247,12 @@ impl Runtime {
                     Some(a) => a,
                     None => {
                         self.current_actor = None;
-                        return;
+                        return Ok(());
                     }
                 };
                 if let crate::runtime::actor::ActorBackend::WasmComponent { .. } = &actor.backend {
                     self.current_actor = None;
-                    return; // stub: WASM component runtime not yet integrated
+                    return Ok(()); // stub: WASM component runtime not yet integrated
                 }
             }
 
@@ -4206,7 +4300,10 @@ impl Runtime {
                                         "nulang-workflow: refusing command execution after atomic durable admission failed"
                                     );
                                     self.current_actor = None;
-                                    return;
+                                    return Err(NuError::VMError {
+                                        msg: format!("durable workflow dispatch failed: {error}"),
+                                        span: Span::default(),
+                                    });
                                 }
                             }
                         }
@@ -4236,7 +4333,10 @@ impl Runtime {
                                     "nulang-workflow: refusing command execution after durable admission failed"
                                 );
                                 self.current_actor = None;
-                                return;
+                                return Err(NuError::VMError {
+                                    msg: format!("durable workflow dispatch failed: {error}"),
+                                    span: Span::default(),
+                                });
                             }
                             Err(_) => {}
                         }
@@ -4279,7 +4379,10 @@ impl Runtime {
                                 "nulang-workflow: refusing command execution after durable admission failed"
                             );
                             self.current_actor = None;
-                            return;
+                            return Err(NuError::VMError {
+                                msg: format!("durable workflow dispatch failed: {error}"),
+                                span: Span::default(),
+                            });
                         }
                         Err(_) => {}
                     }
@@ -4289,7 +4392,7 @@ impl Runtime {
                 // scheduler-driven behavior invocation. Nested synchronous
                 // entry points (ask_actor_sync) force it back off.
                 let saved_suspend = self.suspend_enabled;
-                self.suspend_enabled = true;
+                self.suspend_enabled = allow_suspend;
                 let result = self.run_bytecode_behavior(actor_id, behavior_idx, &payload);
                 self.suspend_enabled = saved_suspend;
                 match result {
@@ -4317,7 +4420,7 @@ impl Runtime {
                         if self.actor_is_workflow(actor_id) {
                             let seq = self.next_sequence(actor_id);
                             let step_name = self.step_name_for(actor_id, behavior_idx);
-                            let _ = self.persistence.append_workflow_event(
+                            if let Err(error) = self.persistence.append_workflow_event(
                                 actor_id,
                                 WorkflowEvent::StepFailed {
                                     sequence: seq,
@@ -4325,7 +4428,18 @@ impl Runtime {
                                     step_name,
                                     error: format!("{}", e),
                                 },
-                            );
+                            ) {
+                                if let Some(actor) = self.actors.get_mut(&actor_id) {
+                                    actor.state = ActorState::Suspended;
+                                }
+                                self.current_actor = None;
+                                return Err(NuError::VMError {
+                                    msg: format!(
+                                        "durable workflow failure event was not recorded: {error}"
+                                    ),
+                                    span: Span::default(),
+                                });
+                            }
                             self.run_saga_compensation(actor_id, behavior_idx);
                         }
                         processed = false;
@@ -4370,18 +4484,32 @@ impl Runtime {
                             );
                         }
                         self.current_actor = None;
-                        return;
+                        return Err(NuError::VMError {
+                            msg: format!("durable workflow dispatch failed: {error}"),
+                            span: Span::default(),
+                        });
                     }
                 } else {
                     let seq = self.next_sequence(actor_id);
-                    let _ = self.persistence.append_workflow_event(
+                    if let Err(error) = self.persistence.append_workflow_event(
                         actor_id,
                         WorkflowEvent::StepCompleted {
                             sequence: seq,
                             activation: workflow_activation,
                             step_name,
                         },
-                    );
+                    ) {
+                        if let Some(actor) = self.actors.get_mut(&actor_id) {
+                            actor.state = ActorState::Suspended;
+                        }
+                        self.current_actor = None;
+                        return Err(NuError::VMError {
+                            msg: format!(
+                                "durable workflow completion event was not recorded: {error}"
+                            ),
+                            span: Span::default(),
+                        });
+                    }
                     self.checkpoint_actor(actor_id);
                 }
             }
@@ -4389,7 +4517,7 @@ impl Runtime {
                 Some(a) => a,
                 None => {
                     self.current_actor = None;
-                    return;
+                    return Ok(());
                 }
             };
             actor.current_workflow_activation = None;
@@ -4406,6 +4534,7 @@ impl Runtime {
             }
         }
         self.current_actor = None;
+        Ok(())
     }
 
     fn actor_is_persistent(&self, actor_id: u64) -> bool {

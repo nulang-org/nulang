@@ -719,6 +719,21 @@ impl crate::vm::ActorVmCallbacks for RuntimeVmCallbacks {
         crate::vm::Value::nil()
     }
 
+    fn ask_actor_checked(
+        &mut self,
+        target: crate::vm::Value,
+        behavior_id: u16,
+        args: &[crate::vm::Value],
+    ) -> crate::types::NuResult<crate::vm::Value> {
+        if let Some(actor_id) = target.as_actor_id() {
+            return self
+                .runtime
+                .borrow_mut()
+                .ask_actor_checked(actor_id, behavior_id, args);
+        }
+        Ok(crate::vm::Value::nil())
+    }
+
     fn get_state_field(&self, field: &str) -> crate::vm::Value {
         let rt = self.runtime.borrow();
         if let Some(actor_id) = rt.current_actor {
