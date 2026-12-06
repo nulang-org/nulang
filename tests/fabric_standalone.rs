@@ -1,11 +1,12 @@
 //! Process-level tests for the single-shard Fabric executable.
 #![cfg(all(unix, feature = "cache-server"))]
 
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Duration;
 
 struct Server(Child);
@@ -56,11 +57,34 @@ impl Drop for Temp {
     }
 }
 
+#[test]
+fn ephemeral_port_claims_reject_reuse() {
+    const TEST_PORT: u16 = 65_000;
+    assert!(claim_ephemeral_port(TEST_PORT));
+    assert!(!claim_ephemeral_port(TEST_PORT));
+}
+
+fn claim_ephemeral_port(port: u16) -> bool {
+    static RESERVED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    RESERVED
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .expect("ephemeral port reservation mutex")
+        .insert(port)
+}
+
 fn port() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
+    loop {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        if claim_ephemeral_port(address.port()) {
+            // Keep this process-wide reservation after closing the probe socket:
+            // parallel tests may otherwise receive the same just-released port
+            // before the child server has bound it.
+            drop(listener);
+            return address;
+        }
+    }
 }
 
 fn request(address: SocketAddr, wire: &[u8], expected: &[u8]) {
