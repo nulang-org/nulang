@@ -72,7 +72,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             artifact: nulang-linux-x86_64
           # ubuntu-latest is migrating to 26.04; its cross-architecture
@@ -251,6 +251,23 @@ jobs:
             output="$("$bin" --eval 'perform IO.print("release-smoke")')"
             test "$output" = "release-smoke"
           fi
+
+      - name: Package matching standard library
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          python3 scripts/package_release_stdlib.py --commit "$GITHUB_SHA" --output dist
+          (cd dist && sha256sum -c nulang-stdlib.tar.gz.sha256)
+
+      - name: Upload matching standard library
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        uses: actions/upload-artifact@v7
+        with:
+          name: nulang-stdlib
+          path: |
+            dist/nulang-stdlib.tar.gz
+            dist/nulang-stdlib.tar.gz.sha256
+            dist/nulang-stdlib.commit
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
