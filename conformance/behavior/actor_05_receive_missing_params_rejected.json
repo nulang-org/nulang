@@ -1,0 +1,1 @@
+{"exit_code": 4, "stdout": "", "stderr": "behavior 'Listener.add' expects 2 argument(s), got 1", "proves": "Malformed typed message must be rejected before delivery; no nil-padding of missing arguments."}

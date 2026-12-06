@@ -1,0 +1,1 @@
+{"exit_code": 4, "stdout": "", "stderr": "actor 'Counter' has no behavior 'nosuch'", "proves": "A statically known unknown send must fail closed, never invoke behavior zero."}
