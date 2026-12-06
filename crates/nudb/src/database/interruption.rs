@@ -1,15 +1,21 @@
 use std::cell::Cell;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(test)]
 use super::store::{WalBackedError, WalBackedTablet};
+#[cfg(test)]
 use super::tablet::{KeyRange, TabletDescriptor, TabletError, TabletId, TabletMutation};
+#[cfg(test)]
 use super::wal::{FileWal, WalError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StorageInterruptionPoint {
+pub enum StorageInterruptionPoint {
     WalAfterHeader,
     WalAfterPayload,
     WalAfterChecksum,
@@ -60,15 +66,12 @@ impl Drop for ResetInterruption {
     }
 }
 
-pub(crate) fn with_interruption<T>(
-    point: StorageInterruptionPoint,
-    operation: impl FnOnce() -> T,
-) -> T {
+pub fn with_interruption<T>(point: StorageInterruptionPoint, operation: impl FnOnce() -> T) -> T {
     with_interruption_kind(point, io::ErrorKind::Other, operation)
 }
 
 /// Select a zero-based occurrence of a shared publication hook.
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 pub(crate) fn with_interruption_occurrence<T>(
     point: StorageInterruptionPoint,
     occurrence: usize,
@@ -1722,6 +1725,10 @@ fn managed_wal_storage_full_preserves_receipts_and_blocks_further_writes() {
                 ..
             }))
         ));
+        assert_eq!(
+            managed.journal_has_matching_live_key(b"k", b"k", 10, |_| true),
+            Err(super::tablet::TabletError::RecoveryRequired),
+        );
         assert_eq!(managed.current_sequence(), 1);
         let bytes = fs::read(&path).unwrap();
         assert!(managed
@@ -2454,134 +2461,4 @@ fn interrupted_multi_output_preparation_leaves_active_generation_writable() {
     assert_eq!(managed.current_sequence(), 4);
     drop(managed);
     fs::remove_dir_all(dir).unwrap();
-}
-
-#[cfg(unix)]
-mod managed_journal_fault_tests {
-    use super::*;
-    use crate::database::{
-        managed_storage::ManagedTablet, sst_manifest::ManifestStore, tablet::TransactionId,
-    };
-    use crate::runtime::{DurableTransition, ManagedNuDbTransitionJournal};
-
-    #[test]
-    fn managed_journal_ambiguous_commit_fences_until_reopen() {
-        use crate::database::interruption::{with_interruption, StorageInterruptionPoint};
-        let f = JournalFaultFixture::new();
-        let mut journal = f.open("old");
-        let first = fault_transition(1);
-        let receipt = journal.commit_transition(first.clone()).unwrap();
-        let second = fault_transition(2);
-        assert!(
-            with_interruption(StorageInterruptionPoint::WalAfterSync, || journal
-                .commit_transition(second.clone()))
-            .is_err()
-        );
-        assert!(journal.load_transition(41, 1).is_err());
-        assert!(journal.verify_actor_history(41).is_err());
-        assert!(journal.commit_transition(first.clone()).is_err());
-        drop(journal);
-        let mut journal = f.open("old");
-        assert_eq!(journal.commit_transition(first).unwrap(), receipt);
-        let before = journal.tablet_sequence();
-        assert_eq!(
-            journal.commit_transition(second.clone()).unwrap().digest,
-            second.digest().unwrap()
-        );
-        assert_eq!(journal.tablet_sequence(), before);
-        assert_eq!(
-            journal.verify_actor_history(41).unwrap().unwrap().sequence,
-            2
-        );
-    }
-
-    #[test]
-    fn managed_journal_interrupted_rotation_fences_and_recovers() {
-        use crate::database::interruption::{with_interruption, StorageInterruptionPoint};
-        for point in [
-            StorageInterruptionPoint::RegistryBeforeRename,
-            StorageInterruptionPoint::WalReclaimAfterRename,
-        ] {
-            let f = JournalFaultFixture::new();
-            let mut journal = f.open("old");
-            let first = fault_transition(1);
-            let receipt = journal.commit_transition(first.clone()).unwrap();
-            let before = journal.tablet_sequence();
-            let next = ManifestStore::create(f.0.join("next"), 1, 1).unwrap();
-            assert!(with_interruption(point, || journal.rotate(next, before)).is_err());
-            assert!(journal.load_tail_position(41).is_err());
-            assert!(journal.commit_transition(first.clone()).is_err());
-            drop(journal);
-            let mut journal = f.try_open("old").or_else(|_| f.try_open("next")).unwrap();
-            assert_eq!(journal.commit_transition(first).unwrap(), receipt);
-            assert_eq!(journal.tablet_sequence(), before);
-        }
-    }
-
-    struct JournalFaultFixture(std::path::PathBuf);
-    impl JournalFaultFixture {
-        fn descriptor() -> crate::database::tablet::TabletDescriptor {
-            use crate::database::tablet::{KeyRange, TabletDescriptor, TabletId};
-            TabletDescriptor::new(
-                TabletId::new(1).unwrap(),
-                KeyRange::new(vec![], None).unwrap(),
-                1,
-            )
-            .unwrap()
-        }
-        fn new() -> Self {
-            use crate::database::{
-                generation_registry::GenerationRegistry, store::WalBackedTablet,
-            };
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "managed-fault-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir(&dir).unwrap();
-            for name in ["old", "next", "registry"] {
-                std::fs::create_dir(dir.join(name)).unwrap();
-            }
-            let mut raw = WalBackedTablet::open(Self::descriptor(), dir.join("data.wal")).unwrap();
-            raw.commit_idempotent(TransactionId::new([0; 16]), vec![])
-                .unwrap();
-            let mut manifest = ManifestStore::create(dir.join("old"), 1, 1).unwrap();
-            raw.flush_sst_shadow(&mut manifest, 64).unwrap();
-            raw.seal_sst_recovery(&mut manifest).unwrap();
-            raw.reclaim_to_sealed_sst(&manifest).unwrap();
-            let registry = GenerationRegistry::create(dir.join("registry"), 1, 1).unwrap();
-            drop(ManagedTablet::adopt(raw, registry, manifest).unwrap());
-            Self(dir)
-        }
-        fn try_open(&self, generation: &str) -> io::Result<ManagedNuDbTransitionJournal> {
-            use crate::database::generation_registry::GenerationRegistry;
-            let registry = GenerationRegistry::open(self.0.join("registry"), 1, 1)?;
-            ManagedNuDbTransitionJournal::from_managed(ManagedTablet::open(
-                Self::descriptor(),
-                self.0.join("data.wal"),
-                self.0.join(generation),
-                registry,
-            )?)
-        }
-        fn open(&self, generation: &str) -> ManagedNuDbTransitionJournal {
-            self.try_open(generation).unwrap()
-        }
-    }
-    fn fault_transition(sequence: u64) -> DurableTransition {
-        DurableTransition {
-            version: crate::runtime::DURABLE_TRANSITION_VERSION,
-            actor_id: 41,
-            activation_epoch: 1,
-            sequence,
-            expected_previous_sequence: sequence - 1,
-            command: None,
-            snapshot: None,
-            workflow_events: vec![],
-            domain_events: vec![],
-            durable_effects: vec![],
-            outbox: vec![],
-        }
-    }
 }

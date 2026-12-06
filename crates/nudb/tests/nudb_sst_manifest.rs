@@ -1,6 +1,6 @@
 #![cfg(unix)]
-use nulang::database::indexed_sst::{write_immutable_table, SstHeader};
-use nulang::database::sst_manifest::{Manifest, ManifestStore, TableEntry};
+use nudb::database::indexed_sst::{write_immutable_table, SstHeader};
+use nudb::database::sst_manifest::{Manifest, ManifestStore, TableEntry};
 use std::{
     fs,
     path::{Path, PathBuf},

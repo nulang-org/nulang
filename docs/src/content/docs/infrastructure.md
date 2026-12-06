@@ -46,7 +46,7 @@ NuDB is an **early database-engine prototype** with WAL-backed tablet primitives
 
 It is **not yet a general SQL database or a PostgreSQL replacement**. A database replacement would need much more than durable bytes: query planning, transactions, indexing, replication, migrations, consistent backups and a stable client protocol are all part of the product contract.
 
-See the [database prototype source](https://github.com/nulang-org/nulang/tree/main/src/database).
+See the [database prototype source](https://github.com/nulang-org/nulang/tree/main/crates/nudb/src/database).
 
 ## The direction: one substrate, fewer operational boundaries
 
@@ -98,6 +98,6 @@ No. Storage, backups, networking, security, observability and deployment still e
 
 - [Compare Nulang with Erlang, Elixir, Go, Rust, Akka, Orleans and Ray](/comparisons/)
 - [Actor model](/actors/overview/) · [Distribution](/actors/distribution/) · [Durable workflows](/workflows/overview/)
-- [Fabric roadmap](https://github.com/nulang-org/nulang/blob/main/docs/FABRIC.md) · [NuDB prototype](https://github.com/nulang-org/nulang/tree/main/src/database) · [Temporal adapter design](https://github.com/nulang-org/nulang/blob/main/RFC/0025-temporal-compatibility.md)
+- [Fabric roadmap](https://github.com/nulang-org/nulang/blob/main/docs/FABRIC.md) · [NuDB prototype](https://github.com/nulang-org/nulang/tree/main/crates/nudb/src/database) · [Temporal adapter design](https://github.com/nulang-org/nulang/blob/main/RFC/0025-temporal-compatibility.md)
 
 For context on the systems Nulang draws from, see the official [Redis Streams](https://redis.io/docs/latest/develop/data-types/streams/), [NATS JetStream](https://docs.nats.io/concepts/jetstream) and [Temporal](https://docs.temporal.io/temporal) documentation.

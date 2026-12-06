@@ -29,8 +29,9 @@ pub mod wal;
 #[cfg(unix)]
 mod wal_sst_shadow;
 
-#[cfg(test)]
-mod interruption;
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
+pub mod interruption;
 #[cfg(test)]
 mod model_tests;
 

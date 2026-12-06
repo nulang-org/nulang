@@ -1,5 +1,5 @@
 #![cfg(unix)]
-use nulang::database::{
+use nudb::database::{
     indexed_sst::{write_immutable_table, DiskLookup, IndexedSst, SstHeader},
     sst_manifest::ManifestStore,
     store::WalBackedTablet,
@@ -165,7 +165,7 @@ fn already_published_prefix_must_match_current_wal() {
         [(b"k".as_slice(), history.as_slice())],
     )
     .unwrap();
-    m.append(nulang::database::sst_manifest::TableEntry::inspect(f.0.join("sst"), 1).unwrap())
+    m.append(nudb::database::sst_manifest::TableEntry::inspect(f.0.join("sst"), 1).unwrap())
         .unwrap();
     assert!(db.flush_sst_shadow(&mut m, 1).is_err());
 }
@@ -264,7 +264,7 @@ fn shadow_read_rejects_wrong_sequence_even_when_value_matches() {
         [(b"k".as_slice(), history.as_slice())],
     )
     .unwrap();
-    m.append(nulang::database::sst_manifest::TableEntry::inspect(f.0.join("sst"), 1).unwrap())
+    m.append(nudb::database::sst_manifest::TableEntry::inspect(f.0.join("sst"), 1).unwrap())
         .unwrap();
     assert!(db.read_sst_shadow_at(&m, b"k", 2).is_err());
     assert_eq!(db.read_at(b"k", 2).unwrap(), Some(b"same".as_slice()));

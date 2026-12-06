@@ -239,6 +239,11 @@ jobs:
       - name: Test
         run: cargo test --locked --no-default-features
 
+      - name: Independent NuDB storage suite
+        run: |
+          python3 scripts/test_nudb_boundary.py
+          cargo test --locked -p nudb
+
       - name: Check zero warnings
         run: cargo check --locked --tests --no-default-features
 

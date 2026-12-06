@@ -59,6 +59,9 @@ steps:
       - cargo check --all-targets --no-default-features
       - cargo check --all-targets
       - cargo clippy --all-targets --no-default-features -- -D clippy::correctness
+      - python3 scripts/test_nudb_boundary.py
+      - cargo test --locked -p nudb
+      - cargo clippy --locked -p nudb --all-targets -- -D clippy::correctness
       - cargo test --no-default-features
       - cargo test
       - git diff --check
