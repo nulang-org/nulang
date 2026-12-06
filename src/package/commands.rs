@@ -1064,18 +1064,7 @@ fn nulang_exe(args: &[&str]) -> NuResult<()> {
         }
     }
 
-    // Build a module path from the current lockfile so that
-    // `import @nulang/foo` resolves to the dependency's source directory.
-    let mut module_path = std::env::var("NULANG_MODULE_PATH").unwrap_or_default();
-    if let Some(computed) = build_module_path() {
-        if !module_path.is_empty() {
-            module_path.push(';');
-        }
-        module_path.push_str(&computed);
-    }
-    if !module_path.is_empty() {
-        cmd.env("NULANG_MODULE_PATH", &module_path);
-    }
+    configure_module_path(&mut cmd);
 
     let status = cmd.status().map_err(|e| NuError::PackageError {
         msg: format!("failed to run nulang ({}): {}", exe.display(), e),
@@ -1088,6 +1077,23 @@ fn nulang_exe(args: &[&str]) -> NuResult<()> {
         });
     }
     Ok(())
+}
+
+// Apply the same resolved dependency mappings to every child process, whether
+// its output is inherited or captured for JSON and test reports.
+fn configure_module_path(cmd: &mut Command) {
+    // Build a module path from the current lockfile so that
+    // `import @nulang/foo` resolves to the dependency's source directory.
+    let mut module_path = std::env::var("NULANG_MODULE_PATH").unwrap_or_default();
+    if let Some(computed) = build_module_path() {
+        if !module_path.is_empty() {
+            module_path.push(';');
+        }
+        module_path.push_str(&computed);
+    }
+    if !module_path.is_empty() {
+        cmd.env("NULANG_MODULE_PATH", &module_path);
+    }
 }
 
 /// Build a NULANG_MODULE_PATH string from the current lockfile, mapping each
@@ -1297,6 +1303,7 @@ fn nulang_exe_output(args: &[&str]) -> NuResult<std::process::Output> {
             }
         }
     }
+    configure_module_path(&mut cmd);
     cmd.output().map_err(|e| NuError::PackageError {
         msg: format!("failed to run nulang ({}): {}", exe.display(), e),
         span: Span::default(),
@@ -2073,6 +2080,7 @@ fn run_test_file_impl(file_path: &str, inherit_stdout: bool) -> Result<(), Strin
             }
         }
     }
+    configure_module_path(&mut cmd);
     let output = cmd
         .output()
         .map_err(|e| format!("failed to run nulang: {}", e))?;
