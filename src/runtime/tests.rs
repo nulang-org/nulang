@@ -8869,6 +8869,52 @@ fn workflow_command_is_not_executed_when_durable_admission_fails() {
 }
 
 #[test]
+fn synchronous_workflow_drain_rejects_failed_command_admission() {
+    let mut rt = Runtime::new();
+    let actor_id = rt
+        .try_spawn_workflow_actor(
+            "fail_closed_sync_command",
+            Box::new(|| vec![("count".to_string(), Value::int(0))]),
+            HashMap::new(),
+        )
+        .unwrap();
+    rt.actors
+        .get_mut(&actor_id)
+        .unwrap()
+        .register_behavior("increment", |actor, _| {
+            let count = actor
+                .get_state_field("count")
+                .and_then(|v| v.as_int())
+                .unwrap();
+            actor.set_state_field("count", Value::int(count + 1));
+        });
+    let (store, path) = workflow_broken_json_store();
+    rt.persistence = Box::new(store);
+    rt.send_message(actor_id, "increment", &[]);
+    let increment = rt.behavior_id_for(actor_id, "increment").unwrap();
+    let rt = std::rc::Rc::new(std::cell::RefCell::new(rt));
+    let mut callbacks = RuntimeVmCallbacks::new(rt.clone());
+    let result = crate::vm::ActorVmCallbacks::ask_actor_checked(
+        &mut callbacks,
+        Value::actor_ref(actor_id),
+        increment,
+        &[],
+    );
+    let rt = rt.borrow();
+    let _ = std::fs::remove_file(path);
+    assert!(
+        result.is_err(),
+        "failed admission must reject the synchronous ask"
+    );
+    assert_eq!(
+        rt.actors[&actor_id]
+            .get_state_field("count")
+            .and_then(|v| v.as_int()),
+        Some(0)
+    );
+}
+
+#[test]
 fn workflow_timer_is_not_armed_when_durable_timer_set_fails() {
     let mut rt = Runtime::new();
     let actor_id = rt

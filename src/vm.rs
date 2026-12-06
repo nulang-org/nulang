@@ -236,6 +236,17 @@ pub trait ActorVmCallbacks: std::any::Any + std::fmt::Debug {
         Value::nil()
     }
 
+    /// Checked ask preserves dispatch errors where a runtime supports them.
+    /// The default retains compatibility with standalone and custom callbacks.
+    fn ask_actor_checked(
+        &mut self,
+        target: Value,
+        behavior_id: u16,
+        args: &[Value],
+    ) -> NuResult<Value> {
+        Ok(self.ask_actor(target, behavior_id, args))
+    }
+
     /// Read a field from the current actor's state.  Default returns nil.
     fn get_state_field(&self, _field: &str) -> Value {
         Value::nil()
@@ -5220,9 +5231,9 @@ impl VM {
                     .map(|b| (b.param_count, behavior_idx as u16))
                     .unwrap_or((0, 0));
                 let args: Vec<Value> = (0..param_count).map(|i| frame.regs[i]).collect();
-                let result = self
-                    .actor_callbacks
-                    .ask_actor(actor_val, behavior_id, &args);
+                let result =
+                    self.actor_callbacks
+                        .ask_actor_checked(actor_val, behavior_id, &args)?;
                 frame.regs[instr.op1 as usize] = result;
                 return Ok(());
             }

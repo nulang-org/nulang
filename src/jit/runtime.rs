@@ -498,17 +498,20 @@ thread_local! {
 pub(crate) enum PendingNativeError {
     Runtime(String),
     Effect(String),
+    Ask(crate::types::NuError),
 }
 
 impl PendingNativeError {
     pub(crate) fn into_message(self) -> String {
         match self {
             Self::Runtime(msg) | Self::Effect(msg) => msg,
+            Self::Ask(error) => error.to_string(),
         }
     }
 
     pub(crate) fn into_nu_error(self) -> crate::types::NuError {
         match self {
+            Self::Ask(error) => error,
             Self::Runtime(msg) => {
                 crate::types::NuError::runtime_error(msg, crate::types::Span::default())
             }
@@ -1642,12 +1645,17 @@ macro_rules! define_aot_ask {
         ) -> u64 {
             let args = [$(unsafe { Value::from_bits($arg) }),*];
             try_with_callbacks(|cb| {
-                cb.ask_actor(
+                match cb.ask_actor_checked(
                     unsafe { Value::from_bits(actor_raw) },
                     behavior_raw as u16,
                     &args,
-                )
-                .as_raw()
+                ) {
+                    Ok(value) => value.as_raw(),
+                    Err(error) => {
+                        aot_set_pending_native_error(PendingNativeError::Ask(error));
+                        Value::nil().as_raw()
+                    }
+                }
             })
             .unwrap_or(Value::nil().as_raw())
         }

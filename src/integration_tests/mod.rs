@@ -4416,6 +4416,78 @@ match { a: 2, b: 9 } with {
     }
 
     #[test]
+    fn test_synchronous_workflow_drain_records_journal_and_compensates_once() {
+        let source = r#"
+            workflow SagaAsk {
+                step a {
+                    (self.comp_order = 0, self.step_index = self.step_index + 1)
+                } compensate { self.comp_order = self.comp_order * 10 + 1 }
+                step b {
+                    self.step_index = self.step_index + 1
+                } compensate { self.comp_order = self.comp_order * 10 + 2 }
+                step c { perform Fail.now() }
+                step observe { self.comp_order }
+            }
+            let w = spawn SagaAsk {} in { w }
+        "#;
+        let rt = Rc::new(RefCell::new(Runtime::new()));
+        let (value, _) = run_source_with_runtime(source, rt.clone()).unwrap();
+        let actor_id = value.as_actor_id().expect("workflow reference");
+        let mut rt = rt.borrow_mut();
+        for behavior in ["a", "b", "c"] {
+            let id = rt
+                .behavior_id_for(actor_id, behavior)
+                .expect("declared step");
+            rt.send_message_by_id(actor_id, id, &[]);
+        }
+        let observe = rt.behavior_id_for(actor_id, "observe").unwrap();
+        assert_eq!(
+            rt.ask_actor_sync(actor_id, observe, &[]).unwrap().as_int(),
+            Some(21)
+        );
+        let failures = rt.workflow_failures();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].0, "c");
+        let events = rt.persistence.read_workflow_events(actor_id);
+        let completed: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::StepCompleted { step_name, .. } => Some(step_name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(completed, ["a", "b"]);
+        let compensated: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::SagaCompensated { step_name, .. } => Some(step_name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(compensated, ["b", "a"]);
+        let journal = rt.persistence.read_journal(actor_id);
+        let admitted: Vec<_> = journal.iter().map(|entry| entry.behavior_id).collect();
+        let expected: Vec<_> = ["a", "b", "c"]
+            .into_iter()
+            .map(|name| rt.behavior_id_for(actor_id, name).unwrap())
+            .collect();
+        assert_eq!(
+            admitted, expected,
+            "queued commands require durable admission in mailbox order"
+        );
+        rt.run_scheduler();
+        assert_eq!(
+            rt.ask_actor_sync(actor_id, observe, &[]).unwrap().as_int(),
+            Some(21)
+        );
+        assert_eq!(
+            serde_json::to_value(rt.persistence.read_workflow_events(actor_id)).unwrap(),
+            serde_json::to_value(events).unwrap(),
+            "a stale ready token must not repeat a workflow command or compensation"
+        );
+    }
+
+    #[test]
     fn test_workflow_durable_timer_recovery() {
         // A workflow step sets a durable timer. After a simulated restart the
         // timer is re-armed from the journal and, once it fires, the workflow
