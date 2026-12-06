@@ -13,6 +13,14 @@ fn main() {
     perform IO.print("all_pos=" + perform Int.to_string(b2i(all(is_pos, [1, 2, 3]))))
     perform IO.print("all_mixed=" + perform Int.to_string(b2i(all(is_pos, [1, -2, 3]))))
     perform IO.print("all_empty=" + perform Int.to_string(b2i(all(is_pos, []))))
-    perform IO.print("find_even=" + perform Int.to_string(find(is_even, [1, 2, 3])))
-    perform IO.print("find_miss=" + perform Int.to_string(find(is_even, [1, 3, 5])))
+    let found = match find(is_even, [1, 2, 3]) {
+        | Some(n) => n
+        | None => -1
+    }
+    perform IO.print("find_even=" + perform Int.to_string(found))
+    let missing = match find(is_even, [1, 3, 5]) {
+        | Some(n) => n
+        | None => -1
+    }
+    perform IO.print("find_miss=" + perform Int.to_string(missing))
 }

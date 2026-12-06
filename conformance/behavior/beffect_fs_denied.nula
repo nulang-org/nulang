@@ -1,0 +1,4 @@
+// No resource grant: the compiler must reject before any filesystem effect.
+fn main() {
+    perform FS.write("nulang_conformance_denied.txt", "must not be written")
+}
