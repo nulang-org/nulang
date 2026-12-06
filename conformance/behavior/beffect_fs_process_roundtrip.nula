@@ -1,0 +1,10 @@
+// Exercise filesystem and subprocess effects together in the isolated fixture cwd.
+fn main() {
+    let p = "nulang_conformance_roundtrip.txt"
+    perform IO.print(perform FS.exists(p))
+    perform FS.write(p, "first")
+    perform FS.append(p, "-second")
+    perform IO.print(perform Process.run("cat nulang_conformance_roundtrip.txt"))
+    perform IO.print(perform FS.read(p))
+    perform IO.print(perform FS.exists(p))
+}

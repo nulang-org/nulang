@@ -1,1 +1,1 @@
-{ "exit_code": 4, "stdout": "", "stderr": "Error: Type error", "proves": "RFC 0008 migration pairs are now validated at compile time: a version-3 entity cannot skip directly from schema 1 to 3." }
+{"exit_code": 4, "stdout": "", "stderr": "migration must advance exactly one schema version; found 1 -> 3", "proves": "RFC 0008 migration pairs are now validated at compile time: a version-3 entity cannot skip directly from schema 1 to 3."}

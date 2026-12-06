@@ -1,5 +1,6 @@
+import stdlib::string
 fn main() {
-    // argv[1] is the script path passed by the conformance runner.
-    let a1 = perform System.arg(1)
-    perform IO.print(a1)
+    perform IO.print(perform System.arg(1))
+    perform IO.print(perform System.arg(2))
+    perform IO.print(ends_with(perform System.arg(3), "/beffect_system_arg.nula"))
 }
