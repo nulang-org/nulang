@@ -2,7 +2,7 @@
 // `send remote` enforces val|tag|linear (network-sendable) capabilities.
 // A `ref` argument is not network-sendable, so this must error.
 actor Sink {
-    behavior recv(x: Int) { perform IO.print(x) }
+    behavior recv(x: &ref Int) { perform IO.print(x) }
 }
 fn main() {
     let s = spawn Sink {}
