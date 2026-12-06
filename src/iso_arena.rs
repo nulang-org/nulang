@@ -389,19 +389,41 @@ fn may_ptr_sets(module: &CodeModule) -> Vec<RegSet> {
     let n = instrs.len();
     let mut in_sets: Vec<RegSet> = vec![[0; 4]; n];
     let mut worklist: Vec<usize> = Vec::new();
+    // Reachability is independent of whether a may-pointer state has bits.
+    let mut reached = vec![false; n];
 
     // Entry points: module entry takes no arguments; every function-table
     // target conservatively receives unknown (pointer-suspect) arguments.
     let entry = module.entry_point.unwrap_or(0);
     if entry < n {
+        reached[entry] = true;
         worklist.push(entry);
     }
-    for &off in &module.function_table {
-        let off = off as usize;
+    // Behavior/compensation and effect-handler entries can be reached by
+    // runtime dispatch rather than a static jump. Their incoming registers
+    // are unknown, including retained registers in effect handler frames.
+    let roots = module
+        .function_table
+        .iter()
+        .copied()
+        .chain(
+            module
+                .behaviors
+                .iter()
+                .flat_map(|b| std::iter::once(b.code_offset).chain(b.compensate_offset)),
+        )
+        .chain(module.handler_tables.iter().flat_map(|t| {
+            t.bindings
+                .iter()
+                .map(|b| b.handler_offset)
+                .chain(t.fallback_offset)
+        }));
+    for off in roots {
         if off < n {
             for r in 0..=255u8 {
                 regset_insert(&mut in_sets[off], r);
             }
+            reached[off] = true;
             worklist.push(off);
         }
     }
@@ -448,9 +470,19 @@ fn may_ptr_sets(module: &CodeModule) -> Vec<RegSet> {
                     regset_remove(&mut out, instr.op3);
                 }
             }
-            IAdd | ISub | IMul | IDiv | IMod | IPow | Xor | Shl | Shr | BitAnd | BitOr | FAdd
-            | FSub | FMul | FDiv | FMod | FPow | ICmpEq | ICmpLt | ICmpGt | ICmpLe | ICmpGe
-            | FCmpEq | FCmpLt | FCmpGt | SCmpEq | And | Or => regset_remove(&mut out, instr.op3),
+            // Dynamic IAdd can allocate a heap string when either operand
+            // is a string (VM and native helper fallback). Only two
+            // pointer-free inputs prove the result cannot be a pointer.
+            IAdd => {
+                if regset_contains(&set, instr.op1) || regset_contains(&set, instr.op2) {
+                    regset_insert(&mut out, instr.op3);
+                } else {
+                    regset_remove(&mut out, instr.op3);
+                }
+            }
+            ISub | IMul | IDiv | IMod | IPow | Xor | Shl | Shr | BitAnd | BitOr | FAdd | FSub
+            | FMul | FDiv | FMod | FPow | ICmpEq | ICmpLt | ICmpGt | ICmpLe | ICmpGe | FCmpEq
+            | FCmpLt | FCmpGt | SCmpEq | And | Or => regset_remove(&mut out, instr.op3),
             FToS => regset_insert(&mut out, instr.op1),
             ArrLen => regset_remove(&mut out, instr.op2),
             ArrLoad | FieldL | RecL => regset_insert(&mut out, instr.op3),
@@ -470,7 +502,8 @@ fn may_ptr_sets(module: &CodeModule) -> Vec<RegSet> {
             continue; // malformed target: no propagation (sites reject anyway)
         };
         for s in succs {
-            let mut changed = false;
+            let mut changed = !reached[s];
+            reached[s] = true;
             for w in 0..4 {
                 let merged = in_sets[s][w] | out[w];
                 if merged != in_sets[s][w] {
@@ -706,6 +739,171 @@ mod tests {
     }
 
     // -- Escape analysis ----------------------------------------------------
+
+    #[test]
+    fn pointer_analysis_crosses_zero_state_prefix_before_nested_allocations() {
+        // Regression: a reachable Nop/Const0 prefix leaves the may-pointer
+        // state empty. We must still visit successors, or an outer container
+        // can be classified arena-safe while a heap-owned child is stored
+        // into it without the ORCA retain barrier.
+        let m = send_module(
+            vec![
+                Instruction::new0(OpCode::Nop),
+                Instruction::new1(OpCode::Const0, 0),
+                arr_alloc(0, 1),
+                arr_alloc(0, 2),
+                Instruction::new3(OpCode::ArrStore, 1, 0, 2),
+                Instruction::new1(OpCode::Drop, 1),
+                Instruction::new1(OpCode::Drop, 2),
+                Instruction::new0(OpCode::Halt),
+            ],
+            0,
+        );
+        let state = may_ptr_sets(&m);
+        assert!(
+            regset_contains(&state[4], 2),
+            "pointer analysis must reach stores after zero-pointer prefixes"
+        );
+        let qualified = qualifying_alloc_sites(&m);
+        assert!(
+            !qualified.contains(&2),
+            "outer container must not use arena when it stores a heap pointer"
+        );
+        assert!(!qualified.contains(&3), "stored child must not qualify");
+    }
+
+    #[test]
+    fn pointer_analysis_joins_pointer_and_scalar_branches_after_empty_prefix() {
+        // A branch that allocates a child must taint the store after the join,
+        // even when its alternate branch leaves the register scalar and both
+        // branches originate behind a pointer-free entry prefix.
+        let m = send_module(
+            vec![
+                Instruction::new1(OpCode::Const0, 0),         // 0: array length
+                jmp_t(0, 3),                                  // 1: true -> 4, false -> 2
+                arr_alloc(0, 2),                              // 2: child pointer on one path
+                jmp_t(0, 2),                                  // 3: true -> 5, false -> 4
+                Instruction::new1(OpCode::Const0, 2),         // 4: scalar on other paths
+                arr_alloc(0, 1),                              // 5: outer array
+                Instruction::new3(OpCode::ArrStore, 1, 0, 2), // 6: join
+                Instruction::new1(OpCode::Drop, 1),
+                Instruction::new1(OpCode::Drop, 2),
+                Instruction::new0(OpCode::Halt),
+            ],
+            0,
+        );
+        let state = may_ptr_sets(&m);
+        assert!(
+            regset_contains(&state[6], 2),
+            "pointer possibility from either branch must survive at the join"
+        );
+        assert!(
+            !qualifying_alloc_sites(&m).contains(&5),
+            "an arena container cannot receive an optionally pointer-valued child"
+        );
+    }
+
+    #[test]
+    fn pointer_analysis_preserves_dynamic_string_add_result() {
+        let mut m = send_module(
+            vec![
+                Instruction::new3(OpCode::ConstU, 0, 0, 2),
+                Instruction::new1(OpCode::Const1, 0),
+                arr_alloc(0, 1),
+                Instruction::new3(OpCode::IAdd, 2, 0, 3),
+                Instruction::new3(OpCode::ArrStore, 1, 0, 3),
+                Instruction::new1(OpCode::Drop, 1),
+                Instruction::new1(OpCode::Drop, 3),
+                Instruction::new0(OpCode::Halt),
+            ],
+            0,
+        );
+        m.constants
+            .push(crate::bytecode::Constant::String("x".into()));
+        assert!(regset_contains(&may_ptr_sets(&m)[4], 3));
+        assert!(!qualifying_alloc_sites(&m).contains(&2));
+    }
+
+    #[test]
+    fn pointer_analysis_retains_scalar_integer_add_eligibility() {
+        let m = send_module(
+            vec![
+                Instruction::new1(OpCode::Const1, 0),
+                arr_alloc(0, 1),
+                Instruction::new3(OpCode::IAdd, 0, 0, 3),
+                Instruction::new3(OpCode::ArrStore, 1, 0, 3),
+                Instruction::new1(OpCode::Drop, 1),
+                Instruction::new0(OpCode::Halt),
+            ],
+            0,
+        );
+        assert!(!regset_contains(&may_ptr_sets(&m)[3], 3));
+        assert!(qualifying_alloc_sites(&m).contains(&1));
+    }
+
+    #[test]
+    fn pointer_analysis_seeds_independent_behavior_and_compensation_entries() {
+        let mut m = send_module(
+            vec![
+                Instruction::new0(OpCode::Halt),
+                Instruction::new1(OpCode::Const1, 0),
+                arr_alloc(0, 1),
+                Instruction::new3(OpCode::ArrStore, 1, 0, 2),
+                Instruction::new1(OpCode::Drop, 1),
+                Instruction::new0(OpCode::Halt),
+            ],
+            0,
+        );
+        let behavior = crate::bytecode::BehaviorTableEntry {
+            name: "test".into(),
+            param_count: 3,
+            code_offset: 1,
+            local_count: 3,
+            effect_mask: 0,
+            compensate_offset: None,
+            content_hash: None,
+            source_location: None,
+            parallel_branches: None,
+        };
+        m.behaviors.push(behavior);
+        assert!(regset_contains(&may_ptr_sets(&m)[3], 2));
+        assert!(!qualifying_alloc_sites(&m).contains(&2));
+        m.behaviors[0].code_offset = 0;
+        m.behaviors[0].compensate_offset = Some(1);
+        assert!(regset_contains(&may_ptr_sets(&m)[3], 2));
+        assert!(!qualifying_alloc_sites(&m).contains(&2));
+    }
+
+    #[test]
+    fn pointer_analysis_seeds_effect_handler_and_fallback_entries() {
+        let mut m = send_module(
+            vec![
+                Instruction::new0(OpCode::Halt),
+                Instruction::new1(OpCode::Const1, 0),
+                arr_alloc(0, 1),
+                Instruction::new3(OpCode::ArrStore, 1, 0, 2),
+                Instruction::new1(OpCode::Drop, 1),
+                Instruction::new0(OpCode::Halt),
+            ],
+            0,
+        );
+        m.handler_tables.push(crate::bytecode::HandlerTable {
+            bindings: vec![crate::bytecode::HandlerBinding {
+                effect_name: "test".into(),
+                handler_offset: 1,
+                arg_count: 3,
+                result_reg: 0,
+                single_shot: false,
+            }],
+            fallback_offset: None,
+        });
+        assert!(regset_contains(&may_ptr_sets(&m)[3], 2));
+        assert!(!qualifying_alloc_sites(&m).contains(&2));
+        m.handler_tables[0].bindings.clear();
+        m.handler_tables[0].fallback_offset = Some(1);
+        assert!(regset_contains(&may_ptr_sets(&m)[3], 2));
+        assert!(!qualifying_alloc_sites(&m).contains(&2));
+    }
 
     #[test]
     fn qualifies_when_dropped_before_halt() {
