@@ -1,1 +1,1 @@
-{ "exit_code": 0, "stdout": "main-done\nset-total\ntotal=42" }
+{"exit_code": 0, "stdout": "42"}

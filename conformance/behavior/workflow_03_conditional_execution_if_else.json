@@ -1,1 +1,1 @@
-{ "exit_code": 0, "stdout": "main-done\ncond-true\ncond-false" }
+{"exit_code": 0, "stdout": "12"}

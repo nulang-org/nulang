@@ -87,3 +87,44 @@ fn local_dependency_json_test() {
         "{output}"
     );
 }
+
+fn lock_field(lockfile: &str, key: &str) -> String {
+    let prefix = format!("{key} = ");
+    lockfile
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .expect("lockfile must contain requested field")
+        .to_owned()
+}
+
+#[test]
+fn nested_dependency_mutation_changes_strong_source_identity_not_legacy_hash() {
+    let f = Fixture::new();
+    ok(f.run(&["build"]));
+    let path = f.0.join("app/Nulang.lock");
+    let before = std::fs::read_to_string(&path).unwrap();
+    let legacy = lock_field(&before, "content_hash");
+    let source = lock_field(&before, "source_id");
+    ok(f.run(&["build"]));
+    assert_eq!(before, std::fs::read_to_string(&path).unwrap());
+    std::fs::write(
+        f.0.join("util/src/lib.nula"),
+        "pub fn answer() -> Int = 43\n",
+    )
+    .unwrap();
+    ok(f.run(&["build"]));
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        legacy,
+        lock_field(&after, "content_hash"),
+        "legacy pin semantics are frozen"
+    );
+    assert_ne!(
+        source,
+        lock_field(&after, "source_id"),
+        "canonical source identity must track nested source edits"
+    );
+    assert_eq!(ok(f.run(&["run"])).trim(), "43");
+    ok(f.run(&["build"]));
+    assert_eq!(after, std::fs::read_to_string(&path).unwrap());
+}

@@ -1,26 +1,19 @@
-// SPEC2 10.7: `for x in array body` loops within workflow steps, with
-// state accumulated across iterations (via a mutable `var`).
+// Replay-safe state observation: durable steps never perform ambient IO.
 workflow LoopWf {
   step sum_items {
     {
       let items = [10, 20, 30]
-      var total = 0 in
-      {
-        for x in items {
-          total = total + x
-        }
-        perform IO.print("sum=" + perform Int.to_string(total))
+      var total = 0 in {
+        for x in items { total = total + x }
+        self.total = total
       }
     }
   }
+  step read_total { self.total }
 }
-
-actor Dummy {
-  behavior noop() { 0 }
-}
-
+actor Dummy { behavior noop() { 0 } }
 fn main() {
   let w = spawn LoopWf {}
   send w sum_items()
-  perform IO.print("main-done")
+  perform IO.print(ask w read_total())
 }

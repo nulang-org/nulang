@@ -1,29 +1,16 @@
-// SPEC2 10.6: a `parallel { ... }` block declares steps that execute and
-// the workflow waits for all branches before continuing to the next step.
-// (The current runtime executes branches sequentially inside a synthetic
-// step, but all branches complete and the aggregate runs only after.)
+// Replay-safe state observation: durable steps never perform ambient IO.
 workflow ParallelProcessing {
   parallel {
-    step gather_a {
-      perform IO.print("gathering A")
-    }
-    step gather_b {
-      perform IO.print("gathering B")
-    }
+    step gather_a { self.a = 10 }
+    step gather_b { self.b = 20 }
   }
-
-  step aggregate_results {
-    perform IO.print("aggregating")
-  }
+  step aggregate_results { self.result = self.a + self.b }
+  step read_result { self.result }
 }
-
-actor Dummy {
-  behavior noop() { 0 }
-}
-
+actor Dummy { behavior noop() { 0 } }
 fn main() {
   let w = spawn ParallelProcessing {}
   send w parallel_0()
   send w aggregate_results()
-  perform IO.print("main-done")
+  perform IO.print(ask w read_result())
 }

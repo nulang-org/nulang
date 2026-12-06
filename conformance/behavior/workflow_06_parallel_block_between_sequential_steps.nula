@@ -1,33 +1,24 @@
-// SPEC2 10.4/10.6: a parallel block sits between sequential steps; the
-// preceding step runs first, then all parallel branches, then the
-// following step — the block is a barrier that completes every branch.
+// Replay-safe state observation: durable steps never perform ambient IO.
 workflow BarrierWf {
   step prepare {
-    perform IO.print("prepare")
+    {
+      self.a = 0
+      self.b = 0
+      self.result = 0
+    }
   }
-
   parallel {
-    step branch_one {
-      perform IO.print("branch-1")
-    }
-    step branch_two {
-      perform IO.print("branch-2")
-    }
+    step branch_one { self.a = 10 }
+    step branch_two { self.b = 20 }
   }
-
-  step finalize {
-    perform IO.print("finalize")
-  }
+  step finalize { self.result = self.a + self.b }
+  step read_result { self.result }
 }
-
-actor Dummy {
-  behavior noop() { 0 }
-}
-
+actor Dummy { behavior noop() { 0 } }
 fn main() {
   let w = spawn BarrierWf {}
   send w prepare()
   send w parallel_0()
   send w finalize()
-  perform IO.print("main-done")
+  perform IO.print(ask w read_result())
 }

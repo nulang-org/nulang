@@ -1,29 +1,15 @@
-// SPEC2 10.2/10.3/10.4: workflow declaration with steps; steps run in
-// declaration order (sequential execution is the default mode).
-workflow OrderFulfillment {
-  step receive_order {
-    perform IO.print("Processing order")
-  }
-
-  step validate_inventory {
-    perform IO.print("Checking stock")
-  }
-
-  step charge_payment {
-    perform IO.print("Charging payment")
-  }
+// Replay-safe state observation: durable steps never perform ambient IO.
+workflow Order {
+  step receive_order { self.order = 1 }
+  step validate_inventory { self.order = self.order * 10 + 2 }
+  step charge_payment { self.order = self.order * 10 + 3 }
+  step read_order { self.order }
 }
-
-// Workflow-only files bypass the actor runtime (main.rs has_actors misses
-// Decl::Workflow), so a plain actor declaration keeps the runtime active.
-actor Dummy {
-  behavior noop() { 0 }
-}
-
+actor Dummy { behavior noop() { 0 } }
 fn main() {
-  let w = spawn OrderFulfillment {}
+  let w = spawn Order {}
   send w receive_order()
   send w validate_inventory()
   send w charge_payment()
-  perform IO.print("main-done")
+  perform IO.print(ask w read_order())
 }

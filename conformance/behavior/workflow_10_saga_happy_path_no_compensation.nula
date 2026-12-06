@@ -1,32 +1,23 @@
-// SPEC2 10.8: when every step succeeds, no compensation runs — the
-// happy-path output contains only the step prints, not the compensate
-// bodies.
-workflow SagaHappy {
-  step reserve_inventory {
-    perform IO.print("reserved")
-  } compensate {
-    perform IO.print("released")
+workflow Saga {
+  step reserve {
+    {
+      self.comp_order = 0
+      self.trace = 1
+    }
+  } compensate { self.comp_order = self.comp_order * 10 + 1 }
+  step charge { self.trace = self.trace * 10 + 2 } compensate {
+    self.comp_order = self.comp_order * 10 + 2
   }
-
-  step charge_payment {
-    perform IO.print("charged")
-  } compensate {
-    perform IO.print("refunded")
-  }
-
-  step ship_goods {
-    perform IO.print("shipped")
-  }
+  step ship { self.trace = self.trace * 10 + 3 }
+  step read_trace { self.trace }
+  step read_compensation { self.comp_order }
 }
-
-actor Dummy {
-  behavior noop() { 0 }
-}
-
+actor Dummy { behavior noop() { 0 } }
 fn main() {
-  let w = spawn SagaHappy {}
-  send w reserve_inventory()
-  send w charge_payment()
-  send w ship_goods()
-  perform IO.print("main-done")
+  let w = spawn Saga {}
+  send w reserve()
+  send w charge()
+  send w ship()
+  perform IO.print(ask w read_trace())
+  perform IO.print(ask w read_compensation())
 }
