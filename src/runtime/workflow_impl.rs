@@ -23,6 +23,18 @@ pub(crate) fn next_sequence(rt: &Runtime, actor_id: u64) -> u64 {
     rt.persistence.latest_sequence(actor_id) + 1
 }
 
+fn next_sequence_checked(rt: &Runtime, actor_id: u64) -> std::io::Result<u64> {
+    rt.persistence
+        .latest_sequence_checked(actor_id)?
+        .checked_add(1)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "workflow sequence exhausted",
+            )
+        })
+}
+
 pub(crate) fn actor_is_workflow(rt: &Runtime, actor_id: u64) -> bool {
     rt.actors
         .get(&actor_id)
@@ -74,7 +86,9 @@ fn committed_replay_event(
     replay_id: WorkflowReplayEventId,
 ) -> Result<Option<WorkflowEvent>, ()> {
     let mut committed = None;
-    for workflow_event in rt.persistence.read_workflow_events(actor_id) {
+    for workflow_event in rt.persistence.read_workflow_events_checked(actor_id).map_err(|error| {
+        tracing::error!(actor_id, %error, "nulang-workflow: refusing replay after history read failure");
+    })? {
         if workflow_event.replay_id() != Some(replay_id) {
             continue;
         }
@@ -211,7 +225,7 @@ fn build_actor_snapshot_at_sequence(
 /// commits, signals, compensation) must use this path so storage failure cannot
 /// be mistaken for a committed transition.
 pub(crate) fn try_checkpoint_actor(rt: &mut Runtime, actor_id: u64) -> std::io::Result<()> {
-    let sequence = next_sequence(rt, actor_id);
+    let sequence = next_sequence_checked(rt, actor_id)?;
     let Some(snapshot) = build_actor_snapshot_at_sequence(rt, actor_id, sequence)? else {
         return Ok(());
     };
@@ -252,7 +266,7 @@ pub(crate) fn commit_workflow_command(
                 "workflow command admission requires a live persistent actor",
             )
         })?;
-    let expected_previous_sequence = rt.persistence.latest_sequence(actor_id);
+    let expected_previous_sequence = rt.persistence.latest_sequence_checked(actor_id)?;
     let sequence = expected_previous_sequence.checked_add(1).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -298,7 +312,7 @@ pub(crate) fn commit_step_completed(
     activation: Option<WorkflowActivationId>,
     step_name: String,
 ) -> std::io::Result<()> {
-    let expected_previous_sequence = rt.persistence.latest_sequence(actor_id);
+    let expected_previous_sequence = rt.persistence.latest_sequence_checked(actor_id)?;
     let sequence = expected_previous_sequence.checked_add(1).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -541,7 +555,7 @@ pub(crate) fn append_timer_set(
                 ));
             }
             ReplayDisposition::Append => {
-                let seq = next_sequence(rt, actor_id);
+                let seq = next_sequence_checked(rt, actor_id)?;
                 rt.persistence.append_workflow_event(
                     actor_id,
                     WorkflowEvent::TimerSet {
@@ -560,7 +574,7 @@ pub(crate) fn append_timer_set(
         }
     }
 
-    let seq = next_sequence(rt, actor_id);
+    let seq = next_sequence_checked(rt, actor_id)?;
     rt.persistence
         .append_timer_set(actor_id, seq, name.to_string(), duration_ms)?;
     try_checkpoint_actor(rt, actor_id)?;
@@ -572,7 +586,7 @@ pub(crate) fn append_timer_fired(
     actor_id: u64,
     name: &str,
 ) -> std::io::Result<()> {
-    let seq = next_sequence(rt, actor_id);
+    let seq = next_sequence_checked(rt, actor_id)?;
     rt.persistence
         .append_timer_fired(actor_id, seq, name.to_string())?;
     try_checkpoint_actor(rt, actor_id)?;
@@ -585,7 +599,7 @@ pub(crate) fn append_signal_received(
     name: &str,
     payload: Option<String>,
 ) -> std::io::Result<()> {
-    let seq = next_sequence(rt, actor_id);
+    let seq = next_sequence_checked(rt, actor_id)?;
     rt.persistence
         .append_signal_received(actor_id, seq, name.to_string(), payload)?;
     try_checkpoint_actor(rt, actor_id)?;
@@ -597,7 +611,7 @@ pub(crate) fn append_saga_compensated(
     actor_id: u64,
     step_name: &str,
 ) -> std::io::Result<()> {
-    let seq = next_sequence(rt, actor_id);
+    let seq = next_sequence_checked(rt, actor_id)?;
     rt.persistence
         .append_saga_compensated(actor_id, seq, step_name.to_string())?;
     try_checkpoint_actor(rt, actor_id)?;
