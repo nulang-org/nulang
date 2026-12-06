@@ -446,10 +446,36 @@ impl Resolver {
             }
 
             if let Some(rev) = &detail.rev {
+                // A shallow clone of the moving default branch may not contain
+                // a historical immutable pin. Fetch the exact object, never
+                // substitute the current tip. Other revision expressions keep
+                // their existing checkout semantics.
+                if rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    let output = Command::new("git")
+                        .arg("-C")
+                        .arg(&dest)
+                        .args(["fetch", "--depth", "1", "origin", rev])
+                        .output()
+                        .map_err(|e| NuError::PackageError {
+                            msg: format!("failed to fetch pinned commit '{}': {}", rev, e),
+                            span: Span::default(),
+                        })?;
+                    if !output.status.success() {
+                        return Err(NuError::PackageError {
+                            msg: format!(
+                                "git fetch of pinned commit '{}' failed: {}",
+                                rev,
+                                String::from_utf8_lossy(&output.stderr).trim()
+                            ),
+                            span: Span::default(),
+                        });
+                    }
+                }
                 let output = Command::new("git")
                     .arg("-C")
                     .arg(&dest)
                     .arg("checkout")
+                    .arg("--detach")
                     .arg(rev)
                     .output()
                     .map_err(|e| NuError::PackageError {
@@ -470,6 +496,17 @@ impl Resolver {
             }
 
             let head = git_rev_parse(&dest, "HEAD")?;
+            if let Some(rev) = &detail.rev {
+                if rev.len() == 40
+                    && rev.bytes().all(|b| b.is_ascii_hexdigit())
+                    && !head.eq_ignore_ascii_case(rev)
+                {
+                    return Err(NuError::PackageError {
+                        msg: format!("resolved commit '{}' differs from pin '{}'", head, rev),
+                        span: Span::default(),
+                    });
+                }
+            }
             std::fs::write(&commit_file, format!("{}\n", head)).map_err(|e| {
                 NuError::PackageError {
                     msg: format!("cannot write {}: {}", commit_file.display(), e),
@@ -1058,6 +1095,35 @@ mod tests {
             "a moved branch must invalidate the cache"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_git_dependency_cold_historical_pin() {
+        let dir = fresh_dir("git_cold_history");
+        let remote = dir.join("remote");
+        let app = dir.join("app");
+        let pin = git_remote(&remote, "util", "0.1.0", "fn main() { 1 }");
+        std::fs::write(remote.join("lib.nula"), "fn main() { 2 }").unwrap();
+        let moved = git_commit_all(&remote, "second");
+        assert_ne!(pin, moved);
+        write_manifest(
+            &app,
+            "app",
+            "1.0.0",
+            &format!(
+                "util = {{ git = \"file://{}\", rev = \"{}\" }}\n",
+                remote.display(),
+                pin
+            ),
+        );
+        let manifest = Manifest::load(&app).unwrap();
+        let lock = resolve(&app, &manifest).unwrap().to_lockfile();
+        assert_eq!(lock.package[0].commit, pin);
+        assert_eq!(
+            std::fs::read_to_string(app.join(".nula/git/util/lib.nula")).unwrap(),
+            "fn main() { 1 }"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
