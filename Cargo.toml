@@ -183,7 +183,6 @@ wasmtime = { version = "48.0.11", optional = true, default-features = false, fea
 wat = { version = "1.254", optional = true }
 blake3 = "1.8"
 rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "ring", "logging"] }
-rustls-pemfile = { version = "2" }
 ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }
 # Minimum patched curve version for RUSTSEC-2026-0620.
 curve25519-dalek = { version = "5.1.0", default-features = false }

@@ -61,6 +61,11 @@ use crate::vm::Value;
 #[cfg(feature = "tcp")]
 use tracing::warn;
 
+#[cfg(feature = "tcp")]
+mod pem;
+#[cfg(feature = "tcp")]
+use pem::{parse_pem_cert, parse_pem_cert_chain, parse_pem_key};
+
 // ---------------------------------------------------------------------------
 // TLS configuration
 // ---------------------------------------------------------------------------
@@ -201,54 +206,12 @@ impl TlsConfig {
         match self {
             TlsConfig::MutualTls {
                 server_cert_pem, ..
-            } => {
-                let certs = rustls_pemfile::certs(&mut server_cert_pem.as_slice())
-                    .collect::<Result<Vec<_>, _>>()
-                    .ok()?;
-                certs.first().map(|c| c.clone().to_vec())
-            }
+            } => parse_pem_cert(server_cert_pem)
+                .ok()
+                .map(|cert| cert.to_vec()),
             TlsConfig::PlaintextInsecure => None,
         }
     }
-}
-
-/// Parse a single PEM-encoded X.509 certificate.
-#[cfg(feature = "tcp")]
-fn parse_pem_cert(pem: &[u8]) -> io::Result<rustls::pki_types::CertificateDer<'static>> {
-    let certs: Vec<rustls::pki_types::CertificateDer> =
-        rustls_pemfile::certs(&mut std::io::BufReader::new(pem))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("PEM cert: {e}")))?;
-    certs
-        .into_iter()
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty PEM cert"))
-}
-
-/// Parse a chain of PEM-encoded X.509 certificates (at least one).
-#[cfg(feature = "tcp")]
-fn parse_pem_cert_chain(pem: &[u8]) -> io::Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
-    let certs: Vec<rustls::pki_types::CertificateDer> =
-        rustls_pemfile::certs(&mut std::io::BufReader::new(pem))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("PEM cert chain: {e}"))
-            })?;
-    if certs.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "empty PEM cert chain",
-        ));
-    }
-    Ok(certs)
-}
-/// Parse a PEM-encoded private key (PKCS#8 or RSA).
-#[cfg(feature = "tcp")]
-fn parse_pem_key(pem: &[u8]) -> io::Result<rustls::pki_types::PrivateKeyDer<'static>> {
-    let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(pem))
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("PEM key: {e}")))?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty PEM key"))?;
-    Ok(key)
 }
 
 // ---------------------------------------------------------------------------
