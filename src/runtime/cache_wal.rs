@@ -40,11 +40,46 @@ pub enum WalSync {
     Data,
 }
 
+// Explicitly release an acquired lock when its logical owner is dropped.
+// On Unix, closing a descriptor alone can leave flock ownership alive in a
+// duplicate open-file description (for example during a concurrent fork).
+#[derive(Debug)]
+struct LockedFile(File);
+
+impl LockedFile {
+    fn acquire(file: File) -> io::Result<Self> {
+        file.try_lock().map_err(io::Error::other)?;
+        Ok(Self(file))
+    }
+}
+
+impl std::ops::Deref for LockedFile {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for LockedFile {
+    fn deref_mut(&mut self) -> &mut File {
+        &mut self.0
+    }
+}
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 #[derive(Debug)]
 pub struct CacheWal {
-    file: File,
+    file: LockedFile,
     path: PathBuf,
-    lock: File,
+    // A checkpoint shares logical ownership of the stable lock; only the
+    // last owner can release it.
+    lock: std::sync::Arc<LockedFile>,
     limits: WalLimits,
     last_sequence: u64,
     valid_len: u64,
@@ -124,8 +159,8 @@ impl CacheWal {
             .create(true)
             .truncate(false)
             .open(lock_path)?;
-        lock.try_lock().map_err(io::Error::other)?;
-        let (mut file, created) = match OpenOptions::new()
+        let lock = std::sync::Arc::new(LockedFile::acquire(lock)?);
+        let (file, created) = match OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
@@ -137,7 +172,7 @@ impl CacheWal {
             }
             Err(error) => return Err(error),
         };
-        file.try_lock().map_err(io::Error::other)?;
+        let mut file = LockedFile::acquire(file)?;
         if created {
             file.write_all(MAGIC)?;
             file.sync_all()?;
@@ -267,18 +302,18 @@ impl CacheWal {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .open(&temp_path)?;
         let temp = TemporaryJournal(temp_path);
-        file.try_lock().map_err(io::Error::other)?;
+        let mut file = LockedFile::acquire(file)?;
         file.write_all(&checkpoint_header(self.last_sequence, entries))?;
         let mut replacement = CacheWal {
             file,
             path: self.path.clone(),
-            lock: self.lock.try_clone()?,
+            lock: std::sync::Arc::clone(&self.lock),
             limits: self.limits,
             last_sequence: self.last_sequence,
             valid_len: CHECKPOINT_HEADER_BYTES as u64,
@@ -416,6 +451,50 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_wal_owner_drop_releases_lock_despite_inherited_descriptors() {
+        let temp = Temp::new();
+        let path = temp.file();
+        let mut wal = CacheWal::open(&path, WalLimits::default(), |_, _| Ok(())).unwrap();
+        wal.append(b"stable", WalSync::Data).unwrap();
+        // A fork before exec can temporarily retain duplicate open-file descriptions.
+        let inherited_sidecar = wal.lock.try_clone().unwrap();
+        let inherited_journal = wal.file.try_clone().unwrap();
+        assert!(CacheWal::open(&path, WalLimits::default(), |_, _| Ok(())).is_err());
+        drop(wal);
+        let recovered = CacheWal::open(&path, WalLimits::default(), |_, _| Ok(())).unwrap();
+        assert_eq!(recovered.last_sequence(), 1);
+        drop(inherited_sidecar);
+        drop(inherited_journal);
+        drop(recovered);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_wal_checkpoint_does_not_release_live_owner_lock() {
+        let temp = Temp::new();
+        let path = temp.file();
+        let mut wal = CacheWal::open(&path, WalLimits::default(), |_, _| Ok(())).unwrap();
+        wal.append(b"stable", WalSync::Data).unwrap();
+        let inherited_sidecar = wal.lock.try_clone().unwrap();
+        assert!(wal
+            .rotate(1, |_| Err(io::Error::other("injected staging failure")))
+            .is_err());
+        assert!(CacheWal::open(&path, WalLimits::default(), |_, _| Ok(())).is_err());
+        wal.rotate(1, |new| {
+            assert!(CacheWal::open(&path, WalLimits::default(), |_, _| Ok(())).is_err());
+            new.append(b"checkpoint", WalSync::Buffered)?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(CacheWal::open(&path, WalLimits::default(), |_, _| Ok(())).is_err());
+        drop(wal);
+        let recovered = CacheWal::open(&path, WalLimits::default(), |_, _| Ok(())).unwrap();
+        assert_eq!(recovered.last_sequence(), 2);
+        drop(inherited_sidecar);
     }
 
     #[test]
