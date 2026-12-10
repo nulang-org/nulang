@@ -181,6 +181,19 @@ PAT/App token removes that approval step.
 
 ---
 
+## Choose your next step in the Nulang ecosystem
+
+| Project | Start here | Status |
+| --- | --- | --- |
+| Language and runtime | [Installation](#installation), [Quick Start](#quick-start), [Playground](https://nulang.org/playground/) | Alpha; see [stability policy](#project-status--stability) |
+| Editor syntax | [Nulang Syntax](https://github.com/nulang-org/nulang-syntax) | TextMate grammar for .nula files; consult its README for editor integration |
+| Web applications | [Nulang Web](https://github.com/nulang-org/nulang-web) | Experimental compiler-first, server-first framework |
+| Desktop applications | [Nulang Desktop](https://github.com/nulang-org/nulang-desktop) | Experimental capability-secure desktop host |
+| Mobile applications | [Nulang Mobile](https://github.com/nulang-org/nulang-mobile) | Experimental native iOS and Android framework |
+| Managed platform | [Nulang Cloud](https://www.nulang.cloud) | Optional platform under active development; check available surfaces independently |
+
+The experimental repositories describe their own project scope. Their presence here is not a compatibility, installation or production-readiness claim. The language and runtime's license and self-hosting guarantees are independent of the optional hosted platform.
+
 ## Package Manager
 
 Nulang ships with `nula`, a package manager invoked as `nulang nula <subcommand>`:
