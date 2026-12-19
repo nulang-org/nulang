@@ -19,17 +19,29 @@ import threading
 import time
 
 from fabric_resp_ab_bench import (
-    VALUE, HIT, OK, binary_hash, exchange, percentile, resp, server, summarize,
+    VALUE, OK, binary_hash, exchange, percentile, resp, server, summarize,
 )
+
+MAX_BATCH_VALUE_BYTES = 1024 * 1024
+
+
+def validate_batch_shape(pipeline: int, commands: int, value_bytes: int) -> None:
+    if pipeline <= 0 or commands <= 0 or commands % pipeline:
+        raise ValueError("require positive commands divisible by pipeline")
+    if not 1 <= value_bytes <= MAX_BATCH_VALUE_BYTES or value_bytes * pipeline > MAX_BATCH_VALUE_BYTES:
+        raise ValueError("require 1..1048576 value bytes and at most 1 MiB of value bytes per batch")
 
 
 def measure_concurrent(address: tuple, name: str, pipeline: int,
-                       commands: int, clients: int) -> dict:
+                       commands: int, clients: int, *, value_bytes: int = len(VALUE)) -> dict:
     # One control connection is retained by server(); default peer cap is 64.
-    if not 1 <= clients <= 63 or pipeline <= 0 or commands <= 0 or commands % pipeline:
-        raise ValueError("require 1..63 clients and positive commands divisible by pipeline")
+    if not 1 <= clients <= 63:
+        raise ValueError("require 1..63 clients")
+    validate_batch_shape(pipeline, commands, value_bytes)
     if name not in ("get", "set", "ttl-get", "ttl-set"):
         raise ValueError("unknown workload")
+    value = b"x" * value_bytes
+    hit = b"$%d\r\n" % value_bytes + value + b"\r\n"
     start_ns = 0
 
     def start():
@@ -43,10 +55,10 @@ def measure_concurrent(address: tuple, name: str, pipeline: int,
             with socket.create_connection(address, timeout=10) as sock:
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 key = f"bench:{{client-{index}}}".encode()
-                seed = resp(b"SET", key, VALUE, b"PX", b"3600000") if name.startswith("ttl-") else resp(b"SET", key, VALUE)
+                seed = resp(b"SET", key, value, b"PX", b"3600000") if name.startswith("ttl-") else resp(b"SET", key, value)
                 exchange(sock, seed, OK)
                 if name.endswith("get"):
-                    wire, reply = resp(b"GET", key), HIT
+                    wire, reply = resp(b"GET", key), hit
                 else:
                     wire, reply = seed, OK
                 wire, reply = wire * pipeline, reply * pipeline
