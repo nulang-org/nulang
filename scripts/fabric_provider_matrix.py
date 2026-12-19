@@ -14,8 +14,8 @@ import subprocess
 import tempfile
 import time
 
-from fabric_resp_ab_bench import binary_hash, exchange, free_port, resp, summarize
-from fabric_resp_concurrent_bench import measure_concurrent
+from fabric_resp_ab_bench import VALUE, binary_hash, exchange, free_port, resp, summarize
+from fabric_resp_concurrent_bench import measure_concurrent, validate_batch_shape
 
 ENGINES = ("fabric", "redis", "valkey", "dragonfly", "garnet")
 
@@ -45,6 +45,15 @@ def validate_specs(specs, smoke=False):
 def order_for_round(engines, index):
     offset = index % len(engines)
     return engines[offset:] + engines[:offset]
+
+
+def matrix_cases(commands, value_bytes, pipelines):
+    if not pipelines or len(set(pipelines)) != len(pipelines) or any(not 1 <= p <= 32 for p in pipelines):
+        raise ValueError("pipeline depths must be distinct integers in 1..32")
+    for pipeline in pipelines:
+        validate_batch_shape(pipeline, commands, value_bytes)
+    return [(workload, pipeline) for workload in ("get", "set", "ttl-get", "ttl-set")
+            for pipeline in pipelines]
 
 
 @contextmanager
@@ -89,12 +98,19 @@ def main():
     p.add_argument("--rounds", type=int, default=5)
     p.add_argument("--clients", type=int, default=8)
     p.add_argument("--commands", type=int, default=8192)
+    p.add_argument("--value-bytes", type=int, default=len(VALUE))
+    p.add_argument("--pipeline", action="append", type=int, help="repeatable; defaults to 1 and 32")
     p.add_argument("--smoke", action="store_true")
     args = p.parse_args()
     if args.output.exists():
         p.error("output already exists")
-    if not 1 <= args.clients <= 63 or args.rounds < 1 or args.commands < 32 or args.commands % 32:
-        p.error("require 1..63 clients, positive rounds, commands divisible by 32")
+    if not 1 <= args.clients <= 63 or args.rounds < 1:
+        p.error("require 1..63 clients and positive rounds")
+    pipelines = args.pipeline if args.pipeline is not None else [1, 32]
+    try:
+        cases = matrix_cases(args.commands, args.value_bytes, pipelines)
+    except ValueError as error:
+        p.error(str(error))
     specs = json.loads(args.recipes.read_text())
     engines = validate_specs(specs, args.smoke)
     if not args.smoke and args.rounds % len(engines):
@@ -105,21 +121,22 @@ def main():
         "load_average": os.getloadavg(), "recipes": specs,
         "launcher_sha256": {name: binary_hash(Path(shutil.which(specs[name][0])).resolve()) for name in engines},
         "clients": args.clients, "rounds": args.rounds, "commands_per_client": args.commands,
-        "expected_cases": 8, "cases": [],
+        "value_bytes": args.value_bytes, "pipelines": pipelines,
+        "expected_cases": len(cases), "cases": [],
         "latency_unit": "closed-loop batch round trip microseconds",
     }
-    for workload in ("get", "set", "ttl-get", "ttl-set"):
-        for pipeline in (1, 32):
-            samples = {name: [] for name in engines}
-            for index in range(args.rounds):
-                for name in order_for_round(engines, index):
-                    with launch(specs[name], args.work_dir) as address:
-                        samples[name].append(measure_concurrent(address, workload, pipeline, args.commands, args.clients))
-            medians = {name: summarize([{k: v for k, v in s.items() if k != "client_completion_ms"}
-                                         for s in rounds]) for name, rounds in samples.items()}
-            report["cases"].append({"workload": workload, "pipeline": pipeline,
-                                    "samples": samples, "median": medians})
-            print(workload, pipeline, {n: round(v["ops_per_second"]) for n, v in medians.items()}, flush=True)
+    for workload, pipeline in cases:
+        samples = {name: [] for name in engines}
+        for index in range(args.rounds):
+            for name in order_for_round(engines, index):
+                with launch(specs[name], args.work_dir) as address:
+                    samples[name].append(measure_concurrent(address, workload, pipeline, args.commands,
+                                                            args.clients, value_bytes=args.value_bytes))
+        medians = {name: summarize([{k: v for k, v in s.items() if k != "client_completion_ms"}
+                                     for s in rounds]) for name, rounds in samples.items()}
+        report["cases"].append({"workload": workload, "pipeline": pipeline,
+                                "samples": samples, "median": medians})
+        print(workload, pipeline, {n: round(v["ops_per_second"]) for n, v in medians.items()}, flush=True)
     # Publish only complete reports and never overwrite evidence.
     with args.output.open("x") as out:
         json.dump(report, out, indent=2)
