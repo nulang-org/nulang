@@ -4,8 +4,9 @@ This is a memory-only, closed-loop RESP benchmark, not a production
 capacity, durability-equivalence, or latency SLA claim. It reuses the
 existing concurrent reply validator. Each engine gets a fresh server
 for each workload/round; all timed replies are checked. Each client
-owns a 64-byte hot key. GET, SET, TTL GET and TTL SET are exercised at
-pipeline depths 1 and 32. Rotate engines across rounds to reduce order bias.
+owns an independent hot key (64-byte value by default). GET, SET, TTL GET
+and TTL SET are exercised at pipeline depths 1 and 32 by default.
+Rotate engines across rounds to reduce order bias.
 
 Use a dedicated disposable Linux development machine or isolated network
 namespace. The launcher accepts **trusted operator-provided local command
@@ -55,7 +56,7 @@ python3 scripts/fabric_provider_matrix.py --recipes recipes.json \
   --clients 8 --commands 8192 --rounds 5
 ```
 
-A full report requires all five engines, all eight cases and complete
+A default full report requires all five engines, all eight cases and complete
 cycles of engine ordering. Use --smoke only for adapter checks. Reports
 are never overwritten. A process/reply error aborts without publishing
 a complete report. Record pinned versions, actual binaries, OS, CPU
@@ -65,6 +66,30 @@ generator may be the bottleneck. Latency is per batch, not per command.
 Longer runs, mixed and shared-key distributions, RSS/CPU/energy,
 TLS, eviction, persistent modes, and failure injection require separate
 qualification. Never compare memory-mode throughput to durable writes.
+
+## Payload and pipeline qualification
+
+The default remains 64-byte values and depths 1 and 32. To compare a
+larger payload and intermediate depths in a separate report:
+
+```sh
+python3 scripts/fabric_provider_matrix.py --recipes recipes.json \
+  --work-dir /path/to/private/bench --output /tmp/provider-matrix-4k.json \
+  --clients 8 --commands 8192 --rounds 5 --value-bytes 4096 \
+  --pipeline 1 --pipeline 8 --pipeline 16 --pipeline 32
+```
+
+Choose each pipeline depth once (1..32), and a positive command count
+divisible by every chosen depth. The tool refuses more than 1 MiB of
+value bytes per batch before launching any server. That bound excludes
+protocol framing and does not measure or cap total client or server RSS.
+Engine-specific input, output, request and cache limits still apply:
+configure them explicitly and equally where possible; any rejected or
+incorrect reply fails the case rather than becoming a throughput sample.
+Reports identify the value size, selected depths and expected case count
+(four workloads per depth). Compare only like-sized, like-depth cases.
+These remain independent hot-key tests, not dataset capacity or
+mixed-workload tests.
 
 Provider configuration references:
 - https://github.com/dragonflydb/dragonfly/blob/main/README.md
