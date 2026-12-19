@@ -33,6 +33,53 @@ class FakeSocket:
 
 
 class ConcurrentContract(unittest.TestCase):
+    def test_custom_value_size_seeds_and_validates_exact_bulk_reply(self):
+        size = 4096
+        value = b"x" * size
+        hit = b"$4096\r\n" + value + b"\r\n"
+        with patch.object(bench.socket, "create_connection", return_value=FakeSocket()), \
+                patch.object(bench, "exchange") as exchange:
+            result = bench.measure_concurrent(("127.0.0.1", 1), "ttl-get", 2, 4, 1,
+                                              value_bytes=size)
+        seed, *reads = exchange.call_args_list
+        self.assertIn(value, seed.args[1])
+        self.assertIn(b"3600000", seed.args[1])
+        self.assertTrue(all(call.args[2] == hit * 2 for call in reads))
+        self.assertEqual(result["commands"], 4)
+        self.assertEqual(result["batches"], 2)
+
+    def test_rejects_oversized_payload_or_pipeline_before_connect(self):
+        with patch.object(bench.socket, "create_connection") as connect:
+            for size, depth in [(0, 1), (1048577, 1), (65536, 32)]:
+                with self.assertRaises(ValueError):
+                    bench.measure_concurrent(("127.0.0.1", 1), "get", depth, depth, 1,
+                                             value_bytes=size)
+            connect.assert_not_called()
+
+    def test_custom_bulk_reply_is_validated_over_the_socket(self):
+        class GetSocket(FakeSocket):
+            def __init__(self, payload):
+                super().__init__()
+                self.payload = payload
+
+            def sendall(self, wire):
+                if wire.startswith(b"*2\r\n$3\r\nGET\r\n"):
+                    self.reply = self.payload * wire.count(b"*")
+                else:
+                    super().sendall(wire)
+
+        good = b"$4096\r\n" + b"x" * 4096 + b"\r\n"
+        with patch.object(bench.socket, "create_connection", return_value=GetSocket(good)):
+            result = bench.measure_concurrent(("127.0.0.1", 1), "get", 2, 4, 1,
+                                              value_bytes=4096)
+            self.assertEqual(result["batches"], 2)
+        for bad, message in [(good[:-3] + b"y\r\n", "unexpected response"),
+                             (good[:-1], "disconnected")]:
+            with patch.object(bench.socket, "create_connection", return_value=GetSocket(bad)):
+                with self.assertRaisesRegex(RuntimeError, message):
+                    bench.measure_concurrent(("127.0.0.1", 1), "get", 2, 4, 1,
+                                             value_bytes=4096)
+
     def test_counts_all_workers_and_uses_pooled_batch_latencies(self):
         with patch.object(bench.socket, "create_connection", side_effect=lambda *a, **k: FakeSocket()):
             result = bench.measure_concurrent(("127.0.0.1", 1), "set", 4, 8, 3)
