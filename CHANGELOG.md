@@ -1,4 +1,10 @@
 # Nulang Changelog
+### Early exits are type-checked — 2026-12-24
+- **`return` and `?` must now match the enclosing function, lambda, behavior or workflow step's result type.** Previously the returned value's type was discarded, so a function declared `-> Int` could return a `String`, and `?` could pass an `Error` out of a non-`Result` function where it was silently misread.
+- **A function with `ensures` may no longer use `return` or `?`.** Postconditions wrap the body, so an early exit skipped them.
+- **`()` in a type annotation now unifies with the `()` value**, fixing a spurious `expected Unit, found ()` on `Result[T, ()]`.
+- **Compatibility:** programs relying on the unchecked behavior are now rejected at compile time. Unchanged: top-level `?`, and generic functions that only ever exit through `return`/`fail`.
+
 ### Per-priority scheduler runnable backlog diagnostics — 2026-11-20
 - **Expose approximate queued High, Normal, and Low runnable task counts** in the existing scheduler metrics snapshot, including global injector and worker-local queues, without adding counters to scheduling hot paths.
 - **Regression tests cover mixed priority queues, dequeues, and metrics-counter reset.** Queue depths are sampled non-atomically for diagnostics only; they are not admission, fairness, or backpressure guarantees.

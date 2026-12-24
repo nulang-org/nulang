@@ -430,6 +430,17 @@ fn normalize_required_actor_behavior_sig(sig: &Type) -> Type {
 /// Compute the most general unifier of two types.
 /// Returns a substitution `s` such that `apply_subst(t1, s) == apply_subst(t2, s)`.
 fn mgu(t1: &Type, t2: &Type, span: Span) -> NuResult<Substitution> {
+    // `()` in a type annotation parses as the empty tuple, while the `()`
+    // value and unit-returning effects have type `Unit`. They are one type.
+    let is_unit = |t: &Type| match t {
+        Type::Primitive(PrimitiveType::Unit) => true,
+        Type::Tuple(items) => items.is_empty(),
+        _ => false,
+    };
+    if is_unit(t1) && is_unit(t2) {
+        return Ok(vec![]);
+    }
+
     // Never is a subtype of everything — unify trivially.
     if matches!(t1, Type::Primitive(PrimitiveType::Never))
         || matches!(t2, Type::Primitive(PrimitiveType::Never))
@@ -1076,6 +1087,22 @@ pub struct TypeChecker {
     pub collect_errors: bool,
     /// Errors collected when `collect_errors` is set (empty otherwise).
     pub collected_errors: Vec<crate::types::NuError>,
+    /// One entry per function-like body being inferred, innermost last.
+    return_scopes: Vec<ReturnScope>,
+}
+
+/// The type that early exits (`return`, and therefore `?`) of one
+/// function-like body must satisfy.
+struct ReturnScope {
+    /// Declared or inferred result type, refined by each `return` seen.
+    expected: Type,
+    /// Whether the body contains any `return`.
+    returned: bool,
+    /// Values returned where `expected` is a bare type parameter. They are
+    /// checked only if the body can also produce a value normally, so a
+    /// function that only exits (`fail` in `fn absurd[T]() -> T`) stays
+    /// generic (conformance `generics_04`).
+    deferred: Vec<Type>,
 }
 
 /// Pre-computed class and instance tables extracted from an AST module.
@@ -1157,7 +1184,52 @@ impl TypeChecker {
             rigid_vars: FxHashSet::default(),
             collect_errors: false,
             collected_errors: Vec::new(),
+            return_scopes: Vec::new(),
         }
+    }
+
+    /// Infer a function-like body, requiring every early exit from it to have
+    /// the same type as its normal result (`declared`, when annotated).
+    /// The flag reports whether the body has any early exit.
+    fn infer_function_body(
+        &mut self,
+        ctx: &TypeContext,
+        body: &Expr,
+        declared: Option<&Type>,
+        span: Span,
+    ) -> NuResult<(Substitution, Type, bool)> {
+        self.return_scopes.push(ReturnScope {
+            expected: declared
+                .cloned()
+                .unwrap_or_else(|| Type::Var(TypeVar::fresh())),
+            returned: false,
+            deferred: Vec::new(),
+        });
+        // Pop before `?` so error recovery never leaks a scope.
+        let inferred = self.infer_expr(ctx, body);
+        let scope = self.return_scopes.pop().expect("scope pushed above");
+        let (s, body_ty) = inferred?;
+        if !scope.returned {
+            return Ok((s, body_ty, false));
+        }
+        let expected = apply_subst(&scope.expected, &s);
+        let actual = apply_subst(&body_ty, &s);
+        // A body that only exits through `return` has no fallthrough value.
+        if actual == Type::Primitive(PrimitiveType::Never) {
+            return Ok((s, expected, true));
+        }
+        let s_ret = mgu_assignable(&actual, &expected, span)?;
+        let mut s = compose_subst(&s_ret, &s);
+        for value_ty in &scope.deferred {
+            let s_early = mgu_assignable(
+                &apply_subst(value_ty, &s),
+                &apply_subst(&expected, &s),
+                span,
+            )?;
+            s = compose_subst(&s_early, &s);
+        }
+        let result = apply_subst(&actual, &s);
+        Ok((s, result, true))
     }
 
     /// Type-check an entire module, returning the type of the last declaration.
@@ -1577,7 +1649,28 @@ impl TypeChecker {
                         }
                     }
                 }
-                let (s1, body_ty) = self.infer_expr(&new_ctx, body)?;
+                // `__main` is the synthetic wrapper around top-level
+                // expressions: an early exit there ends the program and its
+                // value (for `?`, the `Error`) is the program's result.
+                let (s1, body_ty) = if name == "__main" {
+                    self.infer_expr(&new_ctx, body)?
+                } else {
+                    let (s, ty, exits_early) =
+                        self.infer_function_body(&new_ctx, body, ret_type.as_ref(), *span)?;
+                    // Postconditions wrap the body, so an early exit would
+                    // skip them. Reject rather than leave them unchecked.
+                    if exits_early && !ensures.is_empty() {
+                        return Err(NuError::type_error(
+                            format!(
+                                "function `{name}` has an `ensures` clause, so its body \
+                                 cannot use `return` or `?`: an early exit would skip \
+                                 the postcondition"
+                            ),
+                            *span,
+                        ));
+                    }
+                    (s, ty)
+                };
 
                 // Contract predicates must be Bool-typed. Postconditions see
                 // `result` bound to the inferred return type.
@@ -1724,17 +1817,36 @@ impl TypeChecker {
                 for item in items {
                     match item {
                         crate::ast::WorkflowItem::Step(step) => {
-                            let (_s, _body_ty) = self.infer_expr(&workflow_ctx, &step.body)?;
+                            self.infer_function_body(
+                                &workflow_ctx,
+                                &step.body,
+                                None,
+                                step.body.span(),
+                            )?;
                             if let Some(comp_expr) = &step.compensate {
-                                let (_s, _comp_ty) = self.infer_expr(&workflow_ctx, comp_expr)?;
+                                self.infer_function_body(
+                                    &workflow_ctx,
+                                    comp_expr,
+                                    None,
+                                    step.body.span(),
+                                )?;
                             }
                         }
                         crate::ast::WorkflowItem::Parallel(branches) => {
                             for step in branches {
-                                let (_s, _body_ty) = self.infer_expr(&workflow_ctx, &step.body)?;
+                                self.infer_function_body(
+                                    &workflow_ctx,
+                                    &step.body,
+                                    None,
+                                    step.body.span(),
+                                )?;
                                 if let Some(comp_expr) = &step.compensate {
-                                    let (_s, _comp_ty) =
-                                        self.infer_expr(&workflow_ctx, comp_expr)?;
+                                    self.infer_function_body(
+                                        &workflow_ctx,
+                                        comp_expr,
+                                        None,
+                                        step.body.span(),
+                                    )?;
                                 }
                             }
                         }
@@ -2155,13 +2267,36 @@ impl TypeChecker {
             Expr::While { cond, body, span } => self.infer_while(ctx, cond, body, *span),
 
             // Return
-            Expr::Return(expr, _span) => {
-                if let Some(e) = expr {
-                    let (s, _) = self.infer_expr(ctx, e)?;
-                    Ok((s, Type::Primitive(PrimitiveType::Never)))
-                } else {
-                    Ok((vec![], Type::Primitive(PrimitiveType::Never)))
-                }
+            Expr::Return(expr, span) => {
+                let (s, value_ty) = match expr {
+                    Some(e) => self.infer_expr(ctx, e)?,
+                    None => (vec![], Type::unit()),
+                };
+                let expected = self.return_scopes.last().map(|r| r.expected.clone());
+                let s = match expected {
+                    Some(Type::Skolem(_)) => {
+                        if let Some(scope) = self.return_scopes.last_mut() {
+                            scope.deferred.push(apply_subst(&value_ty, &s));
+                            scope.returned = true;
+                        }
+                        s
+                    }
+                    Some(expected) => {
+                        let s_ret = mgu_assignable(
+                            &apply_subst(&value_ty, &s),
+                            &apply_subst(&expected, &s),
+                            *span,
+                        )?;
+                        let s = compose_subst(&s_ret, &s);
+                        if let Some(scope) = self.return_scopes.last_mut() {
+                            scope.expected = apply_subst(&expected, &s);
+                            scope.returned = true;
+                        }
+                        s
+                    }
+                    None => s,
+                };
+                Ok((s, Type::Primitive(PrimitiveType::Never)))
             }
 
             // Break
@@ -2291,7 +2426,7 @@ impl TypeChecker {
         params: &[crate::ast::Param],
         body: &Expr,
         effect: Option<&EffectRow>,
-        _span: Span,
+        span: Span,
     ) -> NuResult<(Substitution, Type)> {
         let mut new_ctx = ctx.clone();
         let mut param_types = vec![];
@@ -2304,7 +2439,7 @@ impl TypeChecker {
             param_types.push(pty);
         }
 
-        let (s, ret_ty) = self.infer_expr(&new_ctx, body)?;
+        let (s, ret_ty, _) = self.infer_function_body(&new_ctx, body, None, span)?;
 
         let param_ty = if param_types.len() == 1 {
             apply_subst(&param_types[0], &s)
@@ -2533,7 +2668,7 @@ impl TypeChecker {
         params: &[crate::ast::Param],
         value: &Expr,
         body: &Expr,
-        _span: Span,
+        span: Span,
     ) -> NuResult<(Substitution, Type)> {
         // Create a fresh type variable for the recursive function
         let rec_var = Type::Var(TypeVar::fresh());
@@ -2551,7 +2686,7 @@ impl TypeChecker {
             param_types.push(pty);
         }
 
-        let (s1, val_ty) = self.infer_expr(&new_ctx, value)?;
+        let (s1, val_ty, _) = self.infer_function_body(&new_ctx, value, None, span)?;
 
         // Build the function type from the value
         let func_ty = match &val_ty {
@@ -3767,7 +3902,7 @@ impl TypeChecker {
                     .collect();
                 behavior_ctx.set_entity_events(ctx_events);
             }
-            let (_s, _body_ty) = self.infer_expr(&behavior_ctx, &behavior.body)?;
+            self.infer_function_body(&behavior_ctx, &behavior.body, None, span)?;
         }
 
         // Typecheck migration contracts: state_body and event_migration handlers
