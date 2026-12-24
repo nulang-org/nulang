@@ -1,4 +1,8 @@
 # Nulang Changelog
+### Definition-level dependency tracking — 2026-12-24
+
+- New `nulang::definition_graph::DefinitionGraph`: builds a per-file graph of functions, actors and the top-level script, and reports which definitions an edit could affect. It over-approximates, and reports everything as affected when it cannot tell (changes outside those definitions, imports, `extern`). Library API only; `nula test` does not use it yet.
+
 ### Per-priority scheduler runnable backlog diagnostics — 2026-11-20
 - **Expose approximate queued High, Normal, and Low runnable task counts** in the existing scheduler metrics snapshot, including global injector and worker-local queues, without adding counters to scheduling hot paths.
 - **Regression tests cover mixed priority queues, dequeues, and metrics-counter reset.** Queue depths are sampled non-atomically for diagnostics only; they are not admission, fairness, or backpressure guarantees.
