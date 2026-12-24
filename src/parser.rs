@@ -124,6 +124,10 @@ pub struct Parser {
     imported_type_cache: FxHashMap<String, (Vec<TypeVar>, Type)>,
     /// Module-level named handler registry.
     handler_registry: FxHashMap<String, Vec<EffectHandler>>,
+    /// Where each top-level item of the last `parse_module` began, as a token
+    /// index, with its name when it is a function, actor or the script body.
+    /// Items without a name (types, imports, bindings, ...) are `None`.
+    pub(crate) item_starts: Vec<(usize, Option<String>)>,
 }
 
 /// Parsed app block; kept private to the parser and desugared into
@@ -151,6 +155,7 @@ impl Parser {
             local_type_params: FxHashMap::default(),
             imported_type_cache: FxHashMap::default(),
             handler_registry: FxHashMap::default(),
+            item_starts: Vec::new(),
             diagnostics: Vec::new(),
             warnings: Vec::new(),
         }
@@ -218,6 +223,7 @@ impl Parser {
     #[tracing::instrument(level = "debug", skip(self))]
     pub fn parse_module(&mut self) -> NuResult<AstModule> {
         self.diagnostics.clear();
+        self.item_starts.clear();
         let mut decls = Vec::new();
         let mut pending_lets: Vec<Decl> = Vec::new();
         let mut app_decls: Vec<ParsedApp> = Vec::new();
@@ -227,6 +233,8 @@ impl Parser {
             if self.is_at_end() {
                 break;
             }
+
+            self.item_starts.push((self.pos, None));
 
             // App blocks are handled before other declarations.
             if self.match_token(&TokenKind::App) {
@@ -238,6 +246,14 @@ impl Parser {
             let decl_start = self.pos;
             match self.parse_decl() {
                 Ok(mut decl) => {
+                    if let Some(item) = self.item_starts.last_mut() {
+                        item.1 = match &decl {
+                            Decl::Function { name, .. } | Decl::Actor { name, .. } => {
+                                Some(name.clone())
+                            }
+                            _ => None,
+                        };
+                    }
                     // Collect LetBinding decls — they'll be wrapped into main's body.
                     if matches!(decl, Decl::LetBinding { .. }) {
                         pending_lets.push(decl);
@@ -406,6 +422,9 @@ impl Parser {
                         return Err(e);
                     }
                     // Not a declaration — this must be the top-level script body.
+                    if let Some(item) = self.item_starts.last_mut() {
+                        item.1 = Some("__main".to_string());
+                    }
                     let exprs = self.collect_block_exprs(None)?;
                     let final_expr = if exprs.len() == 1 {
                         exprs.into_iter().next().unwrap()
