@@ -1,4 +1,8 @@
 # Nulang Changelog
+
+### Dependency security refresh — 2026-12-25
+- **Update locked dependencies for published advisories** (`wasmtime`, `tokio`, `serde_json`, `url`, `rustix`, `rustls-webpki` and others, compatible versions only). `cargo audit` goes from 45 vulnerabilities to 3.
+
 ### Per-priority scheduler runnable backlog diagnostics — 2026-11-20
 - **Expose approximate queued High, Normal, and Low runnable task counts** in the existing scheduler metrics snapshot, including global injector and worker-local queues, without adding counters to scheduling hot paths.
 - **Regression tests cover mixed priority queues, dequeues, and metrics-counter reset.** Queue depths are sampled non-atomically for diagnostics only; they are not admission, fairness, or backpressure guarantees.
