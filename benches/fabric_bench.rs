@@ -70,6 +70,31 @@ fn publish_deliver(total: usize, messages: usize) {
     );
 }
 
+/// One matching wildcard among `total` wildcard subscriptions.
+fn publish_wildcard(total: usize, messages: usize) {
+    let mut rt = Runtime::new();
+    let target = subscriber(&mut rt, "bench.*");
+    for i in 1..total {
+        rt.fabric_subscribe(&format!("miss.{i}.*"), target, "handle")
+            .expect("subscribe");
+    }
+    let payload = [Value::int(7)];
+    let started = Instant::now();
+    for i in 0..messages {
+        rt.fabric_publish_report("bench.hit", &payload)
+            .expect("publish");
+        if i % 1_000 == 999 {
+            rt.run_scheduler();
+        }
+    }
+    rt.run_scheduler();
+    report(
+        &format!("publish+deliver, {total} wildcard subs"),
+        messages,
+        started,
+    );
+}
+
 fn publish_fanout(subscribers: usize, messages: usize) {
     let mut rt = Runtime::new();
     for _ in 0..subscribers {
@@ -194,6 +219,8 @@ fn main() {
     publish_deliver(1, 1_000_000);
     publish_deliver(100, 1_000_000);
     publish_deliver(10_000, 20_000);
+    publish_wildcard(1, 1_000_000);
+    publish_wildcard(10_000, 200_000);
     publish_fanout(100, 5_000);
     stream_cases(2_000);
 }

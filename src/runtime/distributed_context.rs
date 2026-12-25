@@ -194,9 +194,9 @@ enum FabricControl {
 struct FabricRegistry {
     subscriptions: Vec<FabricSubscription>,
     // Positions in `subscriptions`, ascending, so a publish only examines
-    // candidates: literal patterns by subject, plus every wildcard pattern.
+    // candidates: literal patterns by subject, wildcard patterns by trie walk.
     exact: HashMap<String, Vec<usize>>,
-    wildcard: Vec<usize>,
+    wildcard: PatternTrie,
     remote: usize,
     // Queue-group cursors are scoped by concrete topic as well as group name;
     // unrelated subjects using the same queue-group label must not perturb
@@ -217,12 +217,101 @@ fn is_wildcard_pattern(pattern: &str) -> bool {
     pattern.contains(['*', '>'])
 }
 
+/// Wildcard patterns keyed by token. Nodes live in one arena, so neither
+/// matching nor dropping recurses however long a remote pattern is.
+struct PatternTrie {
+    nodes: Vec<TrieNode>,
+}
+
+#[derive(Default)]
+struct TrieNode {
+    literal: HashMap<String, usize>,
+    star: Option<usize>,
+    /// Positions of patterns ending exactly here.
+    end: Vec<usize>,
+    /// Positions of patterns ending here with `>`.
+    tail: Vec<usize>,
+}
+
+impl Default for PatternTrie {
+    fn default() -> Self {
+        Self {
+            nodes: vec![TrieNode::default()],
+        }
+    }
+}
+
+impl PatternTrie {
+    fn insert(&mut self, pattern: &str, position: usize) {
+        let mut node = 0;
+        for token in pattern.split('.') {
+            if token == ">" {
+                self.nodes[node].tail.push(position);
+                return;
+            }
+            let next = self.nodes.len();
+            let child = if token == "*" {
+                *self.nodes[node].star.get_or_insert(next)
+            } else if let Some(&child) = self.nodes[node].literal.get(token) {
+                child
+            } else {
+                self.nodes[node].literal.insert(token.to_string(), next);
+                next
+            };
+            if child == next {
+                self.nodes.push(TrieNode::default());
+            }
+            node = child;
+        }
+        self.nodes[node].end.push(position);
+    }
+
+    /// Positions registered under exactly this pattern.
+    fn positions(&self, pattern: &str) -> Option<&Vec<usize>> {
+        let mut node = 0;
+        for token in pattern.split('.') {
+            match token {
+                ">" => return Some(&self.nodes[node].tail),
+                "*" => node = self.nodes[node].star?,
+                literal => node = *self.nodes[node].literal.get(literal)?,
+            }
+        }
+        Some(&self.nodes[node].end)
+    }
+
+    /// Positions of every pattern matching `topic`, in ascending order.
+    fn matches(&self, topic: &str) -> Vec<usize> {
+        let mut found = Vec::new();
+        if self.nodes.len() == 1 && self.nodes[0].tail.is_empty() {
+            return found;
+        }
+        let tokens: Vec<&str> = topic.split('.').collect();
+        let mut pending = vec![(0, 0)];
+        while let Some((node, depth)) = pending.pop() {
+            let node = &self.nodes[node];
+            let Some(&token) = tokens.get(depth) else {
+                found.extend_from_slice(&node.end);
+                continue;
+            };
+            found.extend_from_slice(&node.tail);
+            if let Some(&child) = node.literal.get(token) {
+                pending.push((child, depth + 1));
+            }
+            if let Some(child) = node.star {
+                pending.push((child, depth + 1));
+            }
+        }
+        found.sort_unstable();
+        found
+    }
+}
+
 impl FabricRegistry {
     fn index(&mut self, position: usize) {
         let sub = &self.subscriptions[position];
         self.remote += usize::from(sub.node_id.is_some());
         if is_wildcard_pattern(&sub.pattern) {
-            self.wildcard.push(position);
+            self.wildcard.insert(&sub.pattern, position);
         } else if let Some(positions) = self.exact.get_mut(&sub.pattern) {
             positions.push(position);
         } else {
@@ -233,7 +322,7 @@ impl FabricRegistry {
     /// Positions shift on removal, so removals rebuild the index.
     fn reindex(&mut self) {
         self.exact.clear();
-        self.wildcard.clear();
+        self.wildcard = PatternTrie::default();
         self.remote = 0;
         for position in 0..self.subscriptions.len() {
             self.index(position);
@@ -242,7 +331,7 @@ impl FabricRegistry {
 
     fn insert(&mut self, candidate: FabricSubscription) -> bool {
         let same_pattern = if is_wildcard_pattern(&candidate.pattern) {
-            Some(&self.wildcard)
+            self.wildcard.positions(&candidate.pattern)
         } else {
             self.exact.get(&candidate.pattern)
         };
@@ -391,7 +480,8 @@ impl FabricRegistry {
         // Merge the two ascending candidate lists so targets keep
         // subscription order, which routing determinism depends on.
         let mut exact = self.exact.get(topic).map_or(&[][..], Vec::as_slice);
-        let mut wildcard = self.wildcard.as_slice();
+        let matched = self.wildcard.matches(topic);
+        let mut wildcard = matched.as_slice();
         loop {
             let position = match (exact.first(), wildcard.first()) {
                 (Some(&e), Some(&w)) if e < w => {
@@ -400,9 +490,6 @@ impl FabricRegistry {
                 }
                 (_, Some(&w)) => {
                     wildcard = &wildcard[1..];
-                    if !pattern_matches(&self.subscriptions[w].pattern, topic) {
-                        continue;
-                    }
                     w
                 }
                 (Some(&e), None) => {
@@ -537,6 +624,8 @@ fn validate_pattern(pattern: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Reference matcher that the trie is tested against.
+#[cfg(test)]
 fn pattern_matches(pattern: &str, topic: &str) -> bool {
     let mut topic_tokens = topic.split('.');
     for token in pattern.split('.') {
@@ -995,6 +1084,45 @@ mod tests {
     use crate::runtime::{Actor, ActorState};
 
     fn noop(_actor: &mut Actor, _args: &[Value]) {}
+
+    #[test]
+    fn fabric_trie_agrees_with_reference_matcher() {
+        // Every pattern of up to three tokens over {a, b, *} plus `>` tails.
+        let mut patterns = vec![">".to_string()];
+        let mut topics = Vec::new();
+        let mut stems = vec![String::new()];
+        for _ in 0..3 {
+            let mut next = Vec::new();
+            for stem in &stems {
+                for token in ["a", "b", "*"] {
+                    let joined = if stem.is_empty() {
+                        token.to_string()
+                    } else {
+                        format!("{stem}.{token}")
+                    };
+                    patterns.push(joined.clone());
+                    patterns.push(format!("{joined}.>"));
+                    if !joined.contains('*') {
+                        topics.push(joined.clone());
+                    }
+                    next.push(joined);
+                }
+            }
+            stems = next;
+        }
+        topics.push("a.b.a.b".to_string());
+
+        let mut trie = PatternTrie::default();
+        for (position, pattern) in patterns.iter().enumerate() {
+            trie.insert(pattern, position);
+        }
+        for topic in &topics {
+            let expected: Vec<usize> = (0..patterns.len())
+                .filter(|&i| pattern_matches(&patterns[i], topic))
+                .collect();
+            assert_eq!(trie.matches(topic), expected, "topic {topic}");
+        }
+    }
 
     #[test]
     fn fabric_subject_wildcards_match_expected_tokens() {
