@@ -1,4 +1,8 @@
 # Nulang Changelog
+
+### serde_json and wasmtime security update — 2026-12-25
+- **Update locked `serde_json` to 1.0.157 and `wasmtime` to 48.0.12** for advisories published since the previous refresh.
+
 ### Single patched SQLite engine with preserved remote HTTPS (draft) — 2026-11-19
 - **The local actor store and AI-local runtime now use the same bundled rusqlite 0.41.1 / libsqlite3-sys 0.39.1 SQLite provider**, while the existing libSQL Hrana client runs remote-only without linking libsql-ffi's separate SQLite 3.47 engine.
 - **A compatibility adapter preserves the existing LibsqlStore persistence API, including immediate transactions and remote HTTPS/Turso operations.** Cross-provider durability, full linked feature matrix, and authenticated disposable remote smoke tests are required before release.
