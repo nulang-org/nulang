@@ -35,6 +35,20 @@ A successful append writes the complete frame, flushes it, and calls
 Metadata and cursor updates use write-to-temp + `sync_all` + atomic rename.
 The containing directory is synchronized after replacement.
 
+`fabric_stream_append_batch` writes several records with one `sync_data` per
+segment touched and returns the first sequence. Success means every record is
+durable. The batch is not atomic: a crash can leave a prefix of it in the log.
+
+New stream directories and new segment files are followed by a directory sync,
+so an acknowledged record cannot lose its file on power loss.
+
+### Reads
+
+Recovery and appends maintain a sparse in-memory offset index (one entry per 64
+records), so a read seeks to its start instead of decoding the log from the
+beginning. Checksums are verified on the records returned; recovery verifies the
+whole log. The store assumes it is the only writer of its directory.
+
 ### Crash recovery
 
 Opening a store is cheap; an individual stream is recovered lazily on first
@@ -46,7 +60,8 @@ access. Recovery scans segments in base-sequence order and verifies:
 - per-record checksum integrity.
 
 An incomplete final frame is treated as a torn tail and truncated to the last
-complete record. Sequence gaps or checksum mismatches fail closed rather than
+complete record. A final segment shorter than its header (a crash during
+rotation) holds no records and is removed. Sequence gaps or checksum mismatches fail closed rather than
 silently discarding committed history.
 
 ### Segment rotation
@@ -84,6 +99,7 @@ Available APIs:
 - `fabric_stream_open`
 - `fabric_stream_create`
 - `fabric_stream_append`
+- `fabric_stream_append_batch`
 - `fabric_stream_read`
 - `fabric_stream_read_consumer`
 - `fabric_stream_commit_cursor`
