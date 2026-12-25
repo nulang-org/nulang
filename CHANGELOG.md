@@ -1,5 +1,9 @@
 # Nulang Changelog
 
+### serde_json and wasmtime security update — 2026-12-25
+- **Update locked `serde_json` to 1.0.157 and `wasmtime` to 48.0.12** for advisories published since the previous refresh.
+
+
 ### Fail-closed SQLite history recovery and trusted streaming — 2026-11-26
 - **Keep untrusted `DB.query` results bounded** while visiting fixed internal actor snapshot, journal, workflow/domain event and durable-effect rows incrementally. Recovery no longer mistakes histories beyond the general 100,000-row/64 MiB adapter buffer budget for absent data.
 - Introduce checked persistence-history reads for actor/virtual-actor activation. SQLite query, decode or corruption failures now refuse recovery before publishing a partially restored actor; legacy reader APIs retain compatibility, with warnings for their fallback paths.
