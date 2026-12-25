@@ -1,4 +1,8 @@
 # Nulang Changelog
+
+### Loopback-only NATS gateway for Fabric — 2026-12-25
+- **Add `fabric_gateway_start` / `_poll` / `_listen` / `_take` and `fabric_publish_bytes`**: NATS core publish, subscribe, queue groups and request/reply for programs on the same machine. Off until started, loopback addresses only, no authentication. Client messages are not delivered to actors. See `docs/FABRIC_NATS_GATEWAY.md`.
+
 ### Fabric stream and subject-routing performance and crash safety — 2026-12-25
 - **Add `append_batch` / `fabric_stream_append_batch`** (one `fdatasync` per segment touched; not atomic).
 - **Stream reads seek through a sparse offset index, and publishes look up literal subjects by key** instead of scanning the whole log and every subscription. Queue-group cursors are now bounded at 65,536 topic/group pairs.

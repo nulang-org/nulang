@@ -47,8 +47,12 @@ comparable with these.
 
 In priority order:
 
-1. **No client protocol.** Only code inside the Nulang runtime can publish,
-   subscribe or use streams. A NATS core subset is the planned first gateway.
+1. **Client protocol:** partly addressed. A loopback-only NATS core gateway
+   was added after this review ([FABRIC_NATS_GATEWAY.md](FABRIC_NATS_GATEWAY.md)).
+   It has no authentication or TLS, does not expose streams, and does not reach
+   actors. With one publisher and one subscriber at 128 bytes, `nats bench`
+   moved 1.1-1.5M messages/s through it and 1.3-1.45M/s through
+   `nats-server` 2.15.4 (same machine, runs vary).
 2. **No group commit across callers.** The store needs `&mut`, so concurrent
    producers cannot share an fsync. A writer thread draining a queue into
    `append_batch` would provide it.
