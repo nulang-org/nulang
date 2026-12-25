@@ -32,6 +32,7 @@ pub use heap_serialize::*;
 mod cluster;
 mod distributed;
 mod distributed_context;
+mod fabric_gateway;
 mod fabric_stream;
 mod fabric_stream_cluster;
 mod fabric_stream_epoch;
@@ -44,6 +45,7 @@ mod supervisor;
 pub use distributed_context::{
     DistributedContext, FabricAdvertisement, FabricAdvertisementSnapshot, FabricPublishReport,
 };
+pub use fabric_gateway::FabricGatewayMessage;
 pub use fabric_stream::{
     FabricStreamConfig, FabricStreamInfo, FabricStreamRecord, FileFabricStreamStore,
 };

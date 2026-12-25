@@ -255,3 +255,6 @@ added. The likely order is:
 
 Compatibility is a migration surface, not the architecture. Nulang programs
 should use actors, typed topics, streams, and distributed state directly.
+
+A loopback-only subset of item 1 exists: see
+[FABRIC_NATS_GATEWAY.md](FABRIC_NATS_GATEWAY.md).
