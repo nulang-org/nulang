@@ -4,6 +4,22 @@ Fabric Streams are the durable-log layer above Fabric's ephemeral topic routing.
 This first implementation deliberately establishes the local storage contract
 before adding partition replication or broker-compatibility semantics.
 
+## Cursor durability
+
+A cursor commit appends one checksummed record to `cursors.log` and calls
+`fdatasync`. At 64 KiB the log is folded into `cursors.json`. Recovery drops an
+unacknowledged partial tail and fails on earlier corruption. A release without
+the log reads only `cursors.json`, so downgrading can redeliver records
+committed since the last compaction.
+
+## Writer safety
+
+Opening a store takes an exclusive lock on `<root>/.lock`; a second writer gets
+`WouldBlock` until the first store is dropped. `append` and `append_batch`
+return `PermissionDenied` once a stream has a replication policy, because a
+local-only write would bypass quorum and epoch fencing. Use
+`fabric_stream_replicated_append` for replicated streams.
+
 ## Implemented storage contract
 
 `FileFabricStreamStore` provides an append-only segmented log rooted at a caller
@@ -13,7 +29,7 @@ Each stream has:
 
 - `meta.json` — format version and segment-size configuration.
 - `<base-sequence>.seg` — ordered immutable-history segments.
-- `cursors.json` — atomically replaced consumer cursor state.
+- `cursors.log` and `cursors.json` — consumer cursor log and its compacted snapshot.
 
 Records are assigned monotonically increasing 64-bit sequence numbers starting
 at 1. A record frame contains:
@@ -35,6 +51,20 @@ A successful append writes the complete frame, flushes it, and calls
 Metadata and cursor updates use write-to-temp + `sync_all` + atomic rename.
 The containing directory is synchronized after replacement.
 
+`fabric_stream_append_batch` writes several records with one `sync_data` per
+segment touched and returns the first sequence. Success means every record is
+durable. The batch is not atomic: a crash can leave a prefix of it in the log.
+
+New stream directories and new segment files are followed by a directory sync,
+so an acknowledged record cannot lose its file on power loss.
+
+### Reads
+
+Recovery and appends maintain a sparse in-memory offset index (one entry per 64
+records), so a read seeks to its start instead of decoding the log from the
+beginning. Checksums are verified on the records returned; recovery verifies the
+whole log. The store assumes it is the only writer of its directory.
+
 ### Crash recovery
 
 Opening a store is cheap; an individual stream is recovered lazily on first
@@ -46,7 +76,8 @@ access. Recovery scans segments in base-sequence order and verifies:
 - per-record checksum integrity.
 
 An incomplete final frame is treated as a torn tail and truncated to the last
-complete record. Sequence gaps or checksum mismatches fail closed rather than
+complete record. A final segment shorter than its header (a crash during
+rotation) holds no records and is removed. Sequence gaps or checksum mismatches fail closed rather than
 silently discarding committed history.
 
 ### Segment rotation
@@ -84,6 +115,7 @@ Available APIs:
 - `fabric_stream_open`
 - `fabric_stream_create`
 - `fabric_stream_append`
+- `fabric_stream_append_batch`
 - `fabric_stream_read`
 - `fabric_stream_read_consumer`
 - `fabric_stream_commit_cursor`

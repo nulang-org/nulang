@@ -36,6 +36,9 @@ def matched_fixture(base: str, candidate: str) -> str:
     """Reject any benchmark differences other than this one measured fixture."""
     if candidate.count(START) != 1 or candidate.count(CANDIDATE_GROUP_TAIL) != 1:
         raise RuntimeError("expected exactly one Fabric benchmark fixture and group entry")
+    if candidate == base:
+        # The base already carries the fixture, so the sides are matched.
+        return candidate
     begin = candidate.index(START)
     end = candidate.find(GROUP, begin)
     if end < 0:

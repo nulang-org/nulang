@@ -250,3 +250,7 @@ rcgen = "0.14"
 [[bench]]
 name = "bench_main"
 harness = false
+
+[[bench]]
+name = "fabric_bench"
+harness = false
