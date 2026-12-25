@@ -58,8 +58,6 @@ In priority order:
 5. **Missing broker features:** consumer ACK/NACK and redelivery, retention (the
    log only grows), dead-letter streams, producer deduplication.
 6. **Missing Redis features:** key/value, TTL, atomic counters, data structures.
-7. **Safety gaps to close before replicated use:** local `fabric_stream_append`
-   does not check for a replication policy or epoch promise, so it can write to
-   a replicated stream outside quorum; and nothing locks a stream directory
-   against a second process.
+7. **Safety:** fixed after this review. Local appends are refused on a
+   replicated stream, and a store root can be opened by only one writer.
 8. **Wildcard routing** needs a token trie once wildcard counts grow.

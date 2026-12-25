@@ -272,15 +272,19 @@ impl SegmentIndex {
 pub struct FileFabricStreamStore {
     root: PathBuf,
     states: HashMap<String, StreamState>,
+    /// Exclusive lock on `<root>/.lock`, held for the life of the store.
+    _lock: File,
 }
 
 impl FileFabricStreamStore {
     pub fn open(root: impl AsRef<Path>) -> io::Result<Self> {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(&root)?;
+        let lock = lock_root(&root)?;
         Ok(Self {
             root,
             states: HashMap::new(),
+            _lock: lock,
         })
     }
 
@@ -369,7 +373,32 @@ impl FileFabricStreamStore {
     /// Returns the sequence of the first record; the rest follow contiguously.
     /// Success means every record is durable. The batch is not atomic: after a
     /// failure or crash a prefix of it may be present in the log.
+    ///
+    /// Fails with [`io::ErrorKind::PermissionDenied`] once the stream has a
+    /// replication policy: a local-only write would bypass quorum and epoch
+    /// fencing. Use `fabric_stream_replicated_append` for those streams.
     pub fn append_batch<P: AsRef<[u8]>>(&mut self, name: &str, payloads: &[P]) -> io::Result<u64> {
+        validate_name("stream", name)?;
+        if self
+            .stream_dir(name)
+            .join("replication_policy.json")
+            .try_exists()?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("Fabric stream `{name}` is replicated; local append is not allowed"),
+            ));
+        }
+        self.append_local(name, payloads)
+    }
+
+    /// Append without the replication guard. The caller must already have
+    /// established that this node may write the stream.
+    pub(crate) fn append_local<P: AsRef<[u8]>>(
+        &mut self,
+        name: &str,
+        payloads: &[P],
+    ) -> io::Result<u64> {
         if payloads.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1401,7 +1430,7 @@ impl Runtime {
         self.fabric_stream_store_mut()?.stream_config(name)
     }
 
-    fn fabric_stream_store_mut(&mut self) -> io::Result<&mut FileFabricStreamStore> {
+    pub(crate) fn fabric_stream_store_mut(&mut self) -> io::Result<&mut FileFabricStreamStore> {
         self.distributed.fabric_streams.as_mut().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -1954,6 +1983,25 @@ fn json_error(error: serde_json::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
+fn lock_root(root: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join(".lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "Fabric stream store `{}` is already open by another writer",
+                root.display()
+            ),
+        )),
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
 fn validate_name(kind: &str, name: &str) -> io::Result<()> {
     if name.is_empty() || name.len() > 128 {
         return Err(io::Error::new(
@@ -2388,6 +2436,33 @@ mod tests {
     }
 
     #[test]
+    fn local_append_is_refused_on_replicated_stream() {
+        let root = test_dir("replicated-guard");
+        let mut store = FileFabricStreamStore::open(&root).unwrap();
+        store
+            .create_stream("s", FabricStreamConfig::default())
+            .unwrap();
+        store.append("s", b"before").unwrap();
+        store
+            .establish_replication_policy(
+                "s",
+                FabricStreamReplicationPolicy {
+                    partition: 0,
+                    epoch: 1,
+                    leader: 1,
+                    membership_fingerprint: 7,
+                    replication_factor: 1,
+                    replicas: vec![1],
+                },
+            )
+            .unwrap();
+        let error = store.append_batch("s", &[b"after"]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(store.stream_info("s").unwrap().next_sequence, 2);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn runtime_stream_api_survives_reopen() {
         let root = test_dir("runtime");
         let mut runtime = Runtime::new();
@@ -2399,6 +2474,12 @@ mod tests {
         runtime
             .fabric_stream_commit_cursor("audit", "consumer-a", 1)
             .unwrap();
+
+        assert_eq!(
+            Runtime::new().fabric_stream_open(&root).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(runtime);
 
         let mut restarted = Runtime::new();
         restarted.fabric_stream_open(&root).unwrap();

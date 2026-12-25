@@ -4,6 +4,14 @@ Fabric Streams are the durable-log layer above Fabric's ephemeral topic routing.
 This first implementation deliberately establishes the local storage contract
 before adding partition replication or broker-compatibility semantics.
 
+## Writer safety
+
+Opening a store takes an exclusive lock on `<root>/.lock`; a second writer gets
+`WouldBlock` until the first store is dropped. `append` and `append_batch`
+return `PermissionDenied` once a stream has a replication policy, because a
+local-only write would bypass quorum and epoch fencing. Use
+`fabric_stream_replicated_append` for replicated streams.
+
 ## Implemented storage contract
 
 `FileFabricStreamStore` provides an append-only segmented log rooted at a caller
