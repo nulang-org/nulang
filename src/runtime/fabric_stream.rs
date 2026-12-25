@@ -272,6 +272,7 @@ impl SegmentIndex {
 pub struct FileFabricStreamStore {
     root: PathBuf,
     states: HashMap<String, StreamState>,
+    cursor_logs: HashMap<String, CursorLog>,
     /// Exclusive lock on `<root>/.lock`, held for the life of the store.
     _lock: File,
 }
@@ -284,6 +285,7 @@ impl FileFabricStreamStore {
         Ok(Self {
             root,
             states: HashMap::new(),
+            cursor_logs: HashMap::new(),
             _lock: lock,
         })
     }
@@ -1128,29 +1130,45 @@ impl FileFabricStreamStore {
             ));
         }
 
-        let path = self.stream_dir(name).join("cursors.json");
-        let mut cursors = read_cursors(&path)?;
-        let current = cursors.cursors.get(consumer).copied().unwrap_or(0);
-        if sequence < current {
+        let log = self.cursor_log(name)?;
+        let current = log.cursors.get(consumer).copied();
+        if let Some(current) = current.filter(|&current| sequence < current) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("Fabric cursor cannot move backwards from {current} to {sequence}"),
             ));
         }
-        cursors.cursors.insert(consumer.to_string(), sequence);
-        write_json_atomic(&path, &cursors)?;
-        Ok(())
+        if current == Some(sequence) {
+            return Ok(());
+        }
+        let result = log.commit(consumer, sequence);
+        if result.is_err() {
+            // The file may hold a partial record; reload before the next use.
+            self.cursor_logs.remove(name);
+        }
+        result
     }
 
     pub fn cursor(&mut self, name: &str, consumer: &str) -> io::Result<u64> {
         validate_name("consumer", consumer)?;
         self.ensure_state(name)?;
-        let path = self.stream_dir(name).join("cursors.json");
-        Ok(read_cursors(&path)?
+        Ok(self
+            .cursor_log(name)?
             .cursors
             .get(consumer)
             .copied()
             .unwrap_or(0))
+    }
+
+    fn cursor_log(&mut self, name: &str) -> io::Result<&mut CursorLog> {
+        if !self.cursor_logs.contains_key(name) {
+            let log = CursorLog::open(&self.stream_dir(name))?;
+            self.cursor_logs.insert(name.to_string(), log);
+        }
+        Ok(self
+            .cursor_logs
+            .get_mut(name)
+            .expect("cursor log was just inserted"))
     }
 
     fn stream_dir(&self, name: &str) -> PathBuf {
@@ -1949,6 +1967,120 @@ fn read_cursors(path: &Path) -> io::Result<CursorFile> {
     Ok(cursors)
 }
 
+/// Consumer cursors for one stream: a `cursors.json` snapshot plus an
+/// append-only `cursors.log`, so that a commit costs one `fdatasync`.
+///
+/// Log record: `u16 name_len | name | u64 sequence | 8-byte BLAKE3 prefix`,
+/// little-endian. Cursors only move forward, so replaying the log over a newer
+/// snapshot (a crash during compaction) is harmless.
+#[derive(Debug)]
+struct CursorLog {
+    dir: PathBuf,
+    cursors: BTreeMap<String, u64>,
+    file: File,
+    len: u64,
+}
+
+/// Log size at which it is folded back into the snapshot.
+const CURSOR_LOG_COMPACT_BYTES: u64 = 64 * 1024;
+const CURSOR_CHECKSUM_BYTES: usize = 8;
+
+impl CursorLog {
+    fn open(dir: &Path) -> io::Result<Self> {
+        let mut cursors = read_cursors(&dir.join("cursors.json"))?.cursors;
+        let path = dir.join("cursors.log");
+        let created = !path.try_exists()?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&path)?;
+        if created {
+            sync_dir(dir)?;
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let rest = &bytes[offset..];
+            // A crash can leave a short or zero-filled tail that was never
+            // acknowledged.
+            if rest.iter().all(|&byte| byte == 0) || rest.len() < 2 {
+                break;
+            }
+            let name_len = usize::from(u16::from_le_bytes([rest[0], rest[1]]));
+            let body_len = 2 + name_len + 8;
+            let record_len = body_len + CURSOR_CHECKSUM_BYTES;
+            if rest.len() < record_len {
+                break;
+            }
+            let digest = blake3::hash(&rest[..body_len]);
+            if digest.as_bytes()[..CURSOR_CHECKSUM_BYTES] != rest[body_len..record_len] {
+                if rest.len() == record_len {
+                    break;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "corrupt Fabric cursor log record",
+                ));
+            }
+            let consumer = std::str::from_utf8(&rest[2..2 + name_len])
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let mut sequence = [0u8; 8];
+            sequence.copy_from_slice(&rest[2 + name_len..body_len]);
+            let sequence = u64::from_le_bytes(sequence);
+            let entry = cursors.entry(consumer.to_string()).or_insert(0);
+            *entry = (*entry).max(sequence);
+            offset += record_len;
+        }
+        if offset < bytes.len() {
+            file.set_len(offset as u64)?;
+            file.sync_data()?;
+        }
+
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            cursors,
+            file,
+            len: offset as u64,
+        })
+    }
+
+    fn commit(&mut self, consumer: &str, sequence: u64) -> io::Result<()> {
+        let mut record = Vec::with_capacity(2 + consumer.len() + 8 + CURSOR_CHECKSUM_BYTES);
+        record.extend_from_slice(&(consumer.len() as u16).to_le_bytes());
+        record.extend_from_slice(consumer.as_bytes());
+        record.extend_from_slice(&sequence.to_le_bytes());
+        let digest = blake3::hash(&record);
+        record.extend_from_slice(&digest.as_bytes()[..CURSOR_CHECKSUM_BYTES]);
+
+        self.file.write_all(&record)?;
+        self.file.sync_data()?;
+        self.len += record.len() as u64;
+        self.cursors.insert(consumer.to_string(), sequence);
+
+        if self.len >= CURSOR_LOG_COMPACT_BYTES {
+            // The commit is already durable, so a failed compaction is not a
+            // failed commit; it is retried by the next one.
+            let _ = self.compact();
+        }
+        Ok(())
+    }
+
+    fn compact(&mut self) -> io::Result<()> {
+        let snapshot = CursorFile {
+            version: STREAM_FORMAT_VERSION,
+            cursors: self.cursors.clone(),
+        };
+        write_json_atomic(&self.dir.join("cursors.json"), &snapshot)?;
+        self.file.set_len(0)?;
+        self.file.sync_data()?;
+        self.len = 0;
+        Ok(())
+    }
+}
+
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     let bytes = serde_json::to_vec_pretty(value).map_err(json_error)?;
     let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -2459,6 +2591,46 @@ mod tests {
         let error = store.append_batch("s", &[b"after"]).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(store.stream_info("s").unwrap().next_sequence, 2);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cursor_log_survives_compaction_and_torn_tail() {
+        let root = test_dir("cursor-log");
+        let log_path = root.join("s").join("cursors.log");
+        {
+            let mut store = FileFabricStreamStore::open(&root).unwrap();
+            store
+                .create_stream("s", FabricStreamConfig::default())
+                .unwrap();
+            let payloads = vec![[0u8; 1]; 4_000];
+            store.append_batch("s", &payloads).unwrap();
+            store.commit_cursor("s", "slow", 1).unwrap();
+            // Enough commits to cross the compaction threshold.
+            for sequence in 1..=4_000 {
+                store.commit_cursor("s", "fast", sequence).unwrap();
+            }
+        }
+        assert!(root.join("s").join("cursors.json").is_file());
+        assert!(fs::metadata(&log_path).unwrap().len() < CURSOR_LOG_COMPACT_BYTES);
+
+        let mut file = OpenOptions::new().append(true).open(&log_path).unwrap();
+        file.write_all(&[4, 0, b'f']).unwrap();
+        let mut store = FileFabricStreamStore::open(&root).unwrap();
+        assert_eq!(store.cursor("s", "fast").unwrap(), 4_000);
+        assert_eq!(store.cursor("s", "slow").unwrap(), 1);
+        store.commit_cursor("s", "slow", 2).unwrap();
+        drop(store);
+
+        // Damage before the final record fails closed.
+        let mut bytes = fs::read(&log_path).unwrap();
+        bytes[3] ^= 1;
+        fs::write(&log_path, bytes).unwrap();
+        let mut store = FileFabricStreamStore::open(&root).unwrap();
+        assert_eq!(
+            store.cursor("s", "fast").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
         let _ = fs::remove_dir_all(root);
     }
 

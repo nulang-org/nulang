@@ -4,6 +4,14 @@ Fabric Streams are the durable-log layer above Fabric's ephemeral topic routing.
 This first implementation deliberately establishes the local storage contract
 before adding partition replication or broker-compatibility semantics.
 
+## Cursor durability
+
+A cursor commit appends one checksummed record to `cursors.log` and calls
+`fdatasync`. At 64 KiB the log is folded into `cursors.json`. Recovery drops an
+unacknowledged partial tail and fails on earlier corruption. A release without
+the log reads only `cursors.json`, so downgrading can redeliver records
+committed since the last compaction.
+
 ## Writer safety
 
 Opening a store takes an exclusive lock on `<root>/.lock`; a second writer gets
@@ -21,7 +29,7 @@ Each stream has:
 
 - `meta.json` — format version and segment-size configuration.
 - `<base-sequence>.seg` — ordered immutable-history segments.
-- `cursors.json` — atomically replaced consumer cursor state.
+- `cursors.log` and `cursors.json` — consumer cursor log and its compacted snapshot.
 
 Records are assigned monotonically increasing 64-bit sequence numbers starting
 at 1. A record frame contains:
