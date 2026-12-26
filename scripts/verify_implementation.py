@@ -43,8 +43,8 @@ def check_warnings_for(feature_args, label):
     count = len(
         [
             line
-            for line in res.stderr.splitlines()
-            if "warning: " in line
+            for raw_line in res.stderr.splitlines()
+            if "warning: " in (line := re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", raw_line))
             and "generated" not in line
             and "warnings" not in line
         ]
