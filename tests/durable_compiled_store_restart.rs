@@ -5,8 +5,7 @@ Compiler-owned async effect metadata through a real file-backed libSQL restart.
 
 This is a trusted Rust host-adapter test: it does not claim that an ordinary
 Nulang VM PerformAsync callback automatically uses the durable coordinator, or
-that dropping a store is equivalent to killing a process. Subprocess crash
-windows are covered separately by the pending durable-effect crash fixture.
+that dropping a store is equivalent to killing a process. The subprocess case aborts after receipt commit, before normal store teardown.
 */
 
 use nulang::authority::{AuthorityGrant, AuthorityManifest};
@@ -282,4 +281,86 @@ fn test_sqlite_reopen_retries_prepared_effect_with_same_key_but_requires_live_au
         assert_eq!(replayed.as_slice(), b"deduplicated-provider-receipt");
         assert_eq!(reopened.latest_sequence(ACTOR_ID), 2);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_compiled_receipt_replays_after_process_abort() {
+    use std::io::Write;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{self, Command};
+
+    const CHILD_DB: &str = "NULANG_TEST_RECEIPT_CRASH_DB";
+    const BOUNDARY: &str = "receipt-committed-v1";
+    const RECEIPT: &[u8] = b"provider-receipt-42";
+
+    let module = compiled_nbc();
+    let pc = module.effect_sites[0].pc;
+    let authorized = actor(true);
+    if let Some(path) = std::env::var_os(CHILD_DB) {
+        let mut store = LibsqlStore::new(&PathBuf::from(path)).unwrap();
+        let mut coordinator = DurableEffectCoordinator::new(&mut store, ACTOR_ID, 1);
+        let mut provider_calls = 0;
+        let result = coordinator
+            .execute_compiled_async_with_deduplication(
+                &authorized,
+                &grant(),
+                &module,
+                pc,
+                EXECUTION_KEY,
+                0,
+                REQUEST,
+                |_, request| {
+                    assert_eq!(request, REQUEST);
+                    provider_calls += 1;
+                    Ok(RECEIPT.to_vec())
+                },
+            )
+            .unwrap();
+        assert_eq!(result, RECEIPT);
+        assert_eq!(provider_calls, 1);
+        assert_eq!(store.latest_sequence(ACTOR_ID), 2);
+        {
+            let mut stdout = io::stdout().lock();
+            writeln!(stdout, "{BOUNDARY}").unwrap();
+            stdout.flush().unwrap();
+        }
+        // Terminate with the store still open so normal cleanup cannot run.
+        process::abort();
+    }
+
+    let db = TestDb::new(BOUNDARY);
+    let worker = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "test_compiled_receipt_replays_after_process_abort", "--nocapture"])
+        .env(CHILD_DB, &db.path)
+        .current_dir(&db.dir)
+        .output()
+        .expect("run receipt crash worker");
+    assert!(
+        worker.status.signal().is_some()
+            && String::from_utf8_lossy(&worker.stdout)
+                .lines()
+                .any(|line| line == BOUNDARY),
+        "worker did not terminate after {BOUNDARY}: {}\nstdout: {}\nstderr: {}",
+        worker.status,
+        String::from_utf8_lossy(&worker.stdout),
+        String::from_utf8_lossy(&worker.stderr),
+    );
+
+    let mut store = LibsqlStore::new(&db.path).unwrap();
+    let mut coordinator = DurableEffectCoordinator::new(&mut store, ACTOR_ID, 1);
+    let replayed = coordinator
+        .execute_compiled_async_with_deduplication(
+            &authorized,
+            &grant(),
+            &module,
+            pc,
+            EXECUTION_KEY,
+            0,
+            REQUEST,
+            |_, _| panic!("receipt committed before process abort must prevent redispatch"),
+        )
+        .unwrap();
+    assert_eq!(replayed, RECEIPT);
+    assert_eq!(store.latest_sequence(ACTOR_ID), 2);
 }
