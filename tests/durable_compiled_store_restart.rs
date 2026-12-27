@@ -394,7 +394,10 @@ fn run_receipt_crash(boundary: &str, before_receipt: bool) {
             0,
             REQUEST,
             |key, request| {
-                assert!(before_receipt, "a committed receipt must prevent redispatch");
+                assert!(
+                    before_receipt,
+                    "a committed receipt must prevent redispatch"
+                );
                 assert_eq!(key, committed_key);
                 assert_eq!(request, REQUEST);
                 retry_calls += 1;
@@ -405,4 +408,103 @@ fn run_receipt_crash(boundary: &str, before_receipt: bool) {
     assert_eq!(replayed, RECEIPT);
     assert_eq!(retry_calls, if before_receipt { 1 } else { 0 });
     assert_eq!(store.latest_sequence(ACTOR_ID), 2);
+}
+
+#[test]
+fn test_stale_activation_process_cannot_commit_late_receipt() {
+    use nulang::durable_effect::{DurableEffectRecord, DurableEffectSpec};
+    use nulang::durable_effect_runtime::{DurableEffectDispatchDecision, DurableEffectRuntimeError};
+    use nulang::primitives::{DeliverySemantics, EffectBoundary};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+
+    const CHILD_DB: &str = "NULANG_TEST_STALE_ACTIVATION_DB";
+    const PREPARED: &str = "activation-one-prepared";
+    let module = compiled_nbc();
+    let spec = |key| {
+        DurableEffectSpec::from_compiled_async_site(
+            &module,
+            module.effect_sites[0].pc,
+            ACTOR_ID,
+            key,
+            0,
+            EffectBoundary::External,
+            DeliverySemantics::EffectivelyOnceWithDeduplication,
+        )
+        .unwrap()
+    };
+    let original = spec(EXECUTION_KEY);
+    let effect_id = original.id;
+    if let Some(path) = std::env::var_os(CHILD_DB) {
+        let path = PathBuf::from(path);
+        {
+            let mut store = LibsqlStore::new(&path).unwrap();
+            let mut owner = DurableEffectCoordinator::new(&mut store, ACTOR_ID, 1);
+            assert_eq!(
+                owner.begin(original, REQUEST).unwrap(),
+                DurableEffectDispatchDecision::DispatchWithDeduplication {
+                    operation_id: effect_id
+                }
+            );
+        }
+        {
+            let mut stdout = io::stdout().lock();
+            writeln!(stdout, "{PREPARED}").unwrap();
+            stdout.flush().unwrap();
+        }
+        let mut signal = String::new();
+        io::stdin().read_line(&mut signal).unwrap();
+        assert_eq!(signal.trim(), "complete");
+
+        let mut store = LibsqlStore::new(&path).unwrap();
+        let mut owner = DurableEffectCoordinator::new(&mut store, ACTOR_ID, 1);
+        assert!(matches!(
+            owner.complete(effect_id, REQUEST, b"late-receipt".to_vec()),
+            Err(DurableEffectRuntimeError::Storage(ref error))
+                if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+        return;
+    }
+
+    let db = TestDb::new("stale-activation");
+    let mut worker = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "test_stale_activation_process_cannot_commit_late_receipt",
+            "--nocapture",
+        ])
+        .env(CHILD_DB, &db.path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start original activation");
+    let mut child_input = worker.stdin.take().unwrap();
+    let mut output = BufReader::new(worker.stdout.take().unwrap());
+    assert!(output
+        .by_ref()
+        .lines()
+        .any(|line| line.unwrap() == PREPARED));
+
+    {
+        let mut store = LibsqlStore::new(&db.path).unwrap();
+        let mut successor = DurableEffectCoordinator::new(&mut store, ACTOR_ID, 2);
+        successor
+            .begin(spec("order:43:payment"), b"order=43&cents=100")
+            .unwrap();
+        assert_eq!(store.latest_sequence(ACTOR_ID), 2);
+    }
+    writeln!(child_input, "complete").unwrap();
+    drop(child_input);
+    assert!(worker.wait().unwrap().success());
+
+    let store = LibsqlStore::new(&db.path).unwrap();
+    assert_eq!(store.latest_sequence(ACTOR_ID), 2);
+    assert!(matches!(
+        store
+            .load_durable_effect(ACTOR_ID, effect_id)
+            .unwrap()
+            .unwrap()
+            .effect(),
+        DurableEffectRecord::Prepared { .. }
+    ));
 }
