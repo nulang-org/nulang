@@ -413,7 +413,9 @@ fn run_receipt_crash(boundary: &str, before_receipt: bool) {
 #[test]
 fn test_stale_activation_process_cannot_commit_late_receipt() {
     use nulang::durable_effect::{DurableEffectRecord, DurableEffectSpec};
-    use nulang::durable_effect_runtime::{DurableEffectDispatchDecision, DurableEffectRuntimeError};
+    use nulang::durable_effect_runtime::{
+        DurableEffectDispatchDecision, DurableEffectRuntimeError,
+    };
     use nulang::primitives::{DeliverySemantics, EffectBoundary};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::process::{Command, Stdio};
