@@ -42,7 +42,11 @@ nulang examples/NN_name.nula
 - `let` bindings are immutable; use `var` for mutable state in loops and
   algorithms.
 - Actors must appear before `let` bindings at the top level.
-- `spawn Actor { ... }` field initializers use `=` (e.g. `count = 42`) and
-  correctly override the actor's declared defaults.
+- Positional actor construction uses `spawn Actor(...)`; named state-field
+  initializers use `spawn Actor { count = 42 }` and override declared defaults.
+  The formatter preserves the two forms separately.
+- Canonical local actor sends use `actor ! behavior(args)`; explicit
+  `send remote ...` remains keyword syntax because it changes transport
+  semantics.
 - Top-level `fn` declarations with `match` on variant types may fail
   exhaustiveness checking when an `actor` block is present in the same file.

@@ -104,7 +104,19 @@ fn infix_precedence(op: &TokenKind) -> Option<(u8, bool)> {
 // Parser
 // ---------------------------------------------------------------------------
 
+/// Source syntax the formatter must account for before AST lowering.
+#[derive(Default)]
+pub(crate) struct FormatSourceMetadata {
+    pub(crate) has_visibility: bool,
+    pub(crate) has_annotations: bool,
+    pub(crate) has_contracts: bool,
+    pub(crate) has_unpreserved_parameter_capability: bool,
+    pub(crate) has_dynamic_ask_timeout: bool,
+    pub(crate) mutable_module_bindings: Vec<Span>,
+}
+
 pub struct Parser {
+    format_source_metadata: Option<FormatSourceMetadata>,
     tokens: Vec<Token>,
     pos: usize,
     local_type_params: FxHashMap<String, TypeVar>,
@@ -145,6 +157,7 @@ impl Parser {
     /// prelude cache itself to avoid `OnceLock::get_or_init` reentrancy.
     fn new_raw(tokens: Vec<Token>) -> Self {
         Parser {
+            format_source_metadata: None,
             tokens,
             pos: 0,
             global_type_constructors: FxHashMap::default(),
@@ -213,6 +226,18 @@ impl Parser {
             self.imported_type_cache
                 .insert(name.clone(), (param_vars.clone(), ty.clone()));
         }
+    }
+
+    pub(crate) fn parse_module_with_source_metadata(
+        &mut self,
+    ) -> NuResult<(AstModule, FormatSourceMetadata)> {
+        self.format_source_metadata = Some(FormatSourceMetadata::default());
+        let module = self.parse_module();
+        let metadata = self
+            .format_source_metadata
+            .take()
+            .expect("formatter source recording stays enabled during parsing");
+        module.map(|module| (module, metadata))
     }
 
     #[tracing::instrument(level = "debug", skip(self))]
@@ -746,6 +771,10 @@ impl Parser {
         let annotations = self.parse_function_annotations()?;
         self.skip_newlines();
         let public = self.consume_if(&TokenKind::Pub);
+        if let Some(metadata) = &mut self.format_source_metadata {
+            metadata.has_visibility |= public;
+            metadata.has_annotations |= !annotations.is_empty();
+        }
         self.skip_newlines();
         match self.peek_kind() {
             TokenKind::Fn => self.parse_function(public, annotations),
@@ -1021,6 +1050,10 @@ impl Parser {
             } else {
                 break;
             }
+        }
+
+        if let Some(metadata) = &mut self.format_source_metadata {
+            metadata.has_contracts |= !requires.is_empty() || !ensures.is_empty();
         }
 
         // Optional `=` for single-expression shorthand: `fn f() -> T = expr`
@@ -2636,6 +2669,11 @@ impl Parser {
             ));
         }
         self.skip_newlines_semicolons();
+        if mutable {
+            if let Some(metadata) = &mut self.format_source_metadata {
+                metadata.mutable_module_bindings.push(span);
+            }
+        }
         Ok(Decl::LetBinding {
             name,
             type_ann,
@@ -2728,6 +2766,9 @@ impl Parser {
             // Extern parameters must have explicit types.
             let mut params = Vec::new();
             for p in raw_params {
+                if let Some(metadata) = &mut self.format_source_metadata {
+                    metadata.has_unpreserved_parameter_capability |= p.cap.is_some();
+                }
                 match p.ty {
                     Some(ty) => {
                         if crate::ffi::marshal::nulang_type_to_ffi_type(&ty).is_none() {
@@ -4246,6 +4287,9 @@ impl Parser {
                 if let Expr::Literal(Literal::Int(n), _) = &ms {
                     Some(*n as u64)
                 } else {
+                    if let Some(metadata) = &mut self.format_source_metadata {
+                        metadata.has_dynamic_ask_timeout = true;
+                    }
                     None // dynamic timeout not yet supported
                 }
             } else {
@@ -6734,6 +6778,11 @@ impl Parser {
         if cap.is_some() {
             self.advance();
             if !matches!(self.peek_kind(), TokenKind::Ident(_)) {
+                // Some callers recover from this error after the prefix has
+                // already been consumed. The formatter still needs to see it.
+                if let Some(metadata) = &mut self.format_source_metadata {
+                    metadata.has_unpreserved_parameter_capability = true;
+                }
                 return Err(NuError::parse_error(
                     "capability annotation must be followed by a parameter name".to_string(),
                     self.current_span(),
@@ -6862,6 +6911,9 @@ impl Parser {
         self.skip_newlines();
         while self.peek_kind() != &TokenKind::RParen && !self.is_at_end() {
             let cap = self.try_parse_param_capability().unwrap_or(None);
+            if let Some(metadata) = &mut self.format_source_metadata {
+                metadata.has_unpreserved_parameter_capability |= cap.is_some();
+            }
             let name = match self.peek_kind() {
                 TokenKind::SelfKw => {
                     self.advance();
