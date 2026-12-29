@@ -19,6 +19,7 @@
 
 use crate::ast::*;
 use crate::types::*;
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -34,71 +35,60 @@ pub type Substitution = Vec<(TypeVar, Type)>;
 /// Apply a substitution to a type, replacing any type variables that appear
 /// in the substitution with their mapped types.
 pub(crate) fn apply_subst(ty: &Type, subst: &Substitution) -> Type {
+    let mut ty = ty.clone();
+    apply_subst_in_place(&mut ty, subst);
+    ty
+}
+
+fn apply_subst_in_place(ty: &mut Type, subst: &Substitution) {
+    if subst.is_empty() {
+        return;
+    }
+
     match ty {
-        Type::Var(v) => {
-            // Find the first mapping for this variable
-            for (var, replacement) in subst {
-                if var == v {
-                    // Apply recursively in case the replacement contains vars
-                    // that are also in the substitution
-                    return apply_subst(replacement, subst);
-                }
+        Type::Var(var) => {
+            // The first mapping wins. Resolve any variables in its replacement.
+            if let Some((_, replacement)) = subst.iter().find(|(key, _)| key == var) {
+                *ty = apply_subst(replacement, subst);
             }
-            Type::Var(*v)
         }
-        Type::Primitive(_) => ty.clone(),
-        Type::Skolem(_) => ty.clone(),
-        Type::Tuple(ts) => Type::Tuple(ts.iter().map(|t| apply_subst(t, subst)).collect()),
-        Type::Record(fs) => Type::Record(
-            fs.iter()
-                .map(|(n, t)| (n.clone(), apply_subst(t, subst)))
-                .collect(),
-        ),
-        Type::Variant(vs) => Type::Variant(
-            vs.iter()
-                .map(|(name, t)| (name.clone(), t.as_ref().map(|t| apply_subst(t, subst))))
-                .collect(),
-        ),
-        Type::Array(t) => Type::Array(Box::new(apply_subst(t, subst))),
-        Type::Function {
-            param,
-            ret,
-            effect,
-            cap,
-        } => Type::Function {
-            param: Box::new(apply_subst(param, subst)),
-            ret: Box::new(apply_subst(ret, subst)),
-            effect: effect.clone(),
-            cap: *cap,
-        },
-        Type::Actor { state, behavior } => Type::Actor {
-            state: Box::new(apply_subst(state, subst)),
-            behavior: Box::new(apply_subst(behavior, subst)),
-        },
-        Type::App { constructor, args } => Type::App {
-            constructor: Box::new(apply_subst(constructor, subst)),
-            args: args.iter().map(|a| apply_subst(a, subst)).collect(),
-        },
-        Type::Reference { cap, inner } => Type::Reference {
-            cap: *cap,
-            inner: Box::new(apply_subst(inner, subst)),
-        },
+        Type::Primitive(_) | Type::Skolem(_) => {}
+        Type::Tuple(types) => types
+            .iter_mut()
+            .for_each(|ty| apply_subst_in_place(ty, subst)),
+        Type::Record(fields) => fields
+            .iter_mut()
+            .for_each(|(_, ty)| apply_subst_in_place(ty, subst)),
+        Type::Variant(variants) => {
+            for payload in variants.iter_mut().filter_map(|(_, ty)| ty.as_mut()) {
+                apply_subst_in_place(payload, subst);
+            }
+        }
+        Type::Array(inner) | Type::Reference { inner, .. } => apply_subst_in_place(inner, subst),
+        Type::Function { param, ret, .. } => {
+            apply_subst_in_place(param, subst);
+            apply_subst_in_place(ret, subst);
+        }
+        Type::Actor { state, behavior } => {
+            apply_subst_in_place(state, subst);
+            apply_subst_in_place(behavior, subst);
+        }
+        Type::App { constructor, args } => {
+            apply_subst_in_place(constructor, subst);
+            for arg in args {
+                apply_subst_in_place(arg, subst);
+            }
+        }
         Type::Scheme { vars, body } => {
-            // Remove substitutions for bound variables
-            let filtered: Substitution = subst
+            // Remove substitutions for bound variables.
+            let filtered = subst
                 .iter()
-                .filter(|(v, _)| !vars.contains(v))
+                .filter(|(var, _)| !vars.contains(var))
                 .cloned()
                 .collect();
-            Type::Scheme {
-                vars: vars.clone(),
-                body: Box::new(apply_subst(body, &filtered)),
-            }
+            apply_subst_in_place(body, &filtered);
         }
-        Type::Nominal { name, underlying } => Type::Nominal {
-            name: name.clone(),
-            underlying: Box::new(apply_subst(underlying, subst)),
-        },
+        Type::Nominal { underlying, .. } => apply_subst_in_place(underlying, subst),
     }
 }
 
@@ -155,35 +145,31 @@ fn subst_type_vars_with(ty: &Type, map: &FxHashMap<TypeVar, Type>) -> Type {
     }
 }
 
-/// Apply a substitution to a type context, returning the updated context.
-/// Every binding's type is substituted so constraints inferred from earlier
-/// subexpressions are visible at later uses of the same variable.
-fn apply_subst_to_ctx(ctx: &TypeContext, subst: &Substitution) -> TypeContext {
+/// Borrow the original context when no substitutions were inferred.
+fn apply_subst_to_ctx<'a>(ctx: &'a TypeContext, subst: &Substitution) -> Cow<'a, TypeContext> {
     if subst.is_empty() {
-        return ctx.clone();
+        return Cow::Borrowed(ctx);
     }
-    let mut result = TypeContext::new();
-    result.entity_events = ctx.entity_events.clone();
-    for (name, (ty, cap, mutable)) in ctx.iter() {
-        result.bind(name.clone(), apply_subst(ty, subst), *cap, *mutable);
+    let mut updated = ctx.clone();
+    apply_subst_to_ctx_in_place(&mut updated, subst);
+    Cow::Owned(updated)
+}
+
+fn apply_subst_to_ctx_in_place(ctx: &mut TypeContext, subst: &Substitution) {
+    if subst.is_empty() {
+        return;
     }
-    // Propagate constraints through substitution: if a constrained type
-    // variable is substituted to another variable, transfer the constraints.
-    for (tv, class_names) in &ctx.constraints {
-        let resolved = apply_subst(&Type::Var(*tv), subst);
-        match resolved {
-            Type::Var(tv2) => {
-                for cn in class_names {
-                    result.add_constraint(tv2, cn);
-                }
+    ctx.substitute_binding_types(|ty| apply_subst_in_place(ty, subst));
+
+    // Transfer constraints to resolved variables. Concrete types are checked
+    // by instance lookup and no longer carry these variable constraints.
+    for (var, classes) in std::mem::take(&mut ctx.constraints) {
+        if let Type::Var(resolved) = apply_subst(&Type::Var(var), subst) {
+            if !classes.is_empty() {
+                ctx.constraints.entry(resolved).or_default().extend(classes);
             }
-            // If substituted to a concrete type, drop the constraint — it
-            // is resolved by the instance-lookup in B.4 when the caller
-            // checks for a matching instance.
-            _ => {}
         }
     }
-    result
 }
 
 /// Strip the first (self) parameter from a function parameter type.
@@ -1198,7 +1184,7 @@ impl TypeChecker {
                     return Err(e);
                 }
             };
-            ctx = apply_subst_to_ctx(&ctx, &s);
+            apply_subst_to_ctx_in_place(&mut ctx, &s);
             let final_ty = apply_subst(&ty, &s);
             match decl {
                 Decl::Function {
@@ -1695,7 +1681,7 @@ impl TypeChecker {
                 let mut all_subst = vec![];
                 for d in decls {
                     let (s, ty) = self.infer_decl(&ctx, d)?;
-                    ctx = apply_subst_to_ctx(&ctx, &s);
+                    apply_subst_to_ctx_in_place(&mut ctx, &s);
                     all_subst = compose_subst(&s, &all_subst);
                     last = ty;
                 }
@@ -3938,7 +3924,7 @@ impl TypeChecker {
 
         // Each handler body must produce a value compatible with the body's type.
         for h in handlers {
-            let mut handler_ctx = apply_subst_to_ctx(ctx, &subst);
+            let mut handler_ctx = apply_subst_to_ctx(ctx, &subst).into_owned();
             for p in &h.params {
                 handler_ctx.bind(
                     p.clone(),
@@ -5542,6 +5528,31 @@ mod tests {
             Some((ty, _, _)) => assert_eq!(*ty, Type::int()),
             None => panic!("binding for x lost"),
         }
+    }
+
+    #[test]
+    fn test_owned_context_substitution_respects_quantifiers_and_constraints() {
+        let free = TypeVar(9002);
+        let bound = TypeVar(9003);
+        let resolved = TypeVar(9004);
+        let scheme = |free_type| Type::Scheme {
+            vars: vec![bound],
+            body: Box::new(Type::Tuple(vec![free_type, Type::Var(bound)])),
+        };
+        let mut ctx = ctx_with("value", scheme(Type::Var(free)));
+        ctx.add_constraint(free, "Eq");
+
+        apply_subst_to_ctx_in_place(
+            &mut ctx,
+            &vec![(free, Type::Var(resolved)), (bound, Type::bool())],
+        );
+        assert_eq!(ctx.lookup("value").unwrap().0, scheme(Type::Var(resolved)));
+        assert!(ctx.get_constraints(&free).is_none());
+        assert_eq!(ctx.get_constraints(&resolved).unwrap(), &["Eq"]);
+
+        apply_subst_to_ctx_in_place(&mut ctx, &vec![(resolved, Type::int())]);
+        assert_eq!(ctx.lookup("value").unwrap().0, scheme(Type::int()));
+        assert!(ctx.get_constraints(&resolved).is_none());
     }
 
     #[test]

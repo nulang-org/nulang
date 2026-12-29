@@ -1225,6 +1225,14 @@ impl TypeContext {
         self.bindings.insert(name, (ty, cap, mutable));
     }
 
+    pub(crate) fn substitute_binding_types(&mut self, mut substitute: impl FnMut(&mut Type)) {
+        // A substituted context historically started with a fresh visibility set.
+        self.hidden.clear();
+        for (ty, _, _) in self.bindings.values_mut() {
+            substitute(ty);
+        }
+    }
+
     /// Look up a variable's type, capability, and mutability.
     pub fn lookup(&self, name: &str) -> Option<&(Type, Capability, bool)> {
         if self.hidden.contains(name) {
