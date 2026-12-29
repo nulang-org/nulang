@@ -222,23 +222,13 @@ enum DebugCommand {
 
 fn compile_source(source: &str, file_path: Option<&str>, name: &str) -> NuResult<CodeModule> {
     // 1. Prelude (variant-type declarations only) + main source.
-    let ps = crate::prelude_source::PRELUDE_SOURCE;
-    let mut pl = Lexer::new(ps);
-    crate::types::set_source_map_with_file(ps, Some("<prelude>"));
-    let pt = pl.lex()?;
-    let mut pp = Parser::new(pt);
-    let pa = pp.parse_module()?;
+    let mut prelude = crate::prelude_source::variant_declarations()?;
 
     let mut lexer = Lexer::new(source);
     crate::types::set_source_map_with_file(source, file_path);
     let tokens = lexer.lex()?;
     let mut parser = Parser::new(tokens);
     let mut ast = parser.parse_module()?;
-    let pd: Vec<crate::ast::Decl> = pa
-        .decls
-        .into_iter()
-        .filter(|d| matches!(d, crate::ast::Decl::VariantType { .. }))
-        .collect();
 
     // 2. Import resolution.
     let mut visited = HashSet::new();
@@ -252,9 +242,8 @@ fn compile_source(source: &str, file_path: Option<&str>, name: &str) -> NuResult
     // `resolve_imports` prepends imported declarations, and the typechecker
     // binds variant constructors in declaration order, so the prelude's
     // `Option`/`Result` declarations must come first in the final AST.
-    let mut pd = pd;
-    pd.append(&mut ast.decls);
-    ast.decls = pd;
+    prelude.append(&mut ast.decls);
+    ast.decls = prelude;
 
     // 3. Type check.
     let mut type_checker = TypeChecker::new();

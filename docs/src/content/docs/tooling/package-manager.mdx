@@ -214,9 +214,7 @@ nulang nula build
 ```
   Resolving dependencies...
 Building my-app...
-  Type-checking .../my-app/src/main.nula...
-Type check passed.
-  Compiling my-app to .nbc...
+  Compiling .../my-app/src/main.nula to .nbc...
 Wrote .../my-app/.nula/dist/my-app.nbc (573 bytes, .nbc format v1, language v1)
 Build succeeded.
 ```
@@ -226,6 +224,8 @@ entry point, and compiles it to a frozen `.nbc` bytecode artifact in
 `.nula/dist/<name>.nbc`. `nulang nula build --json` emits a machine-readable
 JSON build report on stdout (progress stays on stderr) for editor and CI
 integrations. `nulang nula clean` removes `.nula/dist/`.
+
+Set `RUST_LOG=nulang::compiler=debug` to see per-stage compiler timings on stderr.
 
 Capabilities declared as `[package] capabilities = ["net"]` are forwarded to
 the compiler as `--with net`, so packages performing gated resource effects

@@ -243,6 +243,55 @@ fn nula_build_json_type_error_forwards_diagnostics() {
     assert!(!diags.is_empty(), "forwarded check diagnostics expected");
     assert_eq!(diags[0]["code"], "E0202");
     assert_eq!(diags[0]["severity"], "error");
+    assert!(diags[0]["span"]["file"]
+        .as_str()
+        .unwrap()
+        .ends_with("main.nula"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nula_build_checks_once_and_resolves_imports_relative_to_entry() {
+    let dir = temp_dir("build_relative");
+    scaffold_package(&dir, "", &[]);
+    write_temp(
+        &dir,
+        "Nulang.toml",
+        "[package]\nname = \"jsonprobe\"\nversion = \"0.1.0\"\nentry = \"src/nested/main.nula\"\n",
+    );
+    let nested = dir.join("src/nested");
+    std::fs::create_dir(&nested).unwrap();
+    write_temp(
+        &nested,
+        "main.nula",
+        "import helper\nfn main() = answer()\n",
+    );
+    write_temp(&nested, "helper.nula", "fn answer() = 42\n");
+
+    for args in [&["nula", "build"][..], &["nula", "build", "--json"][..]] {
+        let out = Command::new(nulang_exe())
+            .args(args)
+            .current_dir(&dir)
+            .env("RUST_LOG", "nulang::compiler=debug")
+            .env("NULANG_STDLIB", stdlib_dir())
+            .output()
+            .expect("run nula build");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{stderr}");
+        assert_eq!(
+            stderr.matches(r#"stage="lex_parse""#).count(),
+            1,
+            "{stderr}"
+        );
+        assert_eq!(
+            stderr.matches(r#"stage="semantic_checks""#).count(),
+            1,
+            "{stderr}"
+        );
+        assert!(dir.join(".nula/dist/jsonprobe.nbc").is_file());
+        assert!(dir.join(".nula/dist/jsonprobe.behavior.json").is_file());
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1039,8 +1039,7 @@ fn locate_nulang_exe() -> NuResult<PathBuf> {
     .clone()
 }
 
-/// Run the current `nulang` executable with `args`, inheriting stdio.
-fn nulang_exe(args: &[&str]) -> NuResult<()> {
+fn nulang_command(args: &[&str]) -> NuResult<Command> {
     let exe = locate_nulang_exe()?;
     let mut cmd = Command::new(&exe);
     cmd.args(args);
@@ -1077,8 +1076,17 @@ fn nulang_exe(args: &[&str]) -> NuResult<()> {
         cmd.env("NULANG_MODULE_PATH", &module_path);
     }
 
+    Ok(cmd)
+}
+
+/// Run the current `nulang` executable with `args`, inheriting stdio.
+fn nulang_exe(args: &[&str]) -> NuResult<()> {
+    let mut cmd = nulang_command(args)?;
     let status = cmd.status().map_err(|e| NuError::PackageError {
-        msg: format!("failed to run nulang ({}): {}", exe.display(), e),
+        msg: format!(
+            "failed to run nulang ({}): {e}",
+            cmd.get_program().to_string_lossy()
+        ),
         span: Span::default(),
     })?;
     if !status.success() {
@@ -1128,9 +1136,8 @@ fn build_module_path() -> Option<String> {
     }
 }
 
-/// `nula build`: resolve dependencies, write the lockfile, type-check entry.
-/// `nula build`: resolve dependencies, write the lockfile, type-check and
-/// compile to a .nbc artifact in .nula/dist/.
+/// `nula build`: resolve dependencies and compile bytecode and a behavior
+/// manifest in .nula/dist/.
 fn cmd_build(json: bool) -> NuResult<()> {
     let root = package_root()?;
     let manifest_path = root.join(MANIFEST_FILE);
@@ -1138,15 +1145,10 @@ fn cmd_build(json: bool) -> NuResult<()> {
         msg: format!("failed to load {}: {}", manifest_path.display(), e),
         span: Span::default(),
     })?;
-    let name = manifest.package.name.clone();
-    let version = manifest.package.version.clone();
+    let name = &manifest.package.name;
 
     let entry = prepare_package()?;
-    let entry_str = entry.to_string_lossy().into_owned();
-
-    if json {
-        return cmd_build_json(&root, &name, &version, &entry_str);
-    }
+    let entry_str = entry.to_string_lossy();
 
     let dist_dir = root.join(".nula").join("dist");
     std::fs::create_dir_all(&dist_dir).map_err(|e| NuError::PackageError {
@@ -1154,93 +1156,14 @@ fn cmd_build(json: bool) -> NuResult<()> {
         span: Span::default(),
     })?;
 
-    let nbc_path = dist_dir.join(format!("{}.nbc", name));
-    let nbc_path_str = nbc_path.to_string_lossy().into_owned();
-    let behavior_path = dist_dir.join(format!("{}.behavior.json", name));
-    let behavior_path_str = behavior_path.to_string_lossy().into_owned();
+    let nbc_path = dist_dir.join(format!("{name}.nbc"));
+    let nbc_path_str = nbc_path.to_string_lossy();
+    let behavior_path = dist_dir.join(format!("{name}.behavior.json"));
+    let behavior_path_str = behavior_path.to_string_lossy();
 
-    eprintln!("Building {}...", name);
-    eprintln!("  Type-checking {}...", entry.display());
-    let caps = capability_args();
-    let cap_refs: Vec<&str> = caps.iter().map(|s| s.as_str()).collect();
-    nulang_exe(&[&["--check", &entry_str], &cap_refs[..]].concat())?;
-    eprintln!("  Compiling {} to .nbc...", name);
-    nulang_exe(
-        &[
-            &[
-                "--emit-nbc",
-                "--out",
-                &nbc_path_str,
-                "--emit-behavior-manifest",
-                &behavior_path_str,
-                "--behavior-package-name",
-                &name,
-                "--behavior-package-version",
-                &version,
-                &entry_str,
-            ],
-            &cap_refs[..],
-        ]
-        .concat(),
-    )?;
-    println!("Build succeeded.");
-    Ok(())
-}
-
-/// `nula build --json`: machine-readable build report. The JSON report is
-/// the only output on stdout; progress stays on stderr. Type-check
-/// diagnostics are produced by the child `nulang --check --json` invocation
-/// and forwarded (re-wrapped as `command: "build"`) so consumers see one
-/// schema.
-fn cmd_build_json(root: &Path, name: &str, version: &str, entry_str: &str) -> NuResult<()> {
-    use crate::json_diagnostics::{diagnostic_from_message, JsonReport, SCHEMA_VERSION};
-
-    // Step 1: type-check with JSON diagnostics, capturing the child's stdout.
-    eprintln!("Building {}...", name);
-    eprintln!("  Type-checking {}...", entry_str);
-    let check = nulang_exe_output(&["--json", "--check", entry_str])?;
-    if !check.status.success() {
-        let stdout = String::from_utf8_lossy(&check.stdout);
-        // Forward the child's structured diagnostics when parseable; fall
-        // back to a single opaque error otherwise.
-        let report = match serde_json::from_str::<serde_json::Value>(stdout.trim()) {
-            Ok(v) if v["diagnostics"].is_array() => serde_json::json!({
-                "schema_version": SCHEMA_VERSION,
-                "command": "build",
-                "file": entry_str,
-                "ok": false,
-                "diagnostics": v["diagnostics"],
-            })
-            .to_string(),
-            _ => JsonReport::new(
-                "build",
-                Some(entry_str.to_string()),
-                vec![diagnostic_from_message(format!(
-                    "nulang --check exited with {}",
-                    check.status
-                ))],
-            )
-            .to_json_string(),
-        };
-        println!("{}", report.trim_end());
-        return Err(NuError::PackageError {
-            msg: format!("type check failed for {}", entry_str),
-            span: Span::default(),
-        });
-    }
-
-    // Step 2: compile to .nbc (stdout captured so only JSON reaches stdout).
-    let dist_dir = root.join(".nula").join("dist");
-    std::fs::create_dir_all(&dist_dir).map_err(|e| NuError::PackageError {
-        msg: format!("cannot create {}: {}", dist_dir.display(), e),
-        span: Span::default(),
-    })?;
-    let nbc_path = dist_dir.join(format!("{}.nbc", name));
-    let nbc_path_str = nbc_path.to_string_lossy().into_owned();
-    let behavior_path = dist_dir.join(format!("{}.behavior.json", name));
-    let behavior_path_str = behavior_path.to_string_lossy().into_owned();
-    eprintln!("  Compiling {} to .nbc...", name);
-    let compile = nulang_exe_output(&[
+    eprintln!("Building {name}...");
+    eprintln!("  Compiling {} to .nbc...", entry.display());
+    let mut args: Vec<&str> = vec![
         "--emit-nbc",
         "--out",
         &nbc_path_str,
@@ -1249,56 +1172,67 @@ fn cmd_build_json(root: &Path, name: &str, version: &str, entry_str: &str) -> Nu
         "--behavior-package-name",
         name,
         "--behavior-package-version",
-        version,
-        entry_str,
-    ])?;
-    if !compile.status.success() {
-        let stderr = String::from_utf8_lossy(&compile.stderr).trim().to_string();
-        let report = JsonReport::new(
-            "build",
-            Some(entry_str.to_string()),
-            vec![diagnostic_from_message(format!(
-                "nulang --emit-nbc exited with {}: {}",
-                compile.status, stderr
-            ))],
-        );
-        print!("{}", report.to_json_string());
-        return Err(NuError::PackageError {
-            msg: format!("compilation failed for {}", entry_str),
-            span: Span::default(),
-        });
+        &manifest.package.version,
+        &entry_str,
+    ];
+    for cap in &manifest.package.capabilities {
+        args.extend(["--with", cap.as_str()]);
     }
-
-    let report = JsonReport::new("build", Some(entry_str.to_string()), Vec::new());
-    print!("{}", report.to_json_string());
+    if json {
+        args.push("--json");
+        return cmd_build_json(&entry_str, &args);
+    }
+    nulang_exe(&args)?;
+    println!("Build succeeded.");
     Ok(())
 }
 
-/// Run the nulang exe with piped stdout/stderr, returning the full output.
-/// Used by `--json` modes where child output must not reach our stdout.
-fn nulang_exe_output(args: &[&str]) -> NuResult<std::process::Output> {
-    let exe = locate_nulang_exe()?;
-    let mut cmd = Command::new(&exe);
-    cmd.args(args);
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
-    if std::env::var_os("NULANG_STDLIB").is_none() {
-        if let Some(exe_dir) = exe.parent() {
-            let candidate = exe_dir.join("stdlib");
-            if candidate.is_dir() {
-                cmd.env("NULANG_STDLIB", &candidate);
+/// Forward the compiler's diagnostics under the package build report schema.
+fn cmd_build_json(entry: &str, args: &[&str]) -> NuResult<()> {
+    use crate::json_diagnostics::{diagnostic_from_message, JsonReport};
+
+    let mut cmd = nulang_command(args)?;
+    let output = cmd.output().map_err(|e| NuError::PackageError {
+        msg: format!(
+            "failed to run nulang ({}): {e}",
+            cmd.get_program().to_string_lossy()
+        ),
+        span: Span::default(),
+    })?;
+    let success = output.status.success();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if let Ok(mut report) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+        if report["command"] == "emit-nbc"
+            && report["ok"].as_bool() == Some(success)
+            && report["diagnostics"].is_array()
+        {
+            eprint!("{stderr}");
+            report["command"] = "build".into();
+            println!("{report}");
+            return if success {
+                Ok(())
             } else {
-                let dev = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("src")
-                    .join("stdlib");
-                if dev.is_dir() {
-                    cmd.env("NULANG_STDLIB", &dev);
-                }
-            }
+                Err(NuError::PackageError {
+                    msg: format!("compilation failed for {entry}"),
+                    span: Span::default(),
+                })
+            };
         }
     }
-    cmd.output().map_err(|e| NuError::PackageError {
-        msg: format!("failed to run nulang ({}): {}", exe.display(), e),
+
+    let message = format!(
+        "nulang --emit-nbc returned no diagnostic report ({}): {}",
+        output.status,
+        stderr.trim()
+    );
+    let report = JsonReport::new(
+        "build",
+        Some(entry.to_owned()),
+        vec![diagnostic_from_message(message.clone())],
+    );
+    print!("{}", report.to_json_string());
+    Err(NuError::PackageError {
+        msg: message,
         span: Span::default(),
     })
 }

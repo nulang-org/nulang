@@ -733,32 +733,20 @@ fn main() {
         repl.run();
         return;
     }
-    if let Some(code) = opts.eval_code {
+    if let Some(code) = opts.eval_code.as_deref() {
         if opts.emit_nbc {
             let out = opts
                 .out_file
                 .clone()
                 .unwrap_or_else(|| "out.nbc".to_string());
-            if let Err(e) = compile_source_to_nbc(
-                &code,
-                &out,
-                opts.rewrite_signals.as_deref(),
-                &opts.with_capabilities,
-                opts.deny_warnings,
-                opts.emit_behavior_manifest.as_deref(),
-                opts.behavior_package_name.as_deref(),
-                opts.behavior_package_version.as_deref(),
-            ) {
-                print_error(&e, use_color);
-                std::process::exit(exit_code(&e));
-            }
+            emit_nbc(code, None, &out, &opts, use_color);
             return;
         }
         if let Some(n) = opts.bench_count {
             if let Err(e) = run_bench(
                 || {
                     run_source(
-                        &code,
+                        code,
                         None,
                         opts.verbose,
                         &opts.backend,
@@ -777,7 +765,7 @@ fn main() {
             }
         } else {
             if let Err(e) = run_source(
-                &code,
+                code,
                 None,
                 opts.verbose,
                 &opts.backend,
@@ -923,19 +911,7 @@ fn main() {
                     format!("{path}.nbc")
                 }
             });
-            if let Err(e) = compile_source_to_nbc(
-                &source,
-                &out,
-                opts.rewrite_signals.as_deref(),
-                &opts.with_capabilities,
-                opts.deny_warnings,
-                opts.emit_behavior_manifest.as_deref(),
-                opts.behavior_package_name.as_deref(),
-                opts.behavior_package_version.as_deref(),
-            ) {
-                print_error(&e, use_color);
-                std::process::exit(exit_code(&e));
-            }
+            emit_nbc(&source, Some(path), &out, &opts, use_color);
             return;
         }
         if let Some(n) = opts.bench_count {
@@ -1603,10 +1579,20 @@ fn run_bench<F: FnMut() -> NuResult<()>>(mut run: F, n: usize) -> NuResult<()> {
     Ok(())
 }
 
-/// Shared frontend: lex -> parse -> typecheck -> effect check -> capability
-/// analysis. Returns the parsed module ready for compilation.
-///
-/// `file_path` is an optional display name for diagnostics (e.g. "main.nula").
+fn compiler_stage_clock() -> Option<Instant> {
+    tracing::enabled!(target: "nulang::compiler", tracing::Level::DEBUG).then(Instant::now)
+}
+
+fn log_compiler_stage(clock: &mut Option<Instant>, stage: &str) {
+    if let Some(start) = clock {
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        tracing::debug!(target: "nulang::compiler", stage, elapsed_ms, "Compiler stage");
+        *start = Instant::now();
+    }
+}
+
+/// Parse, resolve imports, and run type, effect, and capability checks.
+/// File-backed inputs use their path for imports and diagnostics.
 #[instrument(level = "debug", skip(source))]
 fn run_frontend(
     source: &str,
@@ -1615,12 +1601,8 @@ fn run_frontend(
     with_capabilities: &[String],
     deny_warnings: bool,
 ) -> NuResult<(nulang::ast::AstModule, nulang::typechecker::TypeChecker)> {
-    let ps = nulang::prelude_source::PRELUDE_SOURCE;
-    let mut pl = Lexer::new(ps);
-    nulang::types::set_source_map_with_file(ps, Some("<prelude>"));
-    let pt = pl.lex()?;
-    let mut pp = Parser::new(pt);
-    let pa = pp.parse_module()?;
+    let mut clock = compiler_stage_clock();
+    let mut prelude = nulang::prelude_source::variant_declarations()?;
     let mut lexer = Lexer::new(source);
     nulang::types::set_source_map_with_file(source, file_path);
     let tokens = lexer.lex()?;
@@ -1646,11 +1628,7 @@ fn run_frontend(
         }
     }
 
-    let pd: Vec<nulang::ast::Decl> = pa
-        .decls
-        .into_iter()
-        .filter(|d| matches!(d, nulang::ast::Decl::VariantType { .. }))
-        .collect();
+    log_compiler_stage(&mut clock, "lex_parse");
 
     // 2b. Resolve imports — load and merge declarations from imported files.
     let mut stack = std::collections::HashSet::new();
@@ -1667,9 +1645,9 @@ fn run_frontend(
     // binds variant constructors in declaration order, so an imported
     // function constructing `Ok`/`Some` would fail with
     // "Unbound variable: 'Ok'".
-    let mut pd = pd;
-    pd.append(&mut ast.decls);
-    ast.decls = pd;
+    prelude.append(&mut ast.decls);
+    ast.decls = prelude;
+    log_compiler_stage(&mut clock, "resolve_imports");
     if verbose {
         println!("=== AST ===");
         println!("{:#?}", ast);
@@ -1784,6 +1762,7 @@ fn run_frontend(
         }
     }
 
+    log_compiler_stage(&mut clock, "semantic_checks");
     Ok((ast, type_checker))
 }
 
@@ -2433,6 +2412,34 @@ fn compile_with_new_pipeline(
     let mut mir = nulang::mir_lower::lower_module(&hir)?;
     nulang::mir_codegen::compile_mir(&mut mir, name)
 }
+
+fn emit_nbc(
+    source: &str,
+    file_path: Option<&str>,
+    out_path: &str,
+    opts: &Options,
+    use_color: bool,
+) {
+    let result = compile_source_to_nbc(source, file_path, out_path, opts);
+    if opts.json {
+        use nulang::json_diagnostics::{diagnostics_from_error, JsonReport};
+
+        let diagnostics = result
+            .as_ref()
+            .err()
+            .map(diagnostics_from_error)
+            .unwrap_or_default();
+        let report = JsonReport::new("emit-nbc", file_path.map(str::to_owned), diagnostics);
+        print!("{}", report.to_json_string());
+    }
+    if let Err(error) = result {
+        if !opts.json {
+            print_error(&error, use_color);
+        }
+        std::process::exit(exit_code(&error));
+    }
+}
+
 /// Compile a source string to a `.nbc` artifact and write it to `out_path`.
 ///
 /// The BLAKE3 hash of the source is recorded in the artifact header so a later
@@ -2440,21 +2447,24 @@ fn compile_with_new_pipeline(
 /// (supply-chain integrity). Does not execute the module.
 fn compile_source_to_nbc(
     source: &str,
+    file_path: Option<&str>,
     out_path: &str,
-    rewrite_signals: Option<&str>,
-    with_capabilities: &[String],
-    deny_warnings: bool,
-    behavior_manifest_path: Option<&str>,
-    behavior_package_name: Option<&str>,
-    behavior_package_version: Option<&str>,
+    opts: &Options,
 ) -> NuResult<()> {
-    let (mut ast, type_checker) =
-        run_frontend(source, None, false, with_capabilities, deny_warnings)?;
+    let (mut ast, type_checker) = run_frontend(
+        source,
+        file_path,
+        false,
+        &opts.with_capabilities,
+        opts.deny_warnings,
+    )?;
+    let behavior_manifest_path = opts.emit_behavior_manifest.as_deref();
+    let mut clock = compiler_stage_clock();
 
     // Optional web-framework pass: rewrite HTML for signals/actions and emit the
     // generic client-side micro-runtime. This runs after effect checking so
     // action placements are known.
-    if let Some(client_js_path) = rewrite_signals {
+    if let Some(client_js_path) = opts.rewrite_signals.as_deref() {
         let mut effect_checker = EffectChecker::new();
         effect_checker.check_module(&ast.decls)?;
         for msg in &effect_checker.diagnostics {
@@ -2472,6 +2482,7 @@ fn compile_source_to_nbc(
     // the executable artifact.
     let hir = nulang::hir_lower::lower_module(&ast, &type_checker.inferred_decl_types);
     let mut mir = nulang::mir_lower::lower_module(&hir)?;
+    log_compiler_stage(&mut clock, "lower_hir_mir");
     let artifact_identity = if behavior_manifest_path.is_some() {
         Some(
             nulang::compiler_identity::artifact_identity_for_typed_program(
@@ -2493,7 +2504,9 @@ fn compile_source_to_nbc(
     } else {
         None
     };
+    log_compiler_stage(&mut clock, "artifact_identity");
     let m = nulang::mir_codegen::compile_mir(&mut mir, "main")?;
+    log_compiler_stage(&mut clock, "bytecode_codegen");
     let source_hash = blake3::hash(source.as_bytes());
     let bytes =
         m.to_nbc(Some(*source_hash.as_bytes()))
@@ -2509,8 +2522,8 @@ fn compile_source_to_nbc(
     if let (Some(manifest_path), Some(artifact_identity)) =
         (behavior_manifest_path, artifact_identity.as_ref())
     {
-        let package_name = behavior_package_name.unwrap_or("main");
-        let package_version = behavior_package_version.unwrap_or("0.0.0");
+        let package_name = opts.behavior_package_name.as_deref().unwrap_or("main");
+        let package_version = opts.behavior_package_version.as_deref().unwrap_or("0.0.0");
         let behavior_manifest = nulang::behavior_manifest::BehaviorManifest::from_typed_hir(
             package_name,
             package_version,
@@ -2535,20 +2548,25 @@ fn compile_source_to_nbc(
                 span: Span::default(),
             }
         })?;
+        if !opts.json {
+            println!(
+                "Wrote {manifest_path} ({}, {})",
+                behavior_manifest.schema,
+                behavior_manifest
+                    .digest()
+                    .unwrap_or_else(|_| "digest-unavailable".to_string())
+            );
+        }
+    }
+    if !opts.json {
         println!(
-            "Wrote {manifest_path} ({}, {})",
-            behavior_manifest.schema,
-            behavior_manifest
-                .digest()
-                .unwrap_or_else(|_| "digest-unavailable".to_string())
+            "Wrote {out_path} ({} bytes, .nbc format v{}, language v{})",
+            bytes.len(),
+            nulang::format::constants::BYTECODE_VERSION,
+            nulang::format::constants::LANGUAGE_VERSION,
         );
     }
-    println!(
-        "Wrote {out_path} ({} bytes, .nbc format v{}, language v{})",
-        bytes.len(),
-        nulang::format::constants::BYTECODE_VERSION,
-        nulang::format::constants::LANGUAGE_VERSION,
-    );
+    log_compiler_stage(&mut clock, "emit_artifacts");
     Ok(())
 }
 
