@@ -1174,7 +1174,7 @@ impl TypeChecker {
         let mut ctx = TypeContext::new();
         let mut last_type = Type::unit();
         for decl in flatten_decls(&module.decls) {
-            let (s, ty) = match self.infer_decl(&ctx, decl) {
+            let (s, ty) = match self.infer_decl(&mut ctx, decl) {
                 Ok(ok) => ok,
                 Err(e) => {
                     if self.collect_errors {
@@ -1379,7 +1379,7 @@ impl TypeChecker {
     /// Infer the type of a declaration.
     pub(crate) fn infer_decl(
         &mut self,
-        ctx: &TypeContext,
+        ctx: &mut TypeContext,
         decl: &Decl,
     ) -> NuResult<(Substitution, Type)> {
         match decl {
@@ -1535,53 +1535,57 @@ impl TypeChecker {
                     cap: Capability::Ref,
                 };
 
-                let mut new_ctx = ctx.clone();
-                // Bind the function name so recursive calls resolve.
-                new_ctx.bind(name.clone(), recursive_func_ty, Capability::Ref, false);
-                // Bind parameters
-                for (p, pty) in params.iter().zip(param_types.iter()) {
-                    let pcap = p.cap.unwrap_or(Capability::Ref);
-                    new_ctx.bind(p.name.clone(), pty.clone(), pcap, false);
-                }
-                for up in using_params {
-                    let uty = match &up.ty {
-                        Some(t) => t.clone(),
-                        None => Type::Var(TypeVar::fresh()),
-                    };
-                    let upcap = up.cap.unwrap_or(Capability::Ref);
-                    new_ctx.bind(up.name.clone(), uty, upcap, false);
-                }
-                // Inject typeclass constraints from type parameter annotations
-                // so method calls on constrained type vars resolve (B.3).
-                for (_, tv, class_names) in type_param_constraints {
-                    for cn in class_names {
-                        new_ctx.add_constraint(*tv, cn);
-                        // Also map the constraint by skolem ID so lookups
-                        // on the skolemized receiver resolve correctly.
-                        if let Some(Type::Skolem(sk_id)) = skolem_map.get(tv) {
-                            new_ctx.add_constraint(TypeVar(*sk_id), cn);
+                let (s1, body_ty) = {
+                    let mut scope = ctx.scope();
+                    // Bind the function name so recursive calls resolve.
+                    scope.bind(name.clone(), recursive_func_ty, Capability::Ref, false);
+                    // Bind parameters
+                    for (p, pty) in params.iter().zip(param_types.iter()) {
+                        let pcap = p.cap.unwrap_or(Capability::Ref);
+                        scope.bind(p.name.clone(), pty.clone(), pcap, false);
+                    }
+                    for up in using_params {
+                        let uty = match &up.ty {
+                            Some(t) => t.clone(),
+                            None => Type::Var(TypeVar::fresh()),
+                        };
+                        let upcap = up.cap.unwrap_or(Capability::Ref);
+                        scope.bind(up.name.clone(), uty, upcap, false);
+                    }
+                    // Inject typeclass constraints from type parameter annotations
+                    // so method calls on constrained type vars resolve (B.3).
+                    for (_, tv, class_names) in type_param_constraints {
+                        for cn in class_names {
+                            scope.add_constraint(*tv, cn);
+                            // Also map the constraint by skolem ID so lookups
+                            // on the skolemized receiver resolve correctly.
+                            if let Some(Type::Skolem(sk_id)) = skolem_map.get(tv) {
+                                scope.add_constraint(TypeVar(*sk_id), cn);
+                            }
                         }
                     }
-                }
-                let (s1, body_ty) = self.infer_expr(&new_ctx, body)?;
+                    let (s1, body_ty) = self.infer_expr(&scope, body)?;
 
-                // Contract predicates must be Bool-typed. Postconditions see
-                // `result` bound to the inferred return type.
-                for req in requires {
-                    let (_s, req_ty) = self.infer_expr(&new_ctx, req)?;
-                    let _ = mgu(&req_ty, &Type::bool(), *span)?;
-                }
-                let mut ensures_ctx = new_ctx.clone();
-                ensures_ctx.bind(
-                    "result".to_string(),
-                    body_ty.clone(),
-                    Capability::Ref,
-                    false,
-                );
-                for ens in ensures {
-                    let (_s, ens_ty) = self.infer_expr(&ensures_ctx, ens)?;
-                    let _ = mgu(&ens_ty, &Type::bool(), *span)?;
-                }
+                    // Contract predicates must be Bool-typed. Postconditions see
+                    // `result` bound to the inferred return type.
+                    for req in requires {
+                        let (_s, req_ty) = self.infer_expr(&scope, req)?;
+                        let _ = mgu(&req_ty, &Type::bool(), *span)?;
+                    }
+                    if !ensures.is_empty() {
+                        scope.bind(
+                            "result".to_string(),
+                            body_ty.clone(),
+                            Capability::Ref,
+                            false,
+                        );
+                        for ens in ensures {
+                            let (_s, ens_ty) = self.infer_expr(&scope, ens)?;
+                            let _ = mgu(&ens_ty, &Type::bool(), *span)?;
+                        }
+                    }
+                    (s1, body_ty)
+                };
 
                 // Unify the preliminary return variable with the inferred body type
                 let s_rec = mgu(&apply_subst(&ret_var, &s1), &body_ty, *span)?;
@@ -1680,7 +1684,7 @@ impl TypeChecker {
                 let mut last = Type::unit();
                 let mut all_subst = vec![];
                 for d in decls {
-                    let (s, ty) = self.infer_decl(&ctx, d)?;
+                    let (s, ty) = self.infer_decl(&mut ctx, d)?;
                     apply_subst_to_ctx_in_place(&mut ctx, &s);
                     all_subst = compose_subst(&s, &all_subst);
                     last = ty;
@@ -5516,6 +5520,51 @@ mod tests {
         let module = parser.parse_module()?;
         let mut tc = TypeChecker::new();
         tc.check_module(&module)
+    }
+
+    #[test]
+    fn test_function_scope_restores_context_after_success_and_error() {
+        let source = r#"
+fn accepted[T: Eq](saved: T) -> T
+    ensures result == saved
+{ saved }
+
+fn rejected[T: Eq](saved: T) -> T
+    ensures 42
+{ saved }
+"#;
+        let tokens = crate::lexer::Lexer::new(source).lex().unwrap();
+        let module = crate::parser::Parser::new(tokens).parse_module().unwrap();
+        assert_eq!(module.decls.len(), 2);
+        let mut checker = TypeChecker::new();
+        let mut ctx = TypeContext::new();
+        ctx.bind("saved", Type::string(), Capability::Val, true);
+        ctx.bind("result", Type::int(), Capability::Ref, false);
+
+        for (name, decl) in ["accepted", "rejected"].into_iter().zip(&module.decls) {
+            let Decl::Function {
+                type_param_constraints,
+                ..
+            } = decl
+            else {
+                panic!("expected a function declaration");
+            };
+            let var = type_param_constraints[0].1;
+            ctx.add_constraint(var, "Existing");
+
+            let inferred = checker.infer_decl(&mut ctx, decl);
+            assert_eq!(inferred.is_ok(), name == "accepted", "{inferred:?}");
+            assert!(ctx.lookup(name).is_none());
+            assert_eq!(
+                ctx.lookup("saved"),
+                Some(&(Type::string(), Capability::Val, true))
+            );
+            assert_eq!(
+                ctx.lookup("result"),
+                Some(&(Type::int(), Capability::Ref, false))
+            );
+            assert_eq!(ctx.get_constraints(&var).unwrap(), &["Existing"]);
+        }
     }
 
     #[test]

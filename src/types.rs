@@ -1192,13 +1192,15 @@ impl Type {
 // Type Context (Gamma)
 // ---------------------------------------------------------------------------
 
+type TypeBinding = (Type, Capability, bool);
+
 /// Typing context: maps variable names to their (type, capability) bindings.
 ///
 /// Linear (`LinearIso`) consumption is tracked separately by the capability
 /// analyzer.
 #[derive(Debug, Clone, Default)]
 pub struct TypeContext {
-    bindings: HashMap<String, (Type, Capability, bool)>,
+    bindings: HashMap<String, TypeBinding>,
     /// Names hidden by an enclosing `hide` / `seal except` directive. A hidden
     /// name resolves as unbound. Local bindings created inside the directive's
     /// body are NOT hidden — the set is snapshotted at directive entry.
@@ -1217,6 +1219,15 @@ pub struct TypeContext {
 impl TypeContext {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Temporarily extend this context while checking a function and its contracts.
+    pub(crate) fn scope(&mut self) -> TypeScope<'_> {
+        TypeScope {
+            context: self,
+            bindings: Vec::new(),
+            constraints: Vec::new(),
+        }
     }
 
     /// Bind a variable name to a type, capability, and mutability.
@@ -1305,6 +1316,62 @@ impl TypeContext {
         vars.sort_by_key(|v| v.0);
         vars.dedup_by_key(|v| v.0);
         vars
+    }
+}
+
+/// Restores shadowed bindings and constraints when checking leaves the scope.
+pub(crate) struct TypeScope<'a> {
+    context: &'a mut TypeContext,
+    bindings: Vec<(String, Option<TypeBinding>)>,
+    constraints: Vec<(TypeVar, Option<usize>)>,
+}
+
+impl TypeScope<'_> {
+    pub(crate) fn bind(&mut self, name: String, ty: Type, cap: Capability, mutable: bool) {
+        let previous = self
+            .context
+            .bindings
+            .insert(name.clone(), (ty, cap, mutable));
+        self.bindings.push((name, previous));
+    }
+
+    pub(crate) fn add_constraint(&mut self, var: TypeVar, class: &str) {
+        let previous_len = self.context.constraints.get(&var).map(Vec::len);
+        self.context.add_constraint(var, class);
+        self.constraints.push((var, previous_len));
+    }
+}
+
+impl std::ops::Deref for TypeScope<'_> {
+    type Target = TypeContext;
+
+    fn deref(&self) -> &TypeContext {
+        self.context
+    }
+}
+
+impl Drop for TypeScope<'_> {
+    fn drop(&mut self) {
+        // Bindings can shadow one another within the same scope.
+        for (name, previous) in self.bindings.drain(..).rev() {
+            if let Some(previous) = previous {
+                self.context.bindings.insert(name, previous);
+            } else {
+                self.context.bindings.remove(&name);
+            }
+        }
+
+        for (var, previous_len) in self.constraints.drain(..).rev() {
+            if let Some(len) = previous_len {
+                self.context
+                    .constraints
+                    .get_mut(&var)
+                    .unwrap()
+                    .truncate(len);
+            } else {
+                self.context.constraints.remove(&var);
+            }
+        }
     }
 }
 
