@@ -1708,10 +1708,7 @@ fn fold_function(
     for block in &mut func.blocks {
         for stmt in &mut block.stmts {
             if let mir::Stmt::Assign { op, .. } = stmt {
-                let mut original = mir::RValue::Const(Constant::Nil);
-                std::mem::swap(op, &mut original);
-                let folded = fold_rvalue(original, const_locals, is_float);
-                if folded != *op {
+                if let Some(folded) = fold_rvalue(op, const_locals, is_float) {
                     *op = folded;
                     changed = true;
                 }
@@ -1721,75 +1718,54 @@ fn fold_function(
     changed
 }
 
+/// Return a replacement only when a folding rule changes the operation.
 fn fold_rvalue(
-    op: mir::RValue,
+    op: &mir::RValue,
     const_locals: &std::collections::HashMap<mir::LocalId, Constant>,
     is_float: &[bool],
-) -> mir::RValue {
+) -> Option<mir::RValue> {
     use crate::ast::{BinOp, UnOp};
     use mir::RValue;
     use Constant::{Bool, Float, Int, Nil, String as CString};
 
     match op {
-        RValue::Load(local) => match const_locals.get(&local) {
-            Some(c) => RValue::Const(c.clone()),
-            None => RValue::Load(local),
-        },
-        RValue::Unary(uop, local) => match const_locals.get(&local) {
-            Some(c) => match (uop, c) {
-                (UnOp::Neg, Int(n)) => RValue::Const(Int(n.wrapping_neg())),
-                (UnOp::Neg, Float(f)) => RValue::Const(Float(-f)),
-                (UnOp::Not, Bool(b)) => RValue::Const(Bool(!b)),
+        RValue::Load(local) => const_locals.get(local).cloned().map(RValue::Const),
+        RValue::Unary(uop, local) => {
+            let value = match (uop, const_locals.get(local)?) {
+                (UnOp::Neg, Int(n)) => Int(n.wrapping_neg()),
+                (UnOp::Neg, Float(f)) => Float(-f),
+                (UnOp::Not, Bool(b)) => Bool(!b),
                 // The remaining Not rules never fire on well-typed MIR
                 // (the typechecker requires Bool operands), but they mirror
                 // the VM's as_bool().unwrap_or(false) semantics for the
                 // falsy values nil and 0.
-                (UnOp::Not, Nil) => RValue::Const(Bool(true)),
-                (UnOp::Not, Int(0)) => RValue::Const(Bool(true)),
-                (UnOp::Not, Int(_)) => RValue::Const(Bool(false)),
-                _ => RValue::Unary(uop, local),
-            },
-            None => RValue::Unary(uop, local),
-        },
+                (UnOp::Not, Nil | Int(0)) => Bool(true),
+                (UnOp::Not, Int(_)) => Bool(false),
+                _ => return None,
+            };
+            Some(RValue::Const(value))
+        }
         RValue::Binary(bop, a, b) => {
             let a_is_float = is_float.get(a.0 as usize).copied().unwrap_or(false);
             let b_is_float = is_float.get(b.0 as usize).copied().unwrap_or(false);
-            let a_const = const_locals.get(&a);
-            let b_const = const_locals.get(&b);
-            match (a_const, b_const) {
-                (Some(ca), Some(cb)) => match fold_binary_consts(bop, ca, cb) {
-                    Some(rv) => rv,
-                    None => RValue::Binary(bop, a, b),
+            match (const_locals.get(a), const_locals.get(b)) {
+                (Some(ca), Some(cb)) => fold_binary_consts(*bop, ca, cb),
+                (Some(ca), None) => fold_one_const(*bop, ca, *b, b_is_float, true),
+                (None, Some(cb)) => fold_one_const(*bop, cb, *a, a_is_float, false),
+                // Skip floats: the VM's epsilon equality gives NaN == NaN false.
+                (None, None) if a == b && !a_is_float => match bop {
+                    BinOp::Eq => Some(RValue::Const(Bool(true))),
+                    BinOp::Ne => Some(RValue::Const(Bool(false))),
+                    _ => None,
                 },
-                (Some(ca), None) => match fold_one_const(bop, ca, b, b_is_float, true) {
-                    Some(rv) => rv,
-                    None => RValue::Binary(bop, a, b),
-                },
-                (None, Some(cb)) => match fold_one_const(bop, cb, a, a_is_float, false) {
-                    Some(rv) => rv,
-                    None => RValue::Binary(bop, a, b),
-                },
-                (None, None) => {
-                    // x == x is always true and x != x always false — for
-                    // every value except a NaN float (the VM's epsilon
-                    // equality gives NaN == NaN = false), so skip floats.
-                    if a == b && !a_is_float {
-                        match bop {
-                            BinOp::Eq => RValue::Const(Bool(true)),
-                            BinOp::Ne => RValue::Const(Bool(false)),
-                            _ => RValue::Binary(bop, a, b),
-                        }
-                    } else {
-                        RValue::Binary(bop, a, b)
-                    }
-                }
+                (None, None) => None,
             }
         }
-        RValue::StrConcat(a, b) => match (const_locals.get(&a), const_locals.get(&b)) {
-            (Some(CString(sa)), Some(CString(sb))) => RValue::Const(CString(sa.clone() + sb)),
-            _ => RValue::StrConcat(a, b),
+        RValue::StrConcat(a, b) => match (const_locals.get(a), const_locals.get(b)) {
+            (Some(CString(sa)), Some(CString(sb))) => Some(RValue::Const(CString(sa.clone() + sb))),
+            _ => None,
         },
-        other => other,
+        _ => None,
     }
 }
 
@@ -3644,6 +3620,36 @@ mod optimize_tests {
 
     fn has_opcode(module: &CodeModule, op: OpCode) -> bool {
         module.instructions.iter().any(|i| i.opcode == op)
+    }
+
+    #[test]
+    fn test_fold_function_reports_only_actual_rewrites() {
+        let mut builder = mir::FunctionBuilder::new("fold_to_nil", None);
+        let value = builder.add_temp(Type::int());
+        let zero = builder.add_temp(Type::int());
+        let result = builder.add_temp(Type::unit());
+        builder.assign(value, mir::RValue::Const(Constant::Int(7)));
+        builder.assign(zero, mir::RValue::Const(Constant::Int(0)));
+        builder.assign(
+            result,
+            mir::RValue::Binary(crate::ast::BinOp::Div, value, zero),
+        );
+        builder.terminate(mir::Terminator::Return(Some(result)));
+        let mut func = builder.build();
+
+        let const_locals = collect_const_locals(&func);
+        let floats = float_locals(&func);
+        assert!(fold_function(&mut func, &const_locals, &floats));
+        assert!(matches!(
+            func.blocks[0].stmts[2],
+            mir::Stmt::Assign {
+                op: mir::RValue::Const(Constant::Nil),
+                ..
+            }
+        ));
+
+        let const_locals = collect_const_locals(&func);
+        assert!(!fold_function(&mut func, &const_locals, &floats));
     }
 
     #[test]
