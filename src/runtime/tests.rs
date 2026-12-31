@@ -581,6 +581,22 @@ fn test_lifo_handoff_slot_does_not_preempt_queued_high_priority() {
 }
 
 #[test]
+#[cfg(feature = "native-codegen")]
+fn test_actor_turn_requeues_jit_continuation_without_mail() {
+    let mut rt = Runtime::new();
+    let actor_id = rt.spawn_actor(Box::new(|| vec![]));
+    assert_eq!(rt.claim_next_ready_actor(), Some(actor_id));
+    let actor = rt.actors.get_mut(&actor_id).unwrap();
+    assert!(actor.mailbox.is_empty());
+    actor.jit_yield_pending = true;
+
+    rt.finish_actor_turn(actor_id);
+
+    assert_eq!(rt.claim_next_ready_actor(), Some(actor_id));
+    assert!(rt.claim_next_ready_actor().is_none());
+}
+
+#[test]
 fn test_anonymous_actor_accepts_untyped_mailbox_delivery_without_handler_alias() {
     let mut rt = Runtime::new();
     let actor_id = rt.spawn_actor(Box::new(|| vec![]));

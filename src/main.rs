@@ -2268,82 +2268,53 @@ fn run_with_runtime(
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
 
-    if num_shards > 1 {
-        // Create sharded runtimes upfront. Shard 0 serves the top-level
-        // VM (all initial `spawn` calls land here); other shards run their
-        // own schedulers in background threads.
-        let mut shards = nulang::runtime::Runtime::new_sharded(num_shards);
+    if !(1..=u16::MAX as usize).contains(&num_shards) {
+        return Err(NuError::runtime_error(
+            "NULANG_SHARDS must be between 1 and 65535".into(),
+            Span::default(),
+        ));
+    }
+
+    let mut shards = nulang::runtime::Runtime::new_sharded(num_shards);
+    for shard in &mut shards {
         if let Some(dir) = store_dir {
-            for shard in &mut shards {
-                install_persistence_store(shard, dir)?;
-            }
+            install_persistence_store(shard, dir)?;
         }
-        for shard in &mut shards {
-            shard.register_module_grains(&m);
-        }
-        let remaining = shards.split_off(1);
-        let mut shard_0 = shards.pop().unwrap();
-        shard_0.register_module_grains(&m);
-
-        let runtime = std::rc::Rc::new(std::cell::RefCell::new(shard_0));
-        let mut vm = VM::new();
-        vm.load_module(m);
-        vm.set_actor_callbacks(Box::new(nulang::runtime::RuntimeVmCallbacks::new(
-            runtime.clone(),
-        )));
-        let value = vm.run()?;
-        // Drop the VM (and its callback box, which holds an Rc clone) so
-        // we can unwrap the Rc below.
-        drop(vm);
-
-        let mut shard_0 = std::rc::Rc::try_unwrap(runtime)
-            .unwrap_or_else(|_| panic!("Rc has unexpected live clones"))
-            .into_inner();
-        if let Some(port) = metrics_port {
-            let _ = shard_0.enable_metrics_server(port);
-        }
-
-        // Spawn worker threads for shards 1..N, run shard 0 on the main
-        // thread so the return value captures its post-scheduler state.
-        // When NULANG_PIN_CORES is set, bind each shard thread to its own
-        // logical CPU to realize the thread-per-core model (shard i -> CPU i).
-        let pin = nulang::runtime::core_pinning_enabled();
-        if pin {
-            let _ = nulang::runtime::pin_current_thread_to_cpu(0); // shard 0
-        }
-        std::thread::scope(|s| {
-            for (idx, mut rt) in remaining.into_iter().enumerate() {
-                let shard_idx = idx + 1; // shards[1..] => shard index 1..N
-                s.spawn(move || {
-                    if pin {
-                        let _ = nulang::runtime::pin_current_thread_to_cpu(shard_idx);
-                    }
-                    rt.run_scheduler();
-                });
-            }
-            shard_0.run_scheduler();
-        });
-        shard_0.publish_metrics();
-        Ok((value, std::rc::Rc::new(std::cell::RefCell::new(shard_0))))
-    } else {
-        let runtime = std::rc::Rc::new(std::cell::RefCell::new(nulang::runtime::Runtime::new()));
-        if let Some(dir) = store_dir {
-            install_persistence_store(&mut runtime.borrow_mut(), dir)?;
-        }
-        runtime.borrow_mut().register_module_grains(&m);
-        let mut vm = VM::new();
-        vm.load_module(m);
-        vm.set_actor_callbacks(Box::new(nulang::runtime::RuntimeVmCallbacks::new(
-            runtime.clone(),
-        )));
+        shard.register_module_grains(&m);
+    }
+    let peers = std::rc::Rc::new(std::cell::RefCell::new(shards.split_off(1)));
+    let runtime = std::rc::Rc::new(std::cell::RefCell::new(shards.pop().unwrap()));
+    if num_shards == 1 {
         if let Some(port) = metrics_port {
             let _ = runtime.borrow_mut().enable_metrics_server(port);
         }
-        let value = vm.run()?;
-        runtime.borrow_mut().run_scheduler();
-        runtime.borrow().publish_metrics();
-        Ok((value, runtime))
     }
+    let mut vm = VM::new();
+    vm.load_module(m);
+    vm.set_actor_callbacks(Box::new(nulang::runtime::RuntimeVmCallbacks::with_bootstrap_peers(
+        runtime.clone(),
+        peers.clone(),
+    )));
+    let value = vm.run()?;
+    drop(vm);
+
+    let peers = std::rc::Rc::try_unwrap(peers)
+        .unwrap_or_else(|_| panic!("unexpected live bootstrap callbacks"))
+        .into_inner();
+    let mut shard = runtime.borrow_mut();
+    if num_shards > 1 {
+        if let Some(port) = metrics_port {
+            let _ = shard.enable_metrics_server(port);
+        }
+    }
+    shard
+        .run_shard_group(peers, nulang::runtime::core_pinning_enabled())
+        .map_err(|error| {
+            NuError::runtime_error(format!("could not start a shard thread: {error}"), Span::default())
+        })?;
+    shard.publish_metrics();
+    drop(shard);
+    Ok((value, runtime))
 }
 
 fn check_source(

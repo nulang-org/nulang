@@ -459,6 +459,29 @@ pub fn resolve_value_string(constants: &[Constant], value: Value) -> String {
     }
 }
 
+/// Implement Array.new with the heap and write ownership of the active VM.
+pub(crate) fn new_filled_array(callbacks: &mut dyn ActorVmCallbacks, regs: &[Value]) -> Value {
+    let len = regs.first().and_then(Value::as_int).unwrap_or(0);
+    let Ok(len) = usize::try_from(len) else {
+        return Value::nil();
+    };
+    let Some(bytes) = len.checked_mul(std::mem::size_of::<Value>()) else {
+        return Value::nil();
+    };
+    let Some((payload, array)) = callbacks.alloc_value(bytes, HeapTypeTag::Array) else {
+        return Value::nil();
+    };
+    let init = regs.get(1).copied().unwrap_or(Value::nil());
+    for index in 0..len {
+        if let Some(ptr) = init.as_ptr() {
+            callbacks.retain_ref(ptr);
+        }
+        // SAFETY: the allocator returned writable storage for len Values.
+        unsafe { payload.cast::<Value>().add(index).write(init) };
+    }
+    array
+}
+
 // ---------------------------------------------------------------------------
 // StrBuilder builtin — mutable, growable string buffer
 // ---------------------------------------------------------------------------
@@ -1405,31 +1428,7 @@ impl ActorVmCallbacks for StandaloneVmCallbacks {
                     }
                     return Some(Value::nil());
                 }
-                Some("new") => {
-                    let n = regs.first().and_then(|v| v.as_int()).unwrap_or(0);
-                    if n < 0 {
-                        return Some(Value::nil());
-                    }
-                    let n = n as usize;
-                    let init = regs.get(1).copied().unwrap_or(Value::nil());
-                    let size = n.checked_mul(std::mem::size_of::<Value>()).unwrap_or(0);
-                    if let Some(new_ptr) = self.heap.alloc(size, HeapTypeTag::Array) {
-                        unsafe {
-                            let slots = std::slice::from_raw_parts_mut(new_ptr as *mut Value, n);
-                            for slot in slots.iter_mut() {
-                                *slot = init;
-                                if let Some(ptr) = init.as_ptr() {
-                                    self.gc.local_ref(&self.heap, ptr);
-                                }
-                            }
-                        }
-                        return Some(unsafe {
-                            /* SAFETY: runtime path receives this pointer from its allocator or from an existing live pointer-tagged Value. */
-                            Value::ptr(new_ptr)
-                        });
-                    }
-                    return Some(Value::nil());
-                }
+                Some("new") => return Some(new_filled_array(self, regs)),
                 Some("set") => {
                     let arr_ptr = regs
                         .first()

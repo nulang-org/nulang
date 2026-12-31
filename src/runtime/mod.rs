@@ -28,6 +28,7 @@ pub(crate) mod heap_serialize;
 mod mailbox;
 mod scheduler;
 mod schema_identity;
+mod shards;
 pub use heap_serialize::*;
 mod cluster;
 mod distributed;
@@ -602,6 +603,7 @@ pub struct Runtime {
     /// Channel to receive messages for this shard.
     /// `None` when `shard_count == 1`.
     cross_shard_rx: Option<mpsc::Receiver<CrossShardMsg>>,
+    shard_group: Option<Arc<shards::ShardGroup>>,
 }
 
 // SAFETY: in sharded mode each Runtime runs on exactly one thread (shard
@@ -727,6 +729,7 @@ impl Runtime {
             shard_count: 1,
             cross_shard_tx: None,
             cross_shard_rx: None,
+            shard_group: None,
         }
     }
 
@@ -785,9 +788,12 @@ impl Runtime {
     /// Cross-shard messages carry only value types (no heap pointers), keeping
     /// ORCA reference counting local to each shard.
     pub fn new_sharded(num_shards: usize) -> Vec<Runtime> {
-        assert!(num_shards > 0, "num_shards must be >= 1");
+        assert!((1..=u16::MAX as usize).contains(&num_shards));
+        let group = Arc::new(shards::ShardGroup::default());
         if num_shards == 1 {
-            return vec![Runtime::new()];
+            let mut shard = Runtime::new();
+            shard.shard_group = Some(group);
+            return vec![shard];
         }
 
         // Create a sync_channel per shard (bounded, 1024 messages deep).
@@ -802,13 +808,15 @@ impl Runtime {
         let object_store = ObjectStore::new();
         let mut shards = Vec::with_capacity(num_shards);
         for (i, (_tx, rx)) in channels.into_iter().enumerate() {
-            shards.push(Runtime::new_shard(
+            let mut shard = Runtime::new_shard(
                 i as u16,
                 num_shards as u16,
                 senders.clone(),
                 rx,
                 object_store.clone(),
-            ));
+            );
+            shard.shard_group = Some(group.clone());
+            shards.push(shard);
         }
         shards
     }
@@ -1339,8 +1347,10 @@ impl Runtime {
             }));
             vm.restore_suspended_state(suspended.vm_state);
 
-            // Reset the safepoint budget and wire the pointer for JIT code.
+            // Consume the ready continuation. A later signal or receive wait
+            // must stay parked unless native code yields again.
             if let Some(actor) = (*self_ptr).actors.get_mut(&actor_id) {
+                actor.jit_yield_pending = false;
                 actor.jit_safepoint_counter = crate::backends::JIT_SAFEPOINT_BUDGET;
                 crate::jit::runtime::set_jit_safepoint_ptr(&mut actor.jit_safepoint_counter);
             }
@@ -1365,12 +1375,7 @@ impl Runtime {
                         }
                     }
                 }
-                Ok(_) => {
-                    // Behavior completed: clear suspension.
-                    if let Some(actor) = (*self_ptr).actors.get_mut(&actor_id) {
-                        actor.jit_yield_pending = false;
-                    }
-                }
+                Ok(_) => {}
                 Err(crate::types::NuError::Suspended(_)) => {
                     // Re-suspended (e.g. signal wait or receive-wait):
                     // re-capture VM state.
@@ -1391,11 +1396,8 @@ impl Runtime {
                         (*self_ptr).maybe_schedule_receive_wait(actor_id, receive_timeout);
                     }
                 }
-                Err(_) => {
-                    // Other error: clear suspension.
-                    if let Some(actor) = (*self_ptr).actors.get_mut(&actor_id) {
-                        actor.jit_yield_pending = false;
-                    }
+                Err(error) => {
+                    tracing::debug!(actor_id, %error, "resumed actor bytecode behavior failed");
                 }
             }
             (*self_ptr).vm_exec_end();
@@ -1413,8 +1415,12 @@ impl Runtime {
             if target_shard != self.shard_idx {
                 let tx = self.cross_shard_tx.as_ref().unwrap();
                 // We do not preserve handoff across shards
-                let _ =
-                    tx[target_shard as usize].try_send(CrossShardMsg::EnqueueActor { actor_id });
+                if tx[target_shard as usize]
+                    .try_send(CrossShardMsg::EnqueueActor { actor_id })
+                    .is_ok()
+                {
+                    self.note_cross_shard_send();
+                }
                 return;
             }
         }
@@ -2403,7 +2409,10 @@ impl Runtime {
         });
 
         match result {
-            Ok(()) => MessageAdmission::Accepted,
+            Ok(()) => {
+                self.note_cross_shard_send();
+                MessageAdmission::Accepted
+            }
             Err(mpsc::TrySendError::Full(_)) => {
                 tracing::warn!(
                     "nulang-shard: backpressure sending to actor {} on shard {}",
@@ -2463,7 +2472,10 @@ impl Runtime {
         });
 
         match result {
-            Ok(()) => MessageAdmission::Accepted,
+            Ok(()) => {
+                self.note_cross_shard_send();
+                MessageAdmission::Accepted
+            }
             Err(mpsc::TrySendError::Full(_)) => {
                 warn!(
                     "nulang-shard: backpressure sending named message to actor {} on shard {}",
@@ -3111,15 +3123,15 @@ impl Runtime {
         }
     }
 
-    /// Close one actor turn and enqueue it exactly once when runnable mailbox
-    /// work remains.
+    /// Close one actor turn and requeue runnable work, including a bytecode
+    /// continuation that yielded at a JIT safepoint.
     pub(crate) fn finish_actor_turn(&mut self, actor_id: u64) {
         let should_requeue = self
             .actors
             .get(&actor_id)
             .map(|actor| {
-                !actor.mailbox.is_empty()
-                    && actor.suspended_execution.is_none()
+                (actor.jit_yield_pending
+                    || (!actor.mailbox.is_empty() && actor.suspended_execution.is_none()))
                     && matches!(
                         actor.state,
                         ActorState::Running | ActorState::Created | ActorState::Waiting
@@ -4295,6 +4307,7 @@ impl Runtime {
                         processed = false;
                     }
                     Err(e) => {
+                        tracing::debug!(actor_id, behavior_idx, error = %e, "actor bytecode behavior failed");
                         self.checkpoint_actor(actor_id);
                         // A workflow step failed: record the failure (durable
                         // StepFailed event — SPEC2 §10 known-issue #5: step

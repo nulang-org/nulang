@@ -3,7 +3,7 @@
 //! Three `ActorVmCallbacks`/`DistributedVmCallbacks` implementations, split
 //! out of `runtime/mod.rs` (2026-08-02) since they're a cohesive, mostly
 //! self-contained layer (built-in effect dispatch, heap alloc routing) with
-//! no state of their own beyond a `Runtime` handle:
+//! state scoped to the `Runtime` they serve:
 //! - [`RuntimeVmCallbacks`] — `Rc<RefCell<Runtime>>` handle, used by the
 //!   top-level VM (outside any scheduler-driven behavior): `main.rs`,
 //!   integration tests, `runtime/tests.rs`.
@@ -22,6 +22,7 @@ use super::distributed::{send_distributed, spawn_on_node, ActorAddress};
 use super::http_server::HttpServerState;
 use super::Runtime;
 use crate::runtime::heap::{ActorHeap, TypeTag as HeapTypeTag};
+use crate::vm::Value;
 #[cfg(feature = "ai-runtime")]
 use nulang_ai::{LlmMessage, LlmRequest};
 use std::cell::RefCell;
@@ -545,11 +546,75 @@ pub(crate) fn perform_realtime_builtin(
 /// and allocate on the current actor's heap.
 pub struct RuntimeVmCallbacks {
     runtime: Rc<RefCell<Runtime>>,
+    bootstrap_peers: Option<Rc<RefCell<Vec<Runtime>>>>,
 }
 
 impl RuntimeVmCallbacks {
     pub fn new(runtime: Rc<RefCell<Runtime>>) -> Self {
-        RuntimeVmCallbacks { runtime }
+        Self {
+            runtime,
+            bootstrap_peers: None,
+        }
+    }
+
+    /// During CLI startup, the top-level VM can place actors before the
+    /// peer runtimes move onto their scheduler threads.
+    pub fn with_bootstrap_peers(
+        runtime: Rc<RefCell<Runtime>>,
+        peers: Rc<RefCell<Vec<Runtime>>>,
+    ) -> Self {
+        Self {
+            runtime,
+            bootstrap_peers: Some(peers),
+        }
+    }
+
+    fn spawn_on_shard(&self, module: &crate::bytecode::CodeModule, args: &[Value]) -> Option<Value> {
+        let peers = self.bootstrap_peers.as_ref()?;
+        let index = usize::try_from(args.first()?.as_int()?).ok()?;
+        let actor_type = crate::vm::resolve_value_string(&module.constants, *args.get(1)?);
+        let name = crate::vm::resolve_value_string(&module.constants, *args.get(2)?);
+        if name.is_empty() || self.runtime.borrow().current_actor.is_some() {
+            return Some(Value::nil());
+        }
+        let meta = module.actor_metadata.iter().find(|meta| meta.name == actor_type)?;
+        if meta.persistent
+            || meta.role().ok()? != crate::primitives::ActorRole::Plain
+            || !matches!(meta.backend, crate::ast::ActorBackendKind::Native)
+        {
+            return Some(Value::nil());
+        }
+        let behavior = *meta.behavior_indices.first()?;
+        let group = self.runtime.borrow().shard_group.clone()?;
+        let mut names = group.actors.write();
+        let std::collections::hash_map::Entry::Vacant(entry) = names.entry(name) else {
+            return Some(Value::nil());
+        };
+        let spawn = |runtime: &mut Runtime| {
+            if usize::from(runtime.shard_idx) != index
+                || !runtime
+                    .shard_group
+                    .as_ref()
+                    .is_some_and(|other| Arc::ptr_eq(&group, other))
+            {
+                return None;
+            }
+            super::spawn::spawn_from_module_with_authority(
+                runtime,
+                module,
+                behavior,
+                Vec::new(),
+                &crate::authority::AuthorityManifest::new(),
+            )
+            .ok()
+        };
+        let actor = if index == 0 {
+            spawn(&mut self.runtime.borrow_mut())?
+        } else {
+            spawn(peers.borrow_mut().get_mut(index - 1)?)?
+        };
+        entry.insert(actor.as_actor_id()?);
+        Some(actor)
     }
 
     /// Allocate a fresh heap string via `self.alloc` (the current actor's
@@ -804,6 +869,9 @@ impl crate::vm::ActorVmCallbacks for RuntimeVmCallbacks {
         constants: &[crate::bytecode::Constant],
         regs: &[crate::vm::Value],
     ) -> Option<crate::vm::Value> {
+        if effect_name == "Array" && op_name == Some("new") {
+            return Some(crate::vm::new_filled_array(self, regs));
+        }
         if effect_name == "Workflow" && op_name == Some("query") {
             let workflow_id = regs.get(0)?.as_actor_id()?;
             let string_id = regs.get(1)?.as_string_id()?;
@@ -1071,6 +1139,18 @@ impl crate::vm::ActorVmCallbacks for RuntimeVmCallbacks {
                 );
                 return Some(crate::vm::Value::nil());
             }
+        }
+        if effect_name == "Shard" {
+            if op_name == Some("start") {
+                return Some(self.spawn_on_shard(module, regs).unwrap_or_else(Value::nil));
+            }
+            let (group, shard, count) = {
+                let rt = self.runtime.borrow();
+                (rt.shard_group.clone()?, rt.shard_idx, rt.shard_count)
+            };
+            return super::shards::effect(
+                self, &group, shard, count, op_name, &module.constants, regs,
+            );
         }
         if effect_name == "Otp" {
             let mut rt = self.runtime.borrow_mut();
@@ -1629,6 +1709,9 @@ impl crate::vm::ActorVmCallbacks for BytecodeRuntimeCallbacks {
         constants: &[crate::bytecode::Constant],
         regs: &[crate::vm::Value],
     ) -> Option<crate::vm::Value> {
+        if effect_name == "Array" && op_name == Some("new") {
+            return Some(crate::vm::new_filled_array(self, regs));
+        }
         unsafe {
             if effect_name == "Workflow" && op_name == Some("query") {
                 let workflow_id = regs.get(0)?.as_actor_id()?;
@@ -1890,6 +1973,17 @@ impl crate::vm::ActorVmCallbacks for BytecodeRuntimeCallbacks {
                     "denying actor-backed host effect"
                 );
                 return Some(crate::vm::Value::nil());
+            }
+            if effect_name == "Shard" {
+                let rt = &*self.runtime;
+                if rt.actors.get(&self.actor_id)?.persistent {
+                    return None;
+                }
+                let (group, shard, count) =
+                    (rt.shard_group.clone()?, rt.shard_idx, rt.shard_count);
+                return super::shards::effect(
+                    self, &group, shard, count, op_name, &module.constants, regs,
+                );
             }
             if effect_name == "Otp" {
                 return (*self.runtime).perform_otp_builtin(op_name, module, regs);
