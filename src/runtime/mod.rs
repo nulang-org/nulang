@@ -28,7 +28,7 @@ pub(crate) mod heap_serialize;
 mod mailbox;
 mod scheduler;
 mod schema_identity;
-mod shards;
+pub(crate) mod shards;
 pub use heap_serialize::*;
 mod cluster;
 mod distributed;

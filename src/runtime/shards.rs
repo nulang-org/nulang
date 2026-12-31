@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 
 #[derive(Default)]
-pub(super) struct ShardGroup {
+pub(crate) struct ShardGroup {
     pub(super) actors: RwLock<HashMap<String, u64>>,
     arrays: RwLock<HashMap<String, Arc<[f64]>>>,
     sent: AtomicBool,
@@ -94,7 +94,66 @@ impl Runtime {
     }
 }
 
-pub(super) fn effect(
+/// Place a named plain actor during bootstrap, before peers move to their threads.
+pub(crate) fn start_named_actor(
+    root: &mut Runtime,
+    peers: &mut [Runtime],
+    module: &crate::bytecode::CodeModule,
+    constants: &[Constant],
+    args: &[Value],
+) -> Option<Value> {
+    let index = usize::try_from(args.first()?.as_int()?).ok()?;
+    let actor_type = resolve_value_string(constants, *args.get(1)?);
+    let name = resolve_value_string(constants, *args.get(2)?);
+    if name.is_empty() || root.current_actor.is_some() {
+        return None;
+    }
+    let meta = module
+        .actor_metadata
+        .iter()
+        .find(|meta| meta.name == actor_type)?;
+    if meta.persistent
+        || meta.role().ok()? != crate::primitives::ActorRole::Plain
+        || !matches!(meta.backend, crate::ast::ActorBackendKind::Native)
+    {
+        return None;
+    }
+    let behavior = *meta.behavior_indices.first()?;
+    let group = root.shard_group.clone()?;
+    let runtime = match index {
+        0 => root,
+        _ => peers.get_mut(index - 1)?,
+    };
+    if usize::from(runtime.shard_idx) != index
+        || !runtime
+            .shard_group
+            .as_ref()
+            .is_some_and(|other| Arc::ptr_eq(&group, other))
+    {
+        return None;
+    }
+    let mut names = group.actors.write();
+    let Entry::Vacant(entry) = names.entry(name) else {
+        return None;
+    };
+    let actor = super::spawn::spawn_from_module_with_authority(
+        runtime,
+        module,
+        behavior,
+        Vec::new(),
+        &crate::authority::AuthorityManifest::new(),
+    )
+    .ok()?;
+    entry.insert(actor.as_actor_id()?);
+    Some(actor)
+}
+
+#[cfg(feature = "native-codegen")]
+pub(crate) fn effect_context(rt: &Runtime) -> Option<(Arc<ShardGroup>, u16, u16)> {
+    Some((rt.shard_group.clone()?, rt.shard_idx, rt.shard_count))
+}
+
+pub(crate) fn effect(
     callbacks: &mut dyn ActorVmCallbacks,
     group: &ShardGroup,
     shard: u16,

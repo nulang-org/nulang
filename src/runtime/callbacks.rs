@@ -22,7 +22,7 @@ use super::distributed::{send_distributed, spawn_on_node, ActorAddress};
 use super::http_server::HttpServerState;
 use super::Runtime;
 use crate::runtime::heap::{ActorHeap, TypeTag as HeapTypeTag};
-use crate::vm::Value;
+use crate::vm::{ActorVmCallbacks, Value};
 #[cfg(feature = "ai-runtime")]
 use nulang_ai::{LlmMessage, LlmRequest};
 use std::cell::RefCell;
@@ -569,54 +569,6 @@ impl RuntimeVmCallbacks {
         }
     }
 
-    fn spawn_on_shard(&self, module: &crate::bytecode::CodeModule, args: &[Value]) -> Option<Value> {
-        let peers = self.bootstrap_peers.as_ref()?;
-        let index = usize::try_from(args.first()?.as_int()?).ok()?;
-        let actor_type = crate::vm::resolve_value_string(&module.constants, *args.get(1)?);
-        let name = crate::vm::resolve_value_string(&module.constants, *args.get(2)?);
-        if name.is_empty() || self.runtime.borrow().current_actor.is_some() {
-            return Some(Value::nil());
-        }
-        let meta = module.actor_metadata.iter().find(|meta| meta.name == actor_type)?;
-        if meta.persistent
-            || meta.role().ok()? != crate::primitives::ActorRole::Plain
-            || !matches!(meta.backend, crate::ast::ActorBackendKind::Native)
-        {
-            return Some(Value::nil());
-        }
-        let behavior = *meta.behavior_indices.first()?;
-        let group = self.runtime.borrow().shard_group.clone()?;
-        let mut names = group.actors.write();
-        let std::collections::hash_map::Entry::Vacant(entry) = names.entry(name) else {
-            return Some(Value::nil());
-        };
-        let spawn = |runtime: &mut Runtime| {
-            if usize::from(runtime.shard_idx) != index
-                || !runtime
-                    .shard_group
-                    .as_ref()
-                    .is_some_and(|other| Arc::ptr_eq(&group, other))
-            {
-                return None;
-            }
-            super::spawn::spawn_from_module_with_authority(
-                runtime,
-                module,
-                behavior,
-                Vec::new(),
-                &crate::authority::AuthorityManifest::new(),
-            )
-            .ok()
-        };
-        let actor = if index == 0 {
-            spawn(&mut self.runtime.borrow_mut())?
-        } else {
-            spawn(peers.borrow_mut().get_mut(index - 1)?)?
-        };
-        entry.insert(actor.as_actor_id()?);
-        Some(actor)
-    }
-
     /// Allocate a fresh heap string via `self.alloc` (the current actor's
     /// heap, or `Runtime::main_heap` outside any actor context) and copy
     /// `s`'s bytes into it, null-terminated. Mirrors `VM::allocate_string`,
@@ -869,6 +821,9 @@ impl crate::vm::ActorVmCallbacks for RuntimeVmCallbacks {
         constants: &[crate::bytecode::Constant],
         regs: &[crate::vm::Value],
     ) -> Option<crate::vm::Value> {
+        if effect_name == "Array" && op_name == Some("add_scaled_floats") {
+            return Some(crate::float_array::add_scaled(self, regs));
+        }
         if effect_name == "Array" && op_name == Some("new") {
             return Some(crate::vm::new_filled_array(self, regs));
         }
@@ -1142,7 +1097,19 @@ impl crate::vm::ActorVmCallbacks for RuntimeVmCallbacks {
         }
         if effect_name == "Shard" {
             if op_name == Some("start") {
-                return Some(self.spawn_on_shard(module, regs).unwrap_or_else(Value::nil));
+                let Some(peers) = &self.bootstrap_peers else {
+                    return Some(Value::nil());
+                };
+                return Some(
+                    super::shards::start_named_actor(
+                        &mut self.runtime.borrow_mut(),
+                        &mut peers.borrow_mut(),
+                        module,
+                        &module.constants,
+                        regs,
+                    )
+                    .unwrap_or_else(Value::nil),
+                );
             }
             let (group, shard, count) = {
                 let rt = self.runtime.borrow();
@@ -1478,6 +1445,78 @@ impl BytecodeRuntimeCallbacks {
         BytecodeRuntimeCallbacks { runtime, actor_id }
     }
 
+    pub(crate) fn perform_builtin_with_constants(
+        &mut self,
+        effect_name: &str,
+        op_name: Option<&str>,
+        module: &crate::bytecode::CodeModule,
+        constants: &[crate::bytecode::Constant],
+        regs: &[Value],
+    ) -> Option<Value> {
+        let qualified = match op_name {
+            Some(op) => format!("{}.{}", effect_name, op),
+            None => effect_name.to_string(),
+        };
+        unsafe {
+            // Test-only interception is compiled out of production builds so
+            // privileged host effects cannot bypass the authority boundary.
+            #[cfg(test)]
+            if let Some(result) = (*self.runtime).check_test_handler(&qualified, regs) {
+                return Some(result);
+            }
+            if let Err(error) = authorize_actor_host_effect(
+                &*self.runtime,
+                self.authority_actor_id(),
+                effect_name,
+                op_name,
+                constants,
+                regs,
+            ) {
+                tracing::warn!(
+                    actor_id = self.actor_id,
+                    effect = %qualified,
+                    %error,
+                    "denying actor-backed host effect"
+                );
+                return Some(crate::vm::Value::nil());
+            }
+            if effect_name == "Shard" {
+                let rt = &*self.runtime;
+                if rt.actors.get(&self.actor_id)?.persistent {
+                    return None;
+                }
+                let (group, shard, count) = (rt.shard_group.clone()?, rt.shard_idx, rt.shard_count);
+                return super::shards::effect(self, &group, shard, count, op_name, constants, regs);
+            }
+            if effect_name == "Otp" {
+                return (*self.runtime).perform_otp_builtin(op_name, module, regs);
+            }
+            if effect_name == "Http" && op_name == Some("serve") {
+                let port = regs.first().and_then(|v| v.as_int()).unwrap_or(0) as u16;
+                let func_idx = match regs.get(1) {
+                    Some(v) if v.is_closure() => {
+                        let payload = v.as_raw() & crate::value_layout::PAYLOAD_MASK;
+                        if payload & crate::vm::CLOSURE_ENV_FLAG != 0 {
+                            return Some(crate::vm::Value::nil());
+                        }
+                        payload as usize
+                    }
+                    Some(v) => v.as_int().unwrap_or(0) as usize,
+                    None => return Some(crate::vm::Value::nil()),
+                };
+                return match HttpServerState::bind(port, module.clone(), func_idx) {
+                    Ok(server) => {
+                        let actual_port = server.port;
+                        (*self.runtime).http_server = Some(server);
+                        Some(crate::vm::Value::int(actual_port as i64))
+                    }
+                    Err(_) => Some(crate::vm::Value::nil()),
+                };
+            }
+            self.perform_builtin_effect(effect_name, op_name, constants, regs)
+        }
+    }
+
     fn authority_actor_id(&self) -> Option<u64> {
         (self.actor_id != 0).then_some(self.actor_id)
     }
@@ -1709,6 +1748,9 @@ impl crate::vm::ActorVmCallbacks for BytecodeRuntimeCallbacks {
         constants: &[crate::bytecode::Constant],
         regs: &[crate::vm::Value],
     ) -> Option<crate::vm::Value> {
+        if effect_name == "Array" && op_name == Some("add_scaled_floats") {
+            return Some(crate::float_array::add_scaled(self, regs));
+        }
         if effect_name == "Array" && op_name == Some("new") {
             return Some(crate::vm::new_filled_array(self, regs));
         }
@@ -1947,71 +1989,7 @@ impl crate::vm::ActorVmCallbacks for BytecodeRuntimeCallbacks {
         module: &crate::bytecode::CodeModule,
         regs: &[crate::vm::Value],
     ) -> Option<crate::vm::Value> {
-        let qualified = match op_name {
-            Some(op) => format!("{}.{}", effect_name, op),
-            None => effect_name.to_string(),
-        };
-        unsafe {
-            // Test-only interception is compiled out of production builds so
-            // privileged host effects cannot bypass the authority boundary.
-            #[cfg(test)]
-            if let Some(result) = (*self.runtime).check_test_handler(&qualified, regs) {
-                return Some(result);
-            }
-            if let Err(error) = authorize_actor_host_effect(
-                &*self.runtime,
-                self.authority_actor_id(),
-                effect_name,
-                op_name,
-                &module.constants,
-                regs,
-            ) {
-                tracing::warn!(
-                    actor_id = self.actor_id,
-                    effect = %qualified,
-                    %error,
-                    "denying actor-backed host effect"
-                );
-                return Some(crate::vm::Value::nil());
-            }
-            if effect_name == "Shard" {
-                let rt = &*self.runtime;
-                if rt.actors.get(&self.actor_id)?.persistent {
-                    return None;
-                }
-                let (group, shard, count) =
-                    (rt.shard_group.clone()?, rt.shard_idx, rt.shard_count);
-                return super::shards::effect(
-                    self, &group, shard, count, op_name, &module.constants, regs,
-                );
-            }
-            if effect_name == "Otp" {
-                return (*self.runtime).perform_otp_builtin(op_name, module, regs);
-            }
-            if effect_name == "Http" && op_name == Some("serve") {
-                let port = regs.first().and_then(|v| v.as_int()).unwrap_or(0) as u16;
-                let func_idx = match regs.get(1) {
-                    Some(v) if v.is_closure() => {
-                        let payload = v.as_raw() & crate::value_layout::PAYLOAD_MASK;
-                        if payload & crate::vm::CLOSURE_ENV_FLAG != 0 {
-                            return Some(crate::vm::Value::nil());
-                        }
-                        payload as usize
-                    }
-                    Some(v) => v.as_int().unwrap_or(0) as usize,
-                    None => return Some(crate::vm::Value::nil()),
-                };
-                return match HttpServerState::bind(port, module.clone(), func_idx) {
-                    Ok(server) => {
-                        let actual_port = server.port;
-                        (*self.runtime).http_server = Some(server);
-                        Some(crate::vm::Value::int(actual_port as i64))
-                    }
-                    Err(_) => Some(crate::vm::Value::nil()),
-                };
-            }
-            self.perform_builtin_effect(effect_name, op_name, &module.constants, regs)
-        }
+        self.perform_builtin_with_constants(effect_name, op_name, module, &module.constants, regs)
     }
 
     #[cfg(feature = "ai-runtime")]

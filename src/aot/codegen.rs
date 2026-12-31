@@ -14,7 +14,7 @@
 //! unknown, raw bits when unboxed). The AOT runtime trampoline handles
 //! boxing/unboxing at function boundaries.
 
-use cranelift::codegen::ir::{BlockArg, FuncRef};
+use cranelift::codegen::ir::{BlockArg, FuncRef, StackSlotData, StackSlotKind};
 use cranelift::prelude::*;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::JITModule;
@@ -1376,6 +1376,16 @@ pub fn compile_mir_function_body(
             let func_ref = module.declare_func_in_func(h_id, builder.func);
             h.insert(h_name, func_ref);
         }
+        {
+            let name = "nulang_aot_prepare_float_update";
+            let mut sig = module.make_signature();
+            sig.params.extend((0..7).map(|_| AbiParam::new(types::I64)));
+            sig.returns.push(AbiParam::new(types::I64));
+            let function = module
+                .declare_function(name, Linkage::Import, &sig)
+                .map_err(|e| AotCompileError::Cranelift(e.to_string()))?;
+            h.insert(name, module.declare_func_in_func(function, builder.func));
+        }
         // perform helpers: nulang_aot_perform_N(eff, op, arg0..argN-1) -> i64
         const AOT_PERFORM_HELPERS: [&str; 9] = [
             "nulang_aot_perform_0",
@@ -2082,6 +2092,99 @@ pub fn compile_actor_entry_wrapper(
 // Statement compilation
 // ---------------------------------------------------------------------------
 
+/// Lower an AXPY range to native f64 lanes and one scalar remainder.
+fn compile_float_update(
+    builder: &mut FunctionBuilder,
+    helpers: &HashMap<&str, FuncRef>,
+    args: &[Value],
+) -> AotResult<Value> {
+    let slot =
+        builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+    let out = builder.ins().stack_addr(types::I64, slot, 0);
+    let mut call_args = args.to_vec();
+    call_args.push(out);
+    let dst = call_helper(
+        builder,
+        helpers,
+        "nulang_aot_prepare_float_update",
+        &call_args,
+    )?;
+    let valid = builder.ins().icmp_imm(IntCC::NotEqual, dst, 0);
+    let ready = builder.create_block();
+    let vector_head = builder.create_block();
+    let vector_body = builder.create_block();
+    let remainder = builder.create_block();
+    let tail = builder.create_block();
+    let done = builder.create_block();
+    builder.append_block_param(vector_head, types::I64);
+    builder.append_block_param(done, types::I64);
+    let failed = builder.ins().iconst(types::I64, TAG_BOOL_I64);
+    builder
+        .ins()
+        .brif(valid, ready, &[], done, &[failed.into()]);
+
+    builder.switch_to_block(ready);
+    let src = builder.ins().stack_load(types::I64, slot, 0);
+    let count = emit_sext48(builder, args[5]);
+    let end = builder.ins().ishl_imm(count, 3);
+    let vector_end = builder.ins().band_imm(end, -16);
+    let scale = builder.ins().bitcast(types::F64, MemFlags::new(), args[4]);
+    let scale_vec = builder.ins().splat(types::F64X2, scale);
+    let nan_bits = builder
+        .ins()
+        .iconst(types::I64, crate::value_layout::CANONICAL_NAN_BITS as i64);
+    let nan_vec = builder.ins().splat(types::I64X2, nan_bits);
+    let zero = builder.ins().iconst(types::I64, 0);
+    let success = builder.ins().iconst(types::I64, TAG_BOOL_I64 | 1);
+    builder.ins().jump(vector_head, &[zero.into()]);
+
+    builder.switch_to_block(vector_head);
+    let offset = builder.block_params(vector_head)[0];
+    let has_pair = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThan, offset, vector_end);
+    builder
+        .ins()
+        .brif(has_pair, vector_body, &[], remainder, &[]);
+
+    builder.switch_to_block(vector_body);
+    let source = builder.ins().iadd(src, offset);
+    let dest = builder.ins().iadd(dst, offset);
+    let b = builder.ins().load(types::F64X2, MemFlags::new(), source, 0);
+    let c = builder.ins().load(types::F64X2, MemFlags::new(), dest, 0);
+    let product = builder.ins().fmul(b, scale_vec);
+    let sum = builder.ins().fadd(c, product);
+    let is_nan = builder.ins().fcmp(FloatCC::Unordered, sum, sum);
+    let sum_bits = builder.ins().bitcast(types::I64X2, MemFlags::new(), sum);
+    let canonical = builder.ins().bitselect(is_nan, nan_vec, sum_bits);
+    builder.ins().store(MemFlags::new(), canonical, dest, 0);
+    let next = builder.ins().iadd_imm(offset, 16);
+    builder.ins().jump(vector_head, &[next.into()]);
+
+    builder.switch_to_block(remainder);
+    let has_tail = builder.ins().icmp(IntCC::UnsignedLessThan, offset, end);
+    builder
+        .ins()
+        .brif(has_tail, tail, &[], done, &[success.into()]);
+
+    builder.switch_to_block(tail);
+    let source = builder.ins().iadd(src, offset);
+    let dest = builder.ins().iadd(dst, offset);
+    let b = builder.ins().load(types::F64, MemFlags::new(), source, 0);
+    let c = builder.ins().load(types::F64, MemFlags::new(), dest, 0);
+    let product = builder.ins().fmul(b, scale);
+    let sum = builder.ins().fadd(c, product);
+    let bits = crate::cranelift_utils::emit_bitcast_f64_to_i64_canonicalized(builder, sum);
+    builder.ins().store(MemFlags::new(), bits, dest, 0);
+    builder.ins().jump(done, &[success.into()]);
+
+    for block in [ready, vector_head, vector_body, remainder, tail, done] {
+        builder.seal_block(block);
+    }
+    builder.switch_to_block(done);
+    Ok(builder.block_params(done)[0])
+}
+
 fn compile_stmt(
     builder: &mut FunctionBuilder,
     stmt: &mir::Stmt,
@@ -2631,6 +2734,9 @@ fn compile_rvalue(
                 arg_vals.push(local_vals.get(&reg).copied().ok_or_else(|| {
                     AotCompileError::Internal(format!("Perform arg local {} uninitialized", a.0))
                 })?);
+            }
+            if effect == "Array" && op == "add_scaled_floats" && arg_vals.len() == 6 {
+                return compile_float_update(builder, helpers, &arg_vals);
             }
             let helper_name = match arg_vals.len() {
                 0 => "nulang_aot_perform_0",

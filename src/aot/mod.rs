@@ -527,6 +527,17 @@ impl AotModule {
     /// The `AotModule` is consumed and registered with the runtime so that
     /// spawned actors dispatch their behaviors through native code.
     pub fn run_in_runtime(self, rt: &mut crate::runtime::Runtime) -> NuResult<u64> {
+        self.run_in_shard_group(rt, Vec::new(), false)
+    }
+
+    /// Start native actors on the selected local shards. The root runtime
+    /// owns the finalized executable memory until all peer schedulers join.
+    pub fn run_in_shard_group(
+        self,
+        rt: &mut crate::runtime::Runtime,
+        mut peers: Vec<crate::runtime::Runtime>,
+        pin: bool,
+    ) -> NuResult<u64> {
         let Some(idx) = self.entry_idx else {
             return Ok(crate::vm::Value::nil().as_raw());
         };
@@ -555,6 +566,15 @@ impl AotModule {
         // Register the AOT module and its bytecode grains with the runtime.
         let module_ptr = rt.register_aot_module(self);
         rt.register_module_grains(&code_module);
+        for peer in &mut peers {
+            peer.register_module_grains(&code_module);
+            // SAFETY: peers are owned by this call and are dropped or joined
+            // before it returns. The root's boxed, finalized module is never
+            // removed or modified while its read-only tables are shared.
+            for name in unsafe { &*module_ptr }.actor_type_names() {
+                peer.aot_modules.entry(name).or_insert(module_ptr);
+            }
+        }
 
         // Set up the AOT helper context (heap fallback, constant pool, closure
         // dispatch). The module pointer stays valid for the lifetime of `rt`.
@@ -571,7 +591,10 @@ impl AotModule {
         }
 
         // Install runtime-backed callbacks and call the native entry.
-        let mut callbacks = AotTopLevelCallbacks { runtime: rt };
+        let mut callbacks = AotTopLevelCallbacks {
+            runtime: rt,
+            peers: peers.as_mut_slice(),
+        };
         unsafe {
             crate::jit::runtime::set_jit_callbacks(&mut callbacks);
             set_aot_dispatch(Some(AotDispatchTarget {
@@ -601,8 +624,13 @@ impl AotModule {
         stash_aot_result_repr(result);
         let _ = crate::jit::runtime::aot_take_heap();
 
-        // Drain actor mailboxes.
-        rt.run_scheduler();
+        // Drain every shard before releasing the AOT module or peer heaps.
+        rt.run_shard_group(peers, pin).map_err(|error| {
+            crate::types::NuError::runtime_error(
+                format!("could not start a shard thread: {error}"),
+                crate::types::Span::default(),
+            )
+        })?;
 
         Ok(result)
     }
@@ -932,6 +960,17 @@ macro_rules! define_aot_perform {
             let effect = crate::jit::runtime::resolve_string_coerce(eff_raw).unwrap_or_default();
             let op = crate::jit::runtime::resolve_string_coerce(op_raw).unwrap_or_default();
             let regs = [$(unsafe { crate::vm::Value::from_bits($arg) }),*];
+            if effect == "Test" && matches!(op.as_str(), "assert" | "assert_eq" | "assert_true") {
+                return match crate::vm::perform_test_builtin(Some(&op), &regs, |value| {
+                    crate::vm::resolve_value_string(aot_module_constants(), value)
+                }) {
+                    Ok(value) => value.as_raw(),
+                    Err(error) => {
+                        crate::jit::runtime::aot_set_pending_error(error.to_string());
+                        crate::vm::Value::nil().as_raw()
+                    }
+                };
+            }
             // The module is only needed by `perform_builtin_effect_in_module`
             // for a few effects (Otp/Http resolve against it); the common
             // IO/Actor/Timer path ignores it.
@@ -946,9 +985,21 @@ macro_rules! define_aot_perform {
                 }
             });
             let handled = crate::jit::runtime::try_with_callbacks(|cb| {
-                let standalone_string = effect == "String"
-                    && (&*cb as &dyn std::any::Any).is::<crate::vm::StandaloneVmCallbacks>();
-                if module.is_null() || standalone_string {
+                // Numeric formatting owns its result on the active native
+                // heap, including when there is no interpreter VM on a shard.
+                let first = regs.first().copied();
+                if (effect.as_str(), op.as_str()) == ("Int", "to_string") {
+                    let value = first.and_then(|value| value.as_int()).unwrap_or(0);
+                    return Some(cb.alloc_string(&value.to_string()));
+                }
+                if (effect.as_str(), op.as_str()) == ("Float", "to_string") {
+                    let value = first.and_then(|value| value.as_float()).unwrap_or(0.0);
+                    return Some(cb.alloc_string(&value.to_string()));
+                }
+                let standalone_value_effect =
+                    !matches!(effect.as_str(), "Http" | "Web")
+                        && (&*cb as &dyn std::any::Any).is::<crate::vm::StandaloneVmCallbacks>();
+                if module.is_null() || standalone_value_effect {
                     // String ids in native registers index the native pool.
                     // Standalone string operations only need that pool.
                     cb.perform_builtin_effect(
@@ -1318,6 +1369,24 @@ impl crate::vm::ActorVmCallbacks for AotActorCallbacks {
     }
 }
 
+fn send_from_native(
+    runtime: *mut crate::runtime::Runtime,
+    target: u64,
+    index: u16,
+    args: &[crate::vm::Value],
+) {
+    let module = AOT_MODULE_CTX.with(|cell| *cell.borrow());
+    // SAFETY: both pointers are installed for the current native dispatch.
+    if let Some(name) = unsafe { module.as_ref() }
+        .and_then(AotModule::code_module)
+        .and_then(|module| module.behaviors.get(usize::from(index)))
+        .map(|behavior| behavior.name.as_str())
+    {
+        let short = name.rsplit('.').next().unwrap_or(name);
+        unsafe { (*runtime).send_message(target, short, args) };
+    }
+}
+
 /// `ActorVmCallbacks` that routes AOT actor operations through the real actor
 /// `Runtime`, so a native behavior dispatched by the scheduler sees the same
 /// state/send/receive/heap semantics as a bytecode behavior. Mirrors
@@ -1421,8 +1490,7 @@ impl crate::vm::ActorVmCallbacks for AotRuntimeCallbacks {
         args: &[crate::vm::Value],
     ) {
         if let Some(target_id) = target.as_actor_id() {
-            // SAFETY: as above. `send_message_by_id` is safe mid-behavior.
-            unsafe { (*self.runtime).send_message_by_id(target_id, behavior_id, args) }
+            send_from_native(self.runtime, target_id, behavior_id, args);
         }
     }
 
@@ -1458,7 +1526,13 @@ impl crate::vm::ActorVmCallbacks for AotRuntimeCallbacks {
         // this gives AOT-compiled `perform` the exact bytecode semantics.
         let mut bc =
             crate::runtime::callbacks::BytecodeRuntimeCallbacks::new(self.runtime, self.actor_id);
-        bc.perform_builtin_effect_in_module(effect_name, op_name, module, regs)
+        bc.perform_builtin_with_constants(
+            effect_name,
+            op_name,
+            module,
+            aot_module_constants(),
+            regs,
+        )
     }
 
     fn perform_async(
@@ -1522,6 +1596,7 @@ impl crate::vm::ActorVmCallbacks for AotRuntimeCallbacks {
 /// effects are no-ops, exactly like the bytecode `RuntimeVmCallbacks` path.
 struct AotTopLevelCallbacks {
     runtime: *mut crate::runtime::Runtime,
+    peers: *mut [crate::runtime::Runtime],
 }
 
 impl AotTopLevelCallbacks {
@@ -1669,7 +1744,7 @@ impl crate::vm::ActorVmCallbacks for AotTopLevelCallbacks {
         args: &[crate::vm::Value],
     ) {
         if let Some(target_id) = target.as_actor_id() {
-            unsafe { (*self.runtime).send_message_by_id(target_id, behavior_id, args) }
+            send_from_native(self.runtime, target_id, behavior_id, args);
         }
     }
 
@@ -1729,10 +1804,41 @@ impl crate::vm::ActorVmCallbacks for AotTopLevelCallbacks {
         module: &crate::bytecode::CodeModule,
         regs: &[crate::vm::Value],
     ) -> Option<crate::vm::Value> {
+        if effect_name == "Array" && op_name == Some("new") {
+            return Some(crate::vm::new_filled_array(self, regs));
+        }
+        if effect_name == "Shard" {
+            let constants = aot_module_constants();
+            if op_name == Some("start") {
+                // SAFETY: bootstrap peers and root are live, disjoint, and
+                // exclusively available while the native entry runs.
+                let value = unsafe {
+                    crate::runtime::shards::start_named_actor(
+                        &mut *self.runtime,
+                        &mut *self.peers,
+                        module,
+                        constants,
+                        regs,
+                    )
+                };
+                return Some(value.unwrap_or_else(crate::vm::Value::nil));
+            }
+            let (group, shard, count) =
+                crate::runtime::shards::effect_context(unsafe { &*self.runtime })?;
+            return crate::runtime::shards::effect(
+                self, &group, shard, count, op_name, constants, regs,
+            );
+        }
         let actor_id = self.current_actor_id().unwrap_or(0);
         let mut bc =
             crate::runtime::callbacks::BytecodeRuntimeCallbacks::new(self.runtime, actor_id);
-        bc.perform_builtin_effect_in_module(effect_name, op_name, module, regs)
+        bc.perform_builtin_with_constants(
+            effect_name,
+            op_name,
+            module,
+            aot_module_constants(),
+            regs,
+        )
     }
 
     fn perform_async(
@@ -1839,10 +1945,39 @@ fn create_isa_builder(target: &str) -> NuResult<isa::Builder> {
     }
 }
 
+/// Resolve the input ranges for a native SIMD row update. Compiled code
+/// supplies a writable stack slot for the source pointer.
+unsafe extern "C" fn prepare_float_update(
+    dst: u64,
+    dst_start: u64,
+    src: u64,
+    src_start: u64,
+    scale: u64,
+    len: u64,
+    source_out: *mut u64,
+) -> u64 {
+    let args = [dst, dst_start, src, src_start, scale, len]
+        .map(|bits| unsafe { crate::vm::Value::from_bits(bits) });
+    let update =
+        crate::jit::runtime::try_with_callbacks(|cb| crate::float_array::prepare(cb, &args))
+            .flatten();
+    if let Some(update) = update {
+        // SAFETY: generated code supplied a live, aligned stack slot.
+        unsafe { source_out.write(update.src as u64) };
+        update.dst as u64
+    } else {
+        0
+    }
+}
+
 /// Register all runtime helper symbols with the JIT builder.
 /// Single source of truth: `src/jit/helpers.rs` `define_helpers!` macro.
 fn register_runtime_helpers(builder: &mut JITBuilder) {
     crate::jit::helpers::register_with_builder(builder);
+    builder.symbol(
+        "nulang_aot_prepare_float_update",
+        prepare_float_update as *const u8,
+    );
 }
 
 /// Scan MIR statements to collect field names and string constants.

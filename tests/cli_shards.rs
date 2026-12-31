@@ -4,11 +4,14 @@ const WORKERS: &str = r#"
 actor Collector {
     state completed: Int = 0
     state total: Int = 0
+    state visited: Int = 0
     behavior finished(index: Int) {
         self.completed = self.completed + 1
         self.total = self.total + index
+        self.visited = self.visited ^ (1 << index)
         if self.completed == 16 then {
-            perform IO.print("RESULT=" + perform Int.to_string(self.total))
+            perform IO.print("RESULT=" + perform Int.to_string(self.total) +
+                ":" + perform Int.to_string(self.visited))
         } else unit
     }
 }
@@ -26,7 +29,7 @@ actor Worker {
         var delay = 0
         while delay < (index + 1) * 2000 { delay = delay + 1 }
         let collector = perform Shard.lookup("collector")
-        collector ! finished(index)
+        collector ! finished(perform Shard.current())
     }
 }
 
@@ -83,7 +86,56 @@ fn source_places_workers_and_drains_replies_across_shards() {
                 .output()
                 .unwrap(),
         );
-        assert_eq!(stdout.lines().collect::<Vec<_>>(), ["RESULT=120"]);
+        assert_eq!(stdout.lines().collect::<Vec<_>>(), ["RESULT=120:65535"]);
+    }
+    #[cfg(feature = "native-codegen")]
+    {
+        let stdout = success(
+            Command::new(bin)
+                .env("NULANG_SHARDS", "16")
+                .args(["--backend", "native"])
+                .arg(&source)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(stdout.lines().collect::<Vec<_>>(), ["RESULT=120:65535"]);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(feature = "native-codegen")]
+#[test]
+fn scaled_float_update_matches_scalar_including_tail_and_rejected_ranges() {
+    let dir = std::env::temp_dir().join(format!("nulang-cli-float-update-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("update.nula");
+    std::fs::write(
+        &source,
+        r#"
+fn main() {
+    let dst = [9.0, 1.0, 2.0, 3.0, 8.0]
+    let src = [7.0, 2.0, 3.0, 4.0, 6.0]
+    perform Test.assert(perform Array.add_scaled_floats(dst, 1, src, 1, 2.0, 3), "update")
+    perform Test.assert(!(perform Array.add_scaled_floats(dst, 1, dst, 0, 3.0, 3)), "overlap")
+    perform Test.assert(!(perform Array.add_scaled_floats(dst, 2, src, 0, 1.0, 4)), "bounds")
+    perform Test.assert(perform Array.add_scaled_floats(dst, 4, dst, 4, 0.5, 1), "same lane")
+    perform Test.assert(dst[0] == 9.0 && dst[1] == 5.0 && dst[2] == 8.0 &&
+        dst[3] == 11.0 && dst[4] == 12.0, "values")
+    perform IO.print("RESULT=PASS")
+    unit
+}
+"#,
+    )
+    .unwrap();
+    for backend in ["bytecode", "native"] {
+        let stdout = success(
+            Command::new(env!("CARGO_BIN_EXE_nulang"))
+                .args(["--backend", backend])
+                .arg(&source)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(stdout.lines().collect::<Vec<_>>(), ["RESULT=PASS"]);
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }

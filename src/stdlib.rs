@@ -283,6 +283,14 @@ impl StdLib {
                     description: "Create a new array of n copies of init.",
                 },
                 BuiltinOp {
+                    name: "Array.add_scaled_floats",
+                    effect: "Array",
+                    op: "add_scaled_floats",
+                    signature: "add_scaled_floats(dst: [Float], dst_start: Int, src: [Float], src_start: Int, scale: Float, len: Int) -> Bool",
+                    implemented_in: ImplSite::RuntimeHost,
+                    description: "Add a scaled float range to an owned destination. Invalid bounds, non-float elements, and partially overlapping ranges return false without writing.",
+                },
+                BuiltinOp {
                     name: "Array.set",
                     effect: "Array",
                     op: "set",

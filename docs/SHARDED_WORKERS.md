@@ -1,9 +1,11 @@
 # Placing CLI workers on runtime shards
 
 Run a Nulang bytecode program with `NULANG_SHARDS=16 nulang program.nula`
-or use the same setting with a compiled `.nbc` artifact. Shard indices start
-at zero. The top-level VM runs on shard 0. Each shard owns one scheduler
-thread.
+or use the same setting with a compiled `.nbc` artifact. Use
+`NULANG_SHARDS=16 nulang --backend native program.nula` to compile the
+startup code and worker behaviors to native code before execution.
+Shard indices start at zero. Startup runs on shard 0. Each shard owns
+one scheduler thread.
 
 During top-level startup, `perform Shard.start(index, "Worker", "worker-3")`
 creates a plain, non-persistent actor of the named type in the performing

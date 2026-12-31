@@ -465,6 +465,42 @@ fn resolve_value_string_cow(constants: &[Constant], value: Value) -> Cow<'_, str
     }
 }
 
+/// Test assertions are intrinsic in both execution backends.
+pub(crate) fn perform_test_builtin(
+    op: Option<&str>,
+    args: &[Value],
+    render: impl FnOnce(Value) -> String,
+) -> NuResult<Value> {
+    let first = args.first().copied().unwrap_or_else(Value::nil);
+    let second = args.get(1).copied().unwrap_or_else(Value::nil);
+    let failure = match op {
+        Some("assert") if !first.as_bool().unwrap_or(false) => {
+            Some(format!("assertion failed: {}", render(second)))
+        }
+        Some("assert_eq") if first.as_int().unwrap_or(0) != second.as_int().unwrap_or(0) => {
+            Some(format!(
+                "assertion failed: expected {}, got {}",
+                first.as_int().unwrap_or(0),
+                second.as_int().unwrap_or(0)
+            ))
+        }
+        Some("assert_true") if !first.as_bool().unwrap_or(false) => {
+            Some("assertion failed: expected true".into())
+        }
+        Some("assert" | "assert_eq" | "assert_true") => None,
+        op => {
+            return Err(NuError::effect_error(
+                format!("Unknown Test operation: 'Test.{}'", op.unwrap_or_default()),
+                Span::default(),
+            ))
+        }
+    };
+    match failure {
+        Some(message) => Err(NuError::runtime_error(message, Span::default())),
+        None => Ok(Value::unit()),
+    }
+}
+
 /// Implement Array.new with the heap and write ownership of the active VM.
 pub(crate) fn new_filled_array(callbacks: &mut dyn ActorVmCallbacks, regs: &[Value]) -> Value {
     let len = regs.first().and_then(Value::as_int).unwrap_or(0);
@@ -1433,6 +1469,9 @@ impl ActorVmCallbacks for StandaloneVmCallbacks {
                         });
                     }
                     return Some(Value::nil());
+                }
+                Some("add_scaled_floats") => {
+                    return Some(crate::float_array::add_scaled(self, regs))
                 }
                 Some("new") => return Some(new_filled_array(self, regs)),
                 Some("set") => {
@@ -3997,77 +4036,12 @@ impl VM {
             .map_or((qualified_name.as_ref(), None), |(effect, op)| {
                 (effect, Some(op))
             });
-        // ---- Test effect: assertion primitives ----
-        // Handled inline so assertion failures produce RuntimeError.
         if effect_name == "Test" {
-            match op_name {
-                Some("assert") => {
-                    let cond = self.frames[frame_idx]
-                        .regs
-                        .first()
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let msg_val = self.frames[frame_idx]
-                        .regs
-                        .get(1)
-                        .copied()
-                        .unwrap_or(Value::nil());
-                    let msg = if cond {
-                        String::new()
-                    } else {
-                        self.value_to_string(module_idx, msg_val)
-                    };
-                    if !cond {
-                        return Err(NuError::runtime_error(
-                            format!("assertion failed: {}", msg),
-                            Span::default(),
-                        ));
-                    }
-                    self.frames[frame_idx].regs[dst_reg as usize] = Value::unit();
-                    return Ok(());
-                }
-                Some("assert_eq") => {
-                    let a = self.frames[frame_idx]
-                        .regs
-                        .first()
-                        .and_then(|v| v.as_int())
-                        .unwrap_or(0);
-                    let b = self.frames[frame_idx]
-                        .regs
-                        .get(1)
-                        .and_then(|v| v.as_int())
-                        .unwrap_or(0);
-                    if a != b {
-                        return Err(NuError::runtime_error(
-                            format!("assertion failed: expected {}, got {}", b, a),
-                            Span::default(),
-                        ));
-                    }
-                    self.frames[frame_idx].regs[dst_reg as usize] = Value::unit();
-                    return Ok(());
-                }
-                Some("assert_true") => {
-                    let cond = self.frames[frame_idx]
-                        .regs
-                        .first()
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    if !cond {
-                        return Err(NuError::runtime_error(
-                            "assertion failed".to_string(),
-                            Span::default(),
-                        ));
-                    }
-                    self.frames[frame_idx].regs[dst_reg as usize] = Value::unit();
-                    return Ok(());
-                }
-                _ => {
-                    return Err(NuError::effect_error(
-                        format!("Unknown Test operation: '{}'", qualified_name),
-                        Span::default(),
-                    ));
-                }
-            }
+            let value = perform_test_builtin(op_name, &self.frames[frame_idx].regs, |value| {
+                self.value_to_string(module_idx, value)
+            })?;
+            self.frames[frame_idx].regs[dst_reg as usize] = value;
+            return Ok(());
         }
         // Fast path: no user handlers installed — skip the
         // rposition walk and dispatch directly to the built-in

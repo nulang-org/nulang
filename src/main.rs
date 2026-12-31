@@ -1973,7 +1973,7 @@ fn run_source(
             // Pure modules can use the synchronous standalone runner.
             let has_actors = !mir.behaviors.is_empty();
             let result_raw = if has_actors {
-                let mut rt = nulang::runtime::Runtime::new();
+                let mut shards = nulang::runtime::Runtime::new_sharded(cli_shard_count()?);
                 let has_durable = ast.decls.iter().any(|d| {
                     matches!(
                         d,
@@ -2001,12 +2001,20 @@ fn run_source(
                     None
                 };
                 if let Some(dir) = store_dir.as_deref() {
-                    install_persistence_store(&mut rt, dir)?;
+                    for shard in &mut shards {
+                        install_persistence_store(shard, dir)?;
+                    }
                 }
+                let peers = shards.split_off(1);
+                let mut rt = shards.pop().unwrap();
                 if let Some(port) = metrics_port {
                     let _ = rt.enable_metrics_server(port);
                 }
-                let raw = aot_module.run_in_runtime(&mut rt)?;
+                let raw = aot_module.run_in_shard_group(
+                    &mut rt,
+                    peers,
+                    nulang::runtime::core_pinning_enabled(),
+                )?;
                 let failures = rt.workflow_failures();
                 if !failures.is_empty() {
                     for (step_name, error) in &failures {
@@ -2247,6 +2255,23 @@ fn install_persistence_store(runtime: &mut nulang::runtime::Runtime, uri: &str) 
     }
 }
 
+fn cli_shard_count() -> NuResult<usize> {
+    // Multi-shard mode: controlled by NULANG_SHARDS env var (default 1).
+    let num_shards: usize = std::env::var("NULANG_SHARDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+
+    if !(1..=u16::MAX as usize).contains(&num_shards) {
+        return Err(NuError::runtime_error(
+            "NULANG_SHARDS must be between 1 and 65535".into(),
+            Span::default(),
+        ));
+    }
+
+    Ok(num_shards)
+}
+
 /// Execute a module that declares actors against a real `Runtime`.
 ///
 /// The top-level code runs on a VM with runtime-backed callbacks (so
@@ -2262,19 +2287,7 @@ fn run_with_runtime(
     nulang::vm::Value,
     std::rc::Rc<std::cell::RefCell<nulang::runtime::Runtime>>,
 )> {
-    // Multi-shard mode: controlled by NULANG_SHARDS env var (default 1).
-    let num_shards: usize = std::env::var("NULANG_SHARDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1);
-
-    if !(1..=u16::MAX as usize).contains(&num_shards) {
-        return Err(NuError::runtime_error(
-            "NULANG_SHARDS must be between 1 and 65535".into(),
-            Span::default(),
-        ));
-    }
-
+    let num_shards = cli_shard_count()?;
     let mut shards = nulang::runtime::Runtime::new_sharded(num_shards);
     for shard in &mut shards {
         if let Some(dir) = store_dir {
