@@ -1,0 +1,111 @@
+// Same algorithm as hbench 02_nbody/bench.c: 5 bodies, 20M steps of dt=0.01.
+// Bodies are stored flat: [x, y, z, vx, vy, vz, mass] per body.
+fn advance(bs: [Float], n: Int, dt: Float) -> Int {
+    var i = 0
+    while i < n {
+        let oi = i * 7
+        let bix = bs[oi]
+        let biy = bs[oi + 1]
+        let biz = bs[oi + 2]
+        var bivx = bs[oi + 3]
+        var bivy = bs[oi + 4]
+        var bivz = bs[oi + 5]
+        let bim = bs[oi + 6]
+        var j = i + 1
+        while j < n {
+            let oj = j * 7
+            let dx = bix - bs[oj]
+            let dy = biy - bs[oj + 1]
+            let dz = biz - bs[oj + 2]
+            let dist2 = dx * dx + dy * dy + dz * dz
+            let dist = perform Float.sqrt(dist2)
+            let mag = dt / (dist2 * dist)
+            let mj = bs[oj + 6] * mag
+            let mi = bim * mag
+            bivx = bivx - dx * mj
+            bivy = bivy - dy * mj
+            bivz = bivz - dz * mj
+            bs[oj + 3] = bs[oj + 3] + dx * mi
+            bs[oj + 4] = bs[oj + 4] + dy * mi
+            bs[oj + 5] = bs[oj + 5] + dz * mi
+            j = j + 1
+        }
+        bs[oi + 3] = bivx
+        bs[oi + 4] = bivy
+        bs[oi + 5] = bivz
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        let o = i * 7
+        bs[o] = bs[o] + bs[o + 3] * dt
+        bs[o + 1] = bs[o + 1] + bs[o + 4] * dt
+        bs[o + 2] = bs[o + 2] + bs[o + 5] * dt
+        i = i + 1
+    }
+    0
+}
+fn energy(bs: [Float], n: Int) -> Float {
+    var e = 0.0
+    var i = 0
+    while i < n {
+        let oi = i * 7
+        e = e + 0.5 * bs[oi + 6] * (bs[oi + 3] * bs[oi + 3] + bs[oi + 4] * bs[oi + 4] + bs[oi + 5] * bs[oi + 5])
+        var j = i + 1
+        while j < n {
+            let oj = j * 7
+            let dx = bs[oi] - bs[oj]
+            let dy = bs[oi + 1] - bs[oj + 1]
+            let dz = bs[oi + 2] - bs[oj + 2]
+            e = e - (bs[oi + 6] * bs[oj + 6]) / perform Float.sqrt(dx * dx + dy * dy + dz * dz)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    e
+}
+fn run_nbody(steps: Int) -> Int {
+    let pi = 3.141592653589793
+    let solar = 4.0 * pi * pi
+    let days = 365.24
+    let bs = [
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, solar,
+        4.8414314424647209, -1.16032004402742839, -0.103622044471123109,
+        0.00166007664274403694 * days, 0.00769901118419740425 * days, -0.0000690460016972063023 * days,
+        0.000954791938424326609 * solar,
+        8.34336671824457987, 4.12479856412430479, -0.403523417114321381,
+        -0.00276742510726862411 * days, 0.00499852801234917238 * days, 0.0000230417297573763929 * days,
+        0.000285885980666130812 * solar,
+        12.894369562139131, -15.1111514016986312, -0.223307578892655734,
+        0.00296460137564761618 * days, 0.0023784717395948095 * days, -0.0000296589568540237556 * days,
+        0.0000436624404335156298 * solar,
+        15.3796971148509165, -25.9193146099879641, 0.179258772950371181,
+        0.00268067772490389322 * days, 0.00162824170038242295 * days, -0.000095159225451971587 * days,
+        0.0000515138902046611451 * solar
+    ]
+    var px = 0.0
+    var py = 0.0
+    var pz = 0.0
+    var i = 0
+    while i < 5 {
+        let o = i * 7
+        px = px + bs[o + 3] * bs[o + 6]
+        py = py + bs[o + 4] * bs[o + 6]
+        pz = pz + bs[o + 5] * bs[o + 6]
+        i = i + 1
+    }
+    bs[3] = 0.0 - px / solar
+    bs[4] = 0.0 - py / solar
+    bs[5] = 0.0 - pz / solar
+    var st = 0
+    while st < steps {
+        advance(bs, 5, 0.01)
+        st = st + 1
+    }
+    let e = energy(bs, 5)
+    let s = e * 1000000000.0
+    let scaled = if s < 0.0 then perform Float.to_int(s - 0.5) else perform Float.to_int(s + 0.5)
+    perform IO.print("RESULT=" + perform Int.to_string(scaled))
+    scaled
+}
+run_nbody(20000000)
