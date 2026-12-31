@@ -24,6 +24,10 @@ class FixtureContractTests(unittest.TestCase):
         base, candidate = fixture_sources()
         self.assertEqual(candidate, mod.matched_fixture(base, candidate))
 
+    def test_fixture_already_on_base_is_matched(self):
+        _, candidate = fixture_sources()
+        self.assertEqual(candidate, mod.matched_fixture(candidate, candidate))
+
     def test_unrelated_benchmark_edit_fails_closed(self):
         base, candidate = fixture_sources()
         with self.assertRaisesRegex(RuntimeError, "differ beyond"):
