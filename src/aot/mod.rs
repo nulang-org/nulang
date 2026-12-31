@@ -945,14 +945,18 @@ macro_rules! define_aot_perform {
                         .unwrap_or(std::ptr::null())
                 }
             });
-            let constants = if module.is_null() {
-                crate::aot::aot_module_constants()
-            } else {
-                unsafe { &(*module).constants }
-            };
             let handled = crate::jit::runtime::try_with_callbacks(|cb| {
-                if module.is_null() {
-                    cb.perform_builtin_effect(&effect, Some(&op), constants, &regs)
+                let standalone_string = effect == "String"
+                    && (&*cb as &dyn std::any::Any).is::<crate::vm::StandaloneVmCallbacks>();
+                if module.is_null() || standalone_string {
+                    // String ids in native registers index the native pool.
+                    // Standalone string operations only need that pool.
+                    cb.perform_builtin_effect(
+                        &effect,
+                        Some(&op),
+                        crate::aot::aot_module_constants(),
+                        &regs,
+                    )
                 } else {
                     cb.perform_builtin_effect_in_module(
                         &effect,

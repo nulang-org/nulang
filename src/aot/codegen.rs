@@ -466,8 +466,13 @@ fn stmt_rvalue_uses(op: &mir::RValue) -> Vec<mir::LocalId> {
             out.push(*a);
             out.push(*b);
         }
-        mir::RValue::Call { args, .. }
-        | mir::RValue::FFICall { args, .. }
+        mir::RValue::Call { func, args } => {
+            if let mir::FuncRef::Local(callee) = func {
+                out.push(*callee);
+            }
+            out.extend_from_slice(args);
+        }
+        mir::RValue::FFICall { args, .. }
         | mir::RValue::PerformAsync { args, .. } => out.extend_from_slice(args),
         mir::RValue::Perform { args, .. } => out.extend_from_slice(args),
         mir::RValue::Closure { captures, .. } => out.extend_from_slice(captures),
@@ -645,11 +650,9 @@ fn effect_handler_body_params(func: &mir::Function) -> HashMap<mir::BlockId, Vec
     out
 }
 
-/// For each block, collect the set of register indices that are:
-/// - Last assigned in at least one predecessor, AND
-/// - The block has >1 predecessor.
-///
-/// These locals need CLIF block parameters for proper SSA merging.
+/// Select locals that need CLIF block parameters. Ordinary control flow
+/// passes all live-ins. Functions with local effect handlers use separate
+/// continuation parameters and merge locals at normal joins.
 ///
 /// Effect-handler body blocks are EXCLUDED: they are reached by `perform`
 /// jumps (not normal control-flow merges), read only their declared effect
@@ -664,7 +667,25 @@ fn compute_liveins(
     local_base: u32,
     handler_body_params: &HashMap<mir::BlockId, Vec<mir::LocalId>>,
 ) -> HashMap<mir::BlockId, Vec<u32>> {
-    // First, for each block, find which locals are last-assigned in that block.
+    // Live-in sets (proper gen/kill liveness) for phi placement.
+    let full_succs = compute_successors(func);
+    let live_ins = compute_live_ins(func, local_base, &full_succs);
+
+    // In an ordinary CFG, pass every live value along its actual edge.
+    // In reverse postorder, a block visited earlier can be a sibling or a
+    // backedge. Its definitions do not necessarily dominate the next block.
+    if func.handler_tables.is_empty() {
+        return live_ins
+            .into_iter()
+            .filter(|(block, live)| *block != func.entry && !live.is_empty())
+            .map(|(block, live)| {
+                let mut params: Vec<_> = live.into_iter().collect();
+                params.sort_unstable();
+                (block, params)
+            })
+            .collect();
+    }
+
     let mut block_defs: HashMap<mir::BlockId, HashSet<u32>> = HashMap::new();
     for block in &func.blocks {
         let mut defs = HashSet::new();
@@ -675,10 +696,6 @@ fn compute_liveins(
         }
         block_defs.insert(block.id, defs);
     }
-
-    // Live-in sets (proper gen/kill liveness) for phi placement.
-    let full_succs = compute_successors(func);
-    let live_ins = compute_live_ins(func, local_base, &full_succs);
 
     // For each block with >1 predecessor, compute locals that need a CLIF block
     // param so the merge can read the right SSA value on every incoming path.
@@ -758,7 +775,7 @@ fn compile_terminator_with_params(
             let clif_block = *block_map
                 .get(target)
                 .ok_or_else(|| AotCompileError::Internal("jump to unknown block".into()))?;
-            let args = block_param_args(block_params, target, local_vals);
+            let args = block_param_args(block_params, target, local_vals)?;
             builder.ins().jump(clif_block, &args);
             Ok(())
         }
@@ -776,8 +793,8 @@ fn compile_terminator_with_params(
 
             let false_val = builder.ins().iconst(types::I64, TAG_BOOL_I64);
             let is_true = builder.ins().icmp(IntCC::NotEqual, cond_val, false_val);
-            let then_args = block_param_args(block_params, then_, local_vals);
-            let else_args = block_param_args(block_params, else_, local_vals);
+            let then_args = block_param_args(block_params, then_, local_vals)?;
+            let else_args = block_param_args(block_params, else_, local_vals)?;
             builder
                 .ins()
                 .brif(is_true, then_block, &then_args, else_block, &else_args);
@@ -875,18 +892,21 @@ fn block_param_args(
     block_params: &HashMap<mir::BlockId, Vec<u32>>,
     target: &mir::BlockId,
     local_vals: &HashMap<u32, Value>,
-) -> Vec<BlockArg> {
-    if let Some(params) = block_params.get(target) {
-        params
-            .iter()
-            .map(|reg| {
-                let val = *local_vals.get(reg).expect("block param local missing");
-                BlockArg::from(val)
-            })
-            .collect()
-    } else {
-        vec![]
-    }
+) -> AotResult<Vec<BlockArg>> {
+    block_params
+        .get(target)
+        .into_iter()
+        .flatten()
+        .map(|reg| {
+            local_vals
+                .get(reg)
+                .copied()
+                .map(BlockArg::from)
+                .ok_or_else(|| {
+                    AotCompileError::Internal(format!("missing local {reg} on edge to {target:?}"))
+                })
+        })
+        .collect()
 }
 // ---------------------------------------------------------------------------
 // Main entry point: compile a MIR function to a native function pointer
@@ -1134,14 +1154,34 @@ pub fn compile_mir_function_body(
 
     // Analyze block predecessors.
     let preds = compute_predecessors(mir_func);
+    let block_order = reverse_postorder(mir_func);
+    // Selective receives have implicit payload definitions. Reject them
+    // before building block arguments for an unsupported control-flow graph.
+    if block_order.iter().any(|id| {
+        mir_func.blocks[id.0 as usize].stmts.iter().any(|stmt| {
+            matches!(
+                stmt,
+                mir::Stmt::Assign {
+                    op: mir::RValue::ReceiveCommit
+                        | mir::RValue::ReceiveMatch { .. }
+                        | mir::RValue::ReceiveWait { .. },
+                    ..
+                }
+            )
+        })
+    }) {
+        return Err(AotCompileError::Unsupported(
+            "selective receive transactions require the bytecode backend (unavailable with --backend native)"
+                .into(),
+        ));
+    }
 
     // Map each effect-handler body block to its declared effect parameters.
     // Used both to give handler bodies their effect-param block params and to
     // exclude them from merge-live-in analysis.
     let handler_body_params = effect_handler_body_params(mir_func);
 
-    // For each block, collect locals assigned in any predecessor that are
-    // used in this block — these need block params when multiple preds exist.
+    // Compute the locals to pass on each control-flow edge.
     let block_liveins = compute_liveins(mir_func, &preds, local_base, &handler_body_params);
 
     // Pre-resolve cross-function call targets (will fill inside builder scope).
@@ -1749,10 +1789,6 @@ pub fn compile_mir_function_body(
             block_map.insert(block.id, clif_block);
         }
 
-        // Compute topological block order so that each block's predecessors
-        // are compiled before it, ensuring local_vals is populated.
-        let block_order = reverse_postorder(mir_func);
-
         // Debug: dump MIR when verbose.
         if std::env::var("NULANG_DUMP_MIR").is_ok() {
             eprintln!(
@@ -1788,6 +1824,11 @@ pub fn compile_mir_function_body(
 
             // Read block parameters into local_vals for non-entry blocks.
             if block.id != mir_func.entry {
+                if mir_func.handler_tables.is_empty() {
+                    local_vals.clear();
+                    closure_targets.clear();
+                    captured_closure_locals.clear();
+                }
                 if let Some(params) = block_params.get(&block.id) {
                     for (i, &reg) in params.iter().enumerate() {
                         let val = builder.block_params(clif_block)[i];
@@ -2067,16 +2108,6 @@ fn compile_stmt(
     current_block: mir::BlockId,
 ) -> AotResult<()> {
     match stmt {
-        mir::Stmt::Assign {
-            op:
-                mir::RValue::ReceiveCommit
-                | mir::RValue::ReceiveMatch { .. }
-                | mir::RValue::ReceiveWait { .. },
-            ..
-        } => Err(AotCompileError::Unsupported(
-            "selective receive transactions require the bytecode backend (unavailable with --backend native)"
-                .into(),
-        )),
         mir::Stmt::Assign { dst, op } => {
             // Resuming PerformDirect: an effect with a statically-resolved,
             // resuming handler compiles as intra-function continuation. The
@@ -3243,6 +3274,30 @@ fn compile_binary(
         .ok_or_else(|| AotCompileError::Internal("uninitialized rhs".into()))?;
 
     use crate::ast::BinOp;
+    let lhs_reg_usize = lhs_reg as usize;
+    let rhs_reg_usize = rhs_reg as usize;
+    let uses_float = float_typed[lhs.0 as usize]
+        || float_typed[rhs.0 as usize]
+        || type_meta.both_known(lhs_reg_usize, rhs_reg_usize, KnownType::Float);
+    if uses_float {
+        let helper = match op {
+            BinOp::Add => Some("nulang_fadd_nil0"),
+            BinOp::Sub => Some("nulang_fsub_nil0"),
+            BinOp::Mul => Some("nulang_fmul_nil0"),
+            _ => None,
+        };
+        if let Some(helper) = helper {
+            if mode == CompileMode::Unboxed {
+                return Err(AotCompileError::Internal(
+                    "statically-float arithmetic reached unboxed AOT codegen".into(),
+                ));
+            }
+            // The shared bytecode float analysis can recover float types
+            // for temporaries whose declared types default to Int.
+            return call_helper(builder, helpers, helper, &[lhs_val, rhs_val]);
+        }
+    }
+
     // `TypeMetadata` is conservative for locals produced by control-flow
     // merges. In an all-Int unboxed function those locals still carry raw
     // integers; falling through to the boxed helper path would reinterpret
@@ -3295,9 +3350,6 @@ fn compile_binary(
         }
     }
 
-    let lhs_reg_usize = lhs_reg as usize;
-    let rhs_reg_usize = rhs_reg as usize;
-
     match op {
         BinOp::Add => {
             if type_meta.both_known(lhs_reg_usize, rhs_reg_usize, KnownType::Int) {
@@ -3309,29 +3361,6 @@ fn compile_binary(
                     let sum = builder.ins().iadd(l, r);
                     Ok(emit_tag_int(builder, sum))
                 }
-            } else if type_meta.both_known(lhs_reg_usize, rhs_reg_usize, KnownType::Float) {
-                if mode == CompileMode::Unboxed {
-                    Ok(builder.ins().iadd(lhs_val, rhs_val))
-                } else {
-                    // Statically float-typed op. The interpreter's FAdd coerces
-                    // a runtime nil operand to 0.0 (`as_float().unwrap_or(0.0)`),
-                    // e.g. a nil division-by-zero: `0.1 + (1.0/0.0)` → 0.1. The
-                    // inline `bitcast + fadd` would misread a nil tag as float
-                    // bits, so route through the nil-coercing helper.
-                    call_helper(builder, helpers, "nulang_fadd_nil0", &[lhs_val, rhs_val])
-                }
-            } else if float_typed[lhs.0 as usize] || float_typed[rhs.0 as usize] {
-                // Statically a float op (bytecode emits FAdd), but a runtime
-                // operand may be nil (e.g. `0.1 + (1.0/0.0)` → `0.1 + nil`,
-                // computed as 0.1 by FAdd's nil→0.0 coercion). `type_meta` is
-                // conservative here because nil-capable operands are Unknown;
-                // route through the float-coercing helper to match FAdd.
-                if mode == CompileMode::Unboxed {
-                    return Err(AotCompileError::Internal(
-                        "statically-float Add reached unboxed AOT codegen".into(),
-                    ));
-                }
-                call_helper(builder, helpers, "nulang_fadd_nil0", &[lhs_val, rhs_val])
             } else {
                 // Fall back to runtime helper. Only float when BOTH are float
                 // (matching the interpreter's IAdd); a lone float is coerced
@@ -3349,19 +3378,6 @@ fn compile_binary(
                     let diff = builder.ins().isub(l, r);
                     Ok(emit_tag_int(builder, diff))
                 }
-            } else if type_meta.both_known(lhs_reg_usize, rhs_reg_usize, KnownType::Float) {
-                if mode == CompileMode::Unboxed {
-                    Ok(builder.ins().isub(lhs_val, rhs_val))
-                } else {
-                    call_helper(builder, helpers, "nulang_fsub_nil0", &[lhs_val, rhs_val])
-                }
-            } else if float_typed[lhs.0 as usize] || float_typed[rhs.0 as usize] {
-                if mode == CompileMode::Unboxed {
-                    return Err(AotCompileError::Internal(
-                        "statically-float Sub reached unboxed AOT codegen".into(),
-                    ));
-                }
-                call_helper(builder, helpers, "nulang_fsub_nil0", &[lhs_val, rhs_val])
             } else {
                 call_helper(builder, helpers, "nulang_isub", &[lhs_val, rhs_val])
             }
@@ -3376,19 +3392,6 @@ fn compile_binary(
                     let prod = builder.ins().imul(l, r);
                     Ok(emit_tag_int(builder, prod))
                 }
-            } else if type_meta.both_known(lhs_reg_usize, rhs_reg_usize, KnownType::Float) {
-                if mode == CompileMode::Unboxed {
-                    Ok(builder.ins().imul(lhs_val, rhs_val))
-                } else {
-                    call_helper(builder, helpers, "nulang_fmul_nil0", &[lhs_val, rhs_val])
-                }
-            } else if float_typed[lhs.0 as usize] || float_typed[rhs.0 as usize] {
-                if mode == CompileMode::Unboxed {
-                    return Err(AotCompileError::Internal(
-                        "statically-float Mul reached unboxed AOT codegen".into(),
-                    ));
-                }
-                call_helper(builder, helpers, "nulang_fmul_nil0", &[lhs_val, rhs_val])
             } else {
                 call_helper(builder, helpers, "nulang_imul", &[lhs_val, rhs_val])
             }
@@ -4802,6 +4805,70 @@ mod tests {
     fn aot_compile_source(source: &str) -> crate::aot::AotModule {
         let mir_module = compile_source_mir(source);
         crate::aot::AotModule::compile(&mir_module).expect("AOT compile")
+    }
+
+    #[test]
+    fn test_aot_float_arithmetic_preserves_inferred_temporaries() {
+        let aot = aot_compile_source(
+            r#"
+            fn square_sum(x: Float, y: Float) {
+                let a = x * x
+                let b = y * y
+                a + b
+            }
+            fn main() { square_sum(0.25, 0.25) }
+            "#,
+        );
+        let raw = aot.run().expect("native run");
+        assert_eq!(
+            unsafe { crate::vm::Value::from_raw(raw) }.as_float(),
+            Some(0.125)
+        );
+    }
+
+    #[test]
+    fn test_aot_standalone_string_effect_resolves_native_literal() {
+        let aot = aot_compile_source(
+            r#"
+            fn make_input() {
+                let buffer = perform Array.new(5, 0)
+                buffer[0] = 91
+                buffer[1] = perform String.charAt("123", 1)
+                { bytes: buffer, length: 2 }
+            }
+            fn main() {
+                let input = make_input()
+                input.bytes[0] * 100 + input.bytes[1]
+            }
+            "#,
+        );
+        let raw = aot.run().expect("native run");
+        assert_eq!(
+            unsafe { crate::vm::Value::from_raw(raw) }.as_int(),
+            Some(9150)
+        );
+    }
+
+    #[test]
+    fn test_aot_loop_exit_preserves_value_from_taken_predecessor() {
+        let aot = aot_compile_source(
+            r#"
+            fn count(stop: Int) -> Int {
+                var i = 0
+                while i < 10 {
+                    if i == stop then break else unit
+                    i = i + 1
+                }
+                i
+            }
+            fn main() { count(4) * 100 + count(11) }
+            "#,
+        );
+        let raw = aot.run().expect("native run");
+        assert_eq!(
+            unsafe { crate::vm::Value::from_raw(raw) }.as_int(),
+            Some(410)
+        );
     }
 
     #[test]
