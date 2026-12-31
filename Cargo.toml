@@ -61,7 +61,7 @@ mobile-runtime = []
 # Enables the standalone Savina-style actor benchmark runner without pulling optional subsystems.
 savina-bench = []
 python = ["dep:pyo3"]
-sqlite = ["dep:libsql", "dep:tokio"]
+sqlite = ["dep:libsql", "dep:rusqlite", "dep:hyper", "dep:tokio-rustls", "dep:rustls-native-certs", "dep:tokio"]
 lsp = ["dep:tower-lsp", "dep:tokio", "dep:futures", "dep:tower-service"]
 ai-runtime = ["dep:nulang-ai", "dep:nulang-ai-local", "dep:uuid", "dep:reqwest", "dep:tokio"]
 wasm-backend = ["native-codegen", "dep:wasm-encoder", "dep:wasmtime", "dep:wat", "dep:borsh"]
@@ -150,13 +150,17 @@ opentelemetry_sdk = { version = "0.24", optional = true, features = ["rt-tokio",
 
 # Python interop (optional, see [features])
 pyo3 = { version = "0.29", features = ["auto-initialize", "py-clone"], optional = true }
-# libSQL persistence backend (LibsqlStore + remote Turso support). Only
-# `core` (local SQLite) + `remote` (hrana/HTTP Turso access, what
-# `Builder::new_remote` uses) + `tls` are needed -- default-features also
-# pulls `replication`/`sync` (embedded-replica gRPC sync via tonic/axum),
-# which nothing in this codebase calls (verified: no `.sync()`/
-# `new_synced_database` usage).
-libsql = { version = "0.10.0-pre.4", optional = true, default-features = false, features = ["core", "remote", "tls"] }
+# SQL persistence backend (feature `sqlite`, `LibsqlStore`). Local databases
+# use rusqlite's bundled SQLite; libsql is only the remote Turso client.
+# Leave libsql's `core` and `tls` features off: `core` bundles an unpatched
+# SQLite that also clashes with rusqlite's at link time, and `tls` pulls in the
+# end-of-life rustls 0.22. `src/runtime/libsql_tls.rs` supplies the TLS
+# connector instead, built on hyper 0.14 because libsql's API requires it.
+libsql = { version = "0.10.0-pre.4", optional = true, default-features = false, features = ["remote"] }
+rusqlite = { version = "0.41", features = ["bundled"], optional = true }
+hyper = { version = "0.14", optional = true, default-features = false, features = ["client", "http1", "tcp"] }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
+rustls-native-certs = { version = "0.8", optional = true }
 # RocksDB persistence backend (feature `rocksdb`).
 rocksdb = { version = "0.21", optional = true, default-features = false }
 # PostgreSQL persistence backend (feature `postgres`). Sync wrapper over tokio-postgres.
@@ -249,4 +253,8 @@ rcgen = "0.14"
 
 [[bench]]
 name = "bench_main"
+harness = false
+
+[[bench]]
+name = "fabric_bench"
 harness = false

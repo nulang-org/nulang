@@ -1,4 +1,18 @@
 # Nulang Changelog
+### Fabric stream and subject-routing performance and crash safety — 2026-12-25
+- **Add `append_batch` / `fabric_stream_append_batch`** (one `fdatasync` per segment touched; not atomic).
+- **Stream reads seek through a sparse offset index, and publishes look up literal subjects by key** instead of scanning the whole log and every subscription. Queue-group cursors are now bounded at 65,536 topic/group pairs.
+- **Sync the directory after creating a stream or segment, and discard a final segment with a partial header on recovery.** Remove duplicate fsyncs after atomic metadata writes. See `docs/FABRIC_PERFORMANCE.md`.
+- **Cursor commits append to `cursors.log`** (one `fdatasync`, compacted into `cursors.json`), and wildcard subscriptions are matched through a token trie.
+- **Local appends are refused on replicated streams**, and a stream store can be opened by only one writer.
+
+
+### Dependency audit clean — 2026-12-31
+- **`cargo audit` passes again**, from 45 vulnerabilities to none reported, and `.cargo/audit.toml` shrinks from nine ignored advisories to three. Most came from compatible lockfile updates (`wasmtime`, `tokio`, `serde_json`, `url`, `rustix`, `rustls-webpki`, `curve25519-dalek` and others).
+- **Local SQLite moves from libSQL's bundled engine (3.47.0) to rusqlite's (3.54.1)** for both `LibsqlStore` and the AI store, fixing RUSTSEC-2026-0459. The two engines cannot be linked together. Existing database files open unchanged.
+- **Remote Turso connections use Nulang's rustls 0.23** through a small connector, replacing libSQL's end-of-life rustls 0.22. `http`, `https` and `libsql` URLs, system root certificates and HTTP/1.1 work as before.
+- **`DB.query` changes on local databases:** SQL with more than one statement is now an error (the extra statements used to be ignored silently), and libSQL-only SQL such as vector functions is no longer available. Remote databases are unaffected.
+
 ### Per-priority scheduler runnable backlog diagnostics — 2026-11-20
 - **Expose approximate queued High, Normal, and Low runnable task counts** in the existing scheduler metrics snapshot, including global injector and worker-local queues, without adding counters to scheduling hot paths.
 - **Regression tests cover mixed priority queues, dequeues, and metrics-counter reset.** Queue depths are sampled non-atomically for diagnostics only; they are not admission, fairness, or backpressure guarantees.

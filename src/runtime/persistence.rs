@@ -1314,7 +1314,7 @@ pub enum SqliteSyncMode {
 
 #[cfg(feature = "sqlite")]
 pub struct LibsqlStore {
-    conn: std::sync::Mutex<libsql::Connection>,
+    conn: std::sync::Mutex<super::sql_conn::Connection>,
     rt: tokio::runtime::Runtime,
     path: PathBuf,
 }
@@ -1340,15 +1340,8 @@ impl LibsqlStore {
         };
         let rt =
             tokio::runtime::Runtime::new().map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-        let db = rt.block_on(async {
-            libsql::Builder::new_local(&db_path)
-                .build()
-                .await
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))
-        })?;
-        let conn = db
-            .connect()
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        let conn = super::sql_conn::Connection::open_local(&db_path)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
         let store = LibsqlStore {
             conn: std::sync::Mutex::new(conn),
             rt,
@@ -1372,8 +1365,10 @@ impl LibsqlStore {
     pub fn new_remote(url: &str, auth_token: &str) -> io::Result<Self> {
         let rt =
             tokio::runtime::Runtime::new().map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        let connector = super::libsql_tls::RemoteConnector::with_native_roots()?;
         let db = rt.block_on(async {
             libsql::Builder::new_remote(url.to_string(), auth_token.to_string())
+                .connector(connector)
                 .build()
                 .await
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))
@@ -1382,7 +1377,7 @@ impl LibsqlStore {
             .connect()
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
         let store = LibsqlStore {
-            conn: std::sync::Mutex::new(conn),
+            conn: std::sync::Mutex::new(super::sql_conn::Connection::Remote(conn)),
             rt,
             path: PathBuf::from(url),
         };
@@ -1393,7 +1388,7 @@ impl LibsqlStore {
         &self.path
     }
     /// Acquire the database connection lock.
-    fn conn(&self) -> std::sync::MutexGuard<'_, libsql::Connection> {
+    fn conn(&self) -> std::sync::MutexGuard<'_, super::sql_conn::Connection> {
         self.conn.lock().unwrap()
     }
 
@@ -1710,31 +1705,33 @@ impl PersistenceStore for LibsqlStore {
     ) -> io::Result<Option<DurableEffectPersistenceRecord>> {
         let conn = self.conn();
         self.rt.block_on(async {
-            let mut rows = conn
-                .query(
-                    "SELECT record FROM durable_effect_records
-                     WHERE actor_id = ?1
-                     ORDER BY sequence DESC, ordinal DESC",
-                    libsql::params![actor_id as i64],
-                )
-                .await
-                .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
-
-            while let Some(row) = rows
-                .next()
-                .await
-                .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?
-            {
-                let json: String = row.get(0).map_err(|error| {
-                    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
-                })?;
-                let record = DurableEffectPersistenceRecord::from_json(json.as_bytes())
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-                if record.effect().spec().id == effect_id {
-                    return Ok(Some(record));
-                }
-            }
-            Ok(None)
+            let mut found = Ok(None);
+            conn.query_until(
+                "SELECT record FROM durable_effect_records
+                 WHERE actor_id = ?1
+                 ORDER BY sequence DESC, ordinal DESC",
+                libsql::params![actor_id as i64],
+                |row| {
+                    let record = row.get::<String>(0).and_then(|json| {
+                        DurableEffectPersistenceRecord::from_json(json.as_bytes())
+                            .map_err(|error| error.to_string())
+                    });
+                    match record {
+                        Ok(record) if record.effect().spec().id == effect_id => {
+                            found = Ok(Some(record));
+                            false
+                        }
+                        Ok(_) => true,
+                        Err(error) => {
+                            found = Err(io::Error::new(io::ErrorKind::InvalidData, error));
+                            false
+                        }
+                    }
+                },
+            )
+            .await
+            .map_err(|error| io::Error::new(io::ErrorKind::Other, error))?;
+            found
         })
     }
 
