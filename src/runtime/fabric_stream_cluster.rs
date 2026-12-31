@@ -1388,7 +1388,10 @@ impl Runtime {
         }
 
         let stream_config = self.fabric_stream_config(stream)?;
-        let sequence = self.fabric_stream_append(stream, payload)?;
+        // Leadership and epoch were validated above.
+        let sequence = self
+            .fabric_stream_store_mut()?
+            .append_local(stream, &[payload])?;
         let envelope = FabricStreamReplicaAppend {
             stream: stream.to_string(),
             partition,
