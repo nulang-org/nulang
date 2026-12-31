@@ -472,7 +472,13 @@ impl ModuleCtx {
             .collect();
 
         match candidates.as_slice() {
-            [] => Ok(self.behaviors.len()),
+            // No actor in this module declares the behavior, so there is no
+            // index that could be correct. Emitting an out-of-range one made
+            // the VM fall back to behavior 0 and run unrelated code.
+            [] => Err(compile_err(
+                format!("no actor declares a behavior named '{behavior}'"),
+                Span::default(),
+            )),
             [(idx, _)] => Ok(*idx),
             _ => Err(compile_err(
                 format!(
@@ -1541,6 +1547,7 @@ impl<'c> FnLowerer<'c> {
                 actor_type,
                 init,
                 target_node,
+                stable_name,
                 capabilities,
                 ..
             } => {
@@ -1567,6 +1574,7 @@ impl<'c> FnLowerer<'c> {
                         behavior_idx: idx,
                         init: init_rvs,
                         target_node: target_local,
+                        stable_name: stable_name.clone(),
                         capabilities: capabilities.clone(),
                     },
                 );

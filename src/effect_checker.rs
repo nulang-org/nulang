@@ -551,7 +551,20 @@ impl EffectChecker {
                 }
                 Ok(merged)
             }
-            Expr::Var(_, _) => Ok(EffectRow::empty()),
+            // Mentioning an effectful module function as a value charges its
+            // row, exactly as writing the equivalent lambda inline does.
+            // Otherwise `call(noisy)` launders `noisy`'s effects through a
+            // parameter typed `() -> T`, whose row carries no information.
+            Expr::Var(name, _) => {
+                if self.shadowed.contains(name) {
+                    return Ok(EffectRow::empty());
+                }
+                Ok(self
+                    .fn_rows
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(EffectRow::empty))
+            }
 
             // Lambda: effects are given by its annotation, or inferred from the
             // body if unannotated. If annotated, the body must not perform effects
@@ -584,13 +597,6 @@ impl EffectChecker {
                 let mut row = self.infer_effects(ctx, func)?;
                 for arg in args {
                     row = effect_row_union(&row, &self.infer_effects(ctx, arg)?);
-                }
-                if let Expr::Var(name, _) = func.as_ref() {
-                    if !self.shadowed.contains(name) {
-                        if let Some(callee_row) = self.fn_rows.get(name) {
-                            row = effect_row_union(&row, callee_row);
-                        }
-                    }
                 }
                 Ok(row)
             }
@@ -847,7 +853,13 @@ impl EffectChecker {
                 };
 
                 // Add argument effects.
+                // `Web.route` registers its handler with the host, which runs it
+                // per request; naming the handler here does not perform it.
+                let registers_handler = effect == "Web" && op == "route";
                 for arg in args {
+                    if registers_handler && matches!(arg, Expr::Var(..)) {
+                        continue;
+                    }
                     row = effect_row_union(&row, &self.infer_effects(ctx, arg)?);
                 }
 
@@ -1461,6 +1473,10 @@ impl<'a> DurableEffectWalker<'a> {
                 self.walk(scope, func, handled)?;
                 for a in args {
                     self.walk(scope, a, handled)?;
+                    // A named function passed as a callback may be called.
+                    if let Expr::Var(name, _) = a {
+                        self.expand_fn(scope, name.as_str(), handled)?;
+                    }
                 }
                 if let Expr::Var(name, _) = &**func {
                     self.expand_fn(scope, name.as_str(), handled)?;
@@ -1717,6 +1733,25 @@ pub struct CapabilityAnalyzer {
     /// binding is used a second time, the error message includes both
     /// the first-use location (from this map) and the second-use location.
     pub first_consumed: FxHashMap<String, Span>,
+    /// Names bound to actor handles (`let a = spawn ..`, and rebinds of one).
+    /// Handles are shareable addresses, so rebinding them is not a move.
+    actor_handles: FxHashSet<String>,
+}
+
+/// Strip type/capability annotations, which do not affect ownership.
+fn peel_annotations(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::TypeAnnotate { expr, .. } | Expr::CapAnnotate { expr, .. } => peel_annotations(expr),
+        other => other,
+    }
+}
+
+/// The source variable when a `let` value is a bare rebind (`let b = a`).
+fn rebound_var(expr: &Expr) -> Option<(&str, Span)> {
+    match peel_annotations(expr) {
+        Expr::Var(name, span) => Some((name.as_str(), *span)),
+        _ => None,
+    }
 }
 
 impl CapabilityAnalyzer {
@@ -1726,6 +1761,7 @@ impl CapabilityAnalyzer {
             diagnostics: Vec::new(),
             consumed_spans: Vec::new(),
             first_consumed: FxHashMap::default(),
+            actor_handles: FxHashSet::default(),
         }
     }
 
@@ -1948,6 +1984,26 @@ impl CapabilityAnalyzer {
                 ..
             } => {
                 let val_cap = self.infer_cap_tracked(ctx, value, consumed)?;
+                // Rebinding a unique reference moves it; otherwise `let b = a`
+                // yields two owners that can each be sent. Actor handles also
+                // carry `iso` but are freely shareable addresses, so they are
+                // exempt.
+                let source = rebound_var(value);
+                let is_actor_handle = match source {
+                    Some((src, _)) => self.actor_handles.contains(src),
+                    None => matches!(peel_annotations(value), Expr::Spawn { .. }),
+                };
+                // Linear sources were already consumed by the reference itself.
+                if let Some((src, src_span)) = source {
+                    if ctx.lookup(src) == Capability::Iso && !is_actor_handle {
+                        self.consume_if_iso(src, src_span, consumed)?;
+                    }
+                }
+                if is_actor_handle {
+                    self.actor_handles.insert(name.clone());
+                } else {
+                    self.actor_handles.remove(name);
+                }
                 let body_ctx = ctx.with_binding(name.clone(), val_cap);
                 // Shadowing: the new binding hides any outer binding of the
                 // same name. Hide the outer consumption state while analyzing

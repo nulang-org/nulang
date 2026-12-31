@@ -2232,8 +2232,7 @@ Runtime recovery process:
 fixed 2026-08-13).** Recovery does not re-execute an `apply` handler
 (they are inlined at each `emit` call site by `hir_lower.rs`); instead
 `emit_event` persists the field's CURRENT value — captured AFTER the
-inlined apply handler ran and after the unconditional "+1" every
-`event_sourced` field gets per emit (`src/runtime/workflow.rs`) — in
+inlined apply handler ran (`src/runtime/workflow_impl.rs`) — in
 the `EventEntry`, and `recover_actor` restores that exact post-apply
 value from the event. The stored value, not a bare event count, is what
 recovery reconstructs, so non-trivial `apply` handlers survive a crash
@@ -2241,11 +2240,11 @@ without needing an addressable bytecode unit. Pinned by
 `test_event_sourced_apply_handler_recovery`
 (`src/integration_tests/mod.rs`): an `entity Counter` with
 `apply | Incremented(by) => self.count = self.count + by`, sent
-`increment(3)` then `increment(4)` with no crash, reaches `count = 9`
+`increment(3)` then `increment(4)` with no crash, reaches `count = 7`
 (matches `conformance/behavior/persist_07_emit_accumulates_across_sends.nula`);
 the same two messages with a crash-and-recover between them recover to
-`count = 4` after the first message (apply's `0 + 3`, plus the +1 bump)
-and reach `9` after continuing — identical to the never-crashed
+`count = 3` after the first message (apply's `0 + 3`)
+and reach `7` after continuing — identical to the never-crashed
 baseline.
 
 A related, more severe bug was found and fixed alongside this: before
@@ -2254,8 +2253,8 @@ per-field Local/Durable/EventSourced/Crdt map) on the rebuilt actor,
 so *every* field silently reverted to the `Local` default the moment
 an actor recovered once -- a second crash would have dropped `durable`
 fields from the snapshot entirely, and `event_sourced` fields would
-have stopped accumulating altogether (the "+1 per emit" bump above
-iterates `state_models` to find which fields to bump). Recovery now
+have stopped being journaled altogether (`emit_event` iterates
+`state_models` to find which fields to record). Recovery now
 restores declared models from the recovery module's `actor_metadata`
 and also reconstructs missing runtime-created models from existing
 durable records without changing the snapshot format: snapshot state

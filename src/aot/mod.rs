@@ -880,6 +880,7 @@ pub unsafe extern "C" fn nulang_aot_spawn(behavior_idx: u64) -> u64 {
                         behavior_idx as usize,
                         init,
                         &requested,
+                        None,
                     )
                 };
                 return val.unwrap_or_else(|_| crate::vm::Value::nil()).as_raw();

@@ -3024,8 +3024,15 @@ fn compile_rvalue(
             behavior_idx,
             init,
             target_node,
+            stable_name,
             capabilities,
         } => {
+            if stable_name.is_some() {
+                return Err(AotCompileError::Unsupported(
+                    "Spawn: stable identity (`as \"name\"`) is not supported by the native backend"
+                        .into(),
+                ));
+            }
             if target_node.is_some() {
                 return Err(AotCompileError::Unsupported(
                     "Spawn: remote spawn (spawn@node) requires distribution (unavailable with --backend native)"

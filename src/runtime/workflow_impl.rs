@@ -389,11 +389,6 @@ pub(crate) fn emit_event(rt: &mut Runtime, actor_id: u64, event: &str, args: &[V
             .filter(|(_, model)| **model == StateModel::EventSourced)
             .map(|(name, _)| name.clone())
             .collect();
-        for name in &event_sourced_names {
-            if let Some(n) = actor.get_state_field(name).and_then(|v| v.as_int()) {
-                actor.set_state_field(name, Value::int(n + 1));
-            }
-        }
         // Persist events for EventSourced fields (non-workflow actors).
         if !is_workflow && !event_sourced_names.is_empty() {
             let module = actor.bytecode_module.as_deref();
@@ -403,9 +398,8 @@ pub(crate) fn emit_event(rt: &mut Runtime, actor_id: u64, event: &str, args: &[V
                 .collect();
             for name in &event_sourced_names {
                 // Capture the field's current value AFTER the apply
-                // handler has run and the +1 has been applied.  This
-                // snapshot lets recovery reconstruct the exact post-
-                // apply value without re-executing bytecode.
+                // handler has run. This lets recovery reconstruct the
+                // exact post-apply value without re-executing bytecode.
                 let current_val = actor.get_state_field(name).unwrap_or(Value::nil());
                 let entry = EventEntry {
                     sequence: seq,

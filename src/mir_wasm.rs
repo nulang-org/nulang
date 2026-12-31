@@ -1542,6 +1542,7 @@ impl WasmBackend {
                 behavior_idx,
                 init,
                 target_node: None,
+                stable_name: _,
                 capabilities: _,
             } => {
                 self.compile_spawn(body, *behavior_idx, init, func);

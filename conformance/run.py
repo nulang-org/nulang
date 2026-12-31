@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import os, subprocess, json, sys
+import os, subprocess, json, sys, tempfile
 
 os.chdir(os.path.dirname(os.path.abspath(__file__)) + "/..")
 subprocess.run(["cargo", "build", "--quiet"], check=True)
@@ -24,7 +24,13 @@ for file in os.listdir("conformance/behavior"):
     with open(json_path) as f:
         expected = json.load(f)
         
-    res = subprocess.run([nulang_bin, nula_path], capture_output=True, text=True)
+    # Each case gets its own durable store; sharing one leaks entity state
+    # between unrelated cases and makes results depend on directory order.
+    with tempfile.TemporaryDirectory() as store:
+        env = {**os.environ, "NULANG_STORE_PATH": store}
+        res = subprocess.run(
+            [nulang_bin, nula_path], capture_output=True, text=True, env=env
+        )
     out = res.stdout.strip()
     err = res.stderr.strip()
     code = res.returncode

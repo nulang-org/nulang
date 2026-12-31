@@ -1240,9 +1240,16 @@ impl MirCodegen {
                 behavior_idx,
                 init,
                 target_node,
+                stable_name,
                 capabilities,
             } => {
                 if let Some(node) = target_node {
+                    if stable_name.is_some() {
+                        return Err(compile_err(
+                            "spawn@node with a stable identity (`as \"name\"`) is unsupported until the distributed spawn protocol carries it",
+                            Span::default(),
+                        ));
+                    }
                     if !capabilities.is_empty() {
                         return Err(compile_err(
                             "spawn@node authority grants are unsupported until the distributed spawn protocol carries typed authority",
@@ -1292,6 +1299,9 @@ impl MirCodegen {
                         (*behavior_idx & 0xFF) as u8,
                         dst,
                     ));
+                    if let Some(name) = stable_name {
+                        self.module.spawn_stable_names.push((pc, name.clone()));
+                    }
                     if !authority_manifest.is_empty() {
                         self.module
                             .spawn_capability_grants

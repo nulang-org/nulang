@@ -72,8 +72,20 @@ pub(crate) fn spawn_with_site_authority(
         }
     };
 
-    match super::spawn::spawn_from_module_with_authority(rt, module, behavior_idx, init, &requested)
-    {
+    let stable_name = module
+        .spawn_stable_names
+        .iter()
+        .find(|(pc, _)| *pc == spawn_pc)
+        .map(|(_, name)| name.as_str());
+
+    match super::spawn::spawn_from_module_with_authority(
+        rt,
+        module,
+        behavior_idx,
+        init,
+        &requested,
+        stable_name,
+    ) {
         Ok(value) => value,
         Err(error) => {
             tracing::warn!(

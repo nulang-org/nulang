@@ -1899,6 +1899,7 @@ pub fn lower_expr(expr: &Expr, body: &mut hir::Body) -> hir::Operand {
             actor_type,
             init,
             target_node,
+            register_as,
             capabilities,
             span,
             ..
@@ -1918,6 +1919,7 @@ pub fn lower_expr(expr: &Expr, body: &mut hir::Body) -> hir::Operand {
                     actor_type: name,
                     init: init_ops,
                     target_node: target_operand,
+                    stable_name: register_as.clone(),
                     capabilities: capabilities.clone(),
                     ty: ty.clone(),
                 },
