@@ -78,6 +78,11 @@ impl WalBackedTablet {
         self.tablet.read_latest(key)
     }
 
+    /// Latest visible values under `prefix`, in ascending key order.
+    pub fn scan_prefix_latest(&self, prefix: &[u8]) -> Vec<(&[u8], &[u8])> {
+        self.tablet.scan_prefix_latest(prefix)
+    }
+
     /// Atomically publish a checkpoint without reclaiming the WAL.
     ///
     /// This is a valid crash state and is intentionally public so operators can

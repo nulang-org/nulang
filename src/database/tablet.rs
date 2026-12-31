@@ -508,6 +508,30 @@ impl MemoryTablet {
     pub fn read_latest(&self, key: &[u8]) -> Option<&[u8]> {
         self.read_at(key, self.current_sequence).ok().flatten()
     }
+
+    /// Return the latest visible `(key, value)` pairs whose key starts with
+    /// `prefix`, in ascending key order. Tombstoned keys are skipped.
+    ///
+    /// This is a point-in-time read at the committed tail; it is ordinary
+    /// local computation over the ordered row map, not a cursor API.
+    pub fn scan_prefix_latest(&self, prefix: &[u8]) -> Vec<(&[u8], &[u8])> {
+        let snapshot = self.current_sequence;
+        self.rows
+            .range::<[u8], _>((
+                std::ops::Bound::Included(prefix),
+                std::ops::Bound::Unbounded,
+            ))
+            .take_while(|(key, _)| key.starts_with(prefix))
+            .filter_map(|(key, versions)| {
+                versions
+                    .iter()
+                    .rev()
+                    .find(|version| version.sequence <= snapshot)
+                    .and_then(|version| version.value.as_deref())
+                    .map(|value| (key.as_slice(), value))
+            })
+            .collect()
+    }
 }
 
 /// Invariant failures detected before a tablet operation reaches storage.

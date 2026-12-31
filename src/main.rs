@@ -1191,7 +1191,9 @@ fn print_help() {
     println!("  --rewrite-signals <file> Rewrite HTML for signals and emit client JS");
     println!("  --store <uri>    Durable store URI for programs declaring durable");
     println!("                   entities (default: $NULANG_STORE_PATH or .nulang/store/).");
-    println!("                   Forms: <dir>|json:<dir>|rocksdb:<path>|postgres:<conn_str>");
+    println!(
+        "                   Forms: <dir>|json:<dir>|nudb:<dir>|rocksdb:<path>|postgres:<conn_str>"
+    );
     println!("  --color auto|always|never  Colorize error output (default: auto)");
     println!("  -h, --help       Show this help message");
 }
@@ -2186,13 +2188,22 @@ fn run_source(
 /// Supported URI forms:
 /// - `<dir>` or `json:<dir>` — JSON file store (`JsonFileStore`).
 /// - `rocksdb:<path>` — RocksDB backend (requires the `rocksdb` feature).
+/// - `nudb:<dir>` — experimental NuDB tablet backend (`NuDbStore`).
 /// - `postgres:<conn_str>` — PostgreSQL backend (requires the `postgres`
 ///   feature).
 ///
 /// Used by `nulang run` when the program declares durable/event-sourced
 /// entities so their state survives process restarts.
 fn install_persistence_store(runtime: &mut nulang::runtime::Runtime, uri: &str) -> NuResult<()> {
-    if uri.starts_with("rocksdb:") {
+    if let Some(dir) = uri.strip_prefix("nudb:") {
+        let store = nulang::runtime::NuDbStore::new(dir).map_err(|e| NuError::RuntimeError {
+            msg: format!("failed to open NuDB store at '{}': {}", dir, e),
+            span: Span::default(),
+        })?;
+        runtime.persistence = Box::new(store);
+        eprintln!("[durable] NuDB persistent store (experimental): {}", dir);
+        Ok(())
+    } else if uri.starts_with("rocksdb:") {
         #[cfg(feature = "rocksdb")]
         {
             let path = &uri["rocksdb:".len()..];

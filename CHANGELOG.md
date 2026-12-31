@@ -1,4 +1,9 @@
 # Nulang Changelog
+### Experimental NuDB persistence backend — 2026-12-31
+- **Durable actors can now persist through NuDB with `nudb:<dir>`.** The new experimental `NuDbStore` stores snapshots, journals, workflow events and event-sourced entries in one WAL-backed NuDB tablet; every store write is WAL-appended and fsynced before it becomes visible, and `clear` deletes an actor's records in a single atomic WAL record. This is the first runtime caller of `src/database/`.
+- **NuDB tablets gain an ordered `scan_prefix_latest` read** used for per-actor journal and event reads.
+- **Limits:** atomic durable transitions (`commit_transition`) remain fail-closed `Unsupported` for this backend; the in-memory MVCC tablet retains every version (checkpoints bound WAL size, not memory); one process must own the store directory at a time.
+
 ### Per-priority scheduler runnable backlog diagnostics — 2026-11-20
 - **Expose approximate queued High, Normal, and Low runnable task counts** in the existing scheduler metrics snapshot, including global injector and worker-local queues, without adding counters to scheduling hot paths.
 - **Regression tests cover mixed priority queues, dequeues, and metrics-counter reset.** Queue depths are sampled non-atomically for diagnostics only; they are not admission, fairness, or backpressure guarantees.
