@@ -1,4 +1,11 @@
 # Nulang Changelog
+### Node identity bound to the TLS certificate — 2026-12-31
+- **Outbound mutual-TLS connections now verify that the peer's certificate proves the node id it claims.** The check ran before the TLS handshake, when no certificate was available yet, and was silently skipped, so any holder of a certificate from the cluster CA could impersonate another node to a peer that dialed it. A TLS peer whose certificate cannot be checked is now refused.
+- **Packets that name their sender are dropped unless they name the connection's authenticated peer.** This covers heartbeats, goodbyes, actor messages, links, monitors and `Down` notices. Previously one member could revive or remove another, or report its actors dead.
+- **`nulang node` no longer falls back to plaintext when TLS files are missing or unreadable,** and all of `--tls-cert`, `--tls-key` and `--tls-ca` are required together. `TcpTransport::bind` rejects unusable TLS material.
+- **Breaking:** under TLS, `--seed` must be `<NODE_ID>@<ADDR>`; a bare address could never match a certificate-derived id. Nodes print their id at startup. Embedders use the new `Runtime::join_cluster_with_id`.
+- Plaintext clusters remain unauthenticated.
+
 ### Per-priority scheduler runnable backlog diagnostics — 2026-11-20
 - **Expose approximate queued High, Normal, and Low runnable task counts** in the existing scheduler metrics snapshot, including global injector and worker-local queues, without adding counters to scheduling hot paths.
 - **Regression tests cover mixed priority queues, dequeues, and metrics-counter reset.** Queue depths are sampled non-atomically for diagnostics only; they are not admission, fairness, or backpressure guarantees.

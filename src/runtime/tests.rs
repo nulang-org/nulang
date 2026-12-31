@@ -4451,7 +4451,7 @@ fn ca_cert_params() -> CertificateParams {
 
 /// Generate a self-signed CA certificate and key (PEM-encoded).
 #[cfg(feature = "tcp")]
-fn generate_test_ca() -> (Vec<u8>, KeyPair) {
+pub(crate) fn generate_test_ca() -> (Vec<u8>, KeyPair) {
     let params = ca_cert_params();
     let key = KeyPair::generate().expect("key gen");
     let cert = params.self_signed(&key).expect("ca gen");
@@ -4466,7 +4466,11 @@ fn generate_test_ca() -> (Vec<u8>, KeyPair) {
 /// because rcgen's `Issuer::from_ca_cert_pem` requires the optional
 /// `x509-parser` feature.
 #[cfg(feature = "tcp")]
-fn generate_test_leaf(name: &str, ca_key: &KeyPair, _ca_cert_pem: &[u8]) -> (Vec<u8>, Vec<u8>) {
+pub(crate) fn generate_test_leaf(
+    name: &str,
+    ca_key: &KeyPair,
+    _ca_cert_pem: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
     let ca_params = ca_cert_params();
     let params = CertificateParams::new(vec![name.to_string(), "localhost".to_string()])
         .expect("leaf params");
@@ -8709,4 +8713,220 @@ fn confirmed_node_removal_forgets_crdt_receiver_knowledge() {
         rejoin.ops.iter().all(|op| !op.is_delta),
         "a peer that rejoins after confirmed removal must receive full state"
     );
+}
+
+/// Deliver `packet` to `rt` as if it arrived from `from`.
+#[cfg(feature = "tcp")]
+fn deliver_from(rt: &mut Runtime, from: NodeId, packet: crate::runtime::network::Packet) {
+    use crate::runtime::network::{IncomingPacket, NetworkTransport};
+
+    struct OnePacket(std::sync::Mutex<Option<IncomingPacket>>);
+    impl NetworkTransport for OnePacket {
+        fn node_id(&self) -> NodeId {
+            NodeId(1)
+        }
+        fn listen_addr(&self) -> SocketAddr {
+            SocketAddr::from(([127, 0, 0, 1], 1))
+        }
+        fn connect(&mut self, _: NodeId, _: SocketAddr) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn send(&mut self, _: NodeId, _: SocketAddr, _: crate::runtime::network::Packet) {}
+        fn receive(&self) -> Vec<IncomingPacket> {
+            self.0.lock().unwrap().take().into_iter().collect()
+        }
+        fn disconnect(&mut self, _: NodeId) {}
+        fn connection_addr(&self, _: NodeId) -> Option<SocketAddr> {
+            None
+        }
+        fn connection_count(&self) -> usize {
+            0
+        }
+        fn shutdown(&mut self) {}
+    }
+
+    let mut cluster = rt.distributed.cluster.take().unwrap();
+    let mut resolver = rt.distributed.resolver.take().unwrap();
+    crate::runtime::distributed::process_network_packets(
+        rt,
+        &mut OnePacket(std::sync::Mutex::new(Some(IncomingPacket {
+            from_node: from,
+            packet,
+            seq: 1,
+        }))),
+        &mut cluster,
+        &mut resolver,
+    );
+    rt.distributed.cluster = Some(cluster);
+    rt.distributed.resolver = Some(resolver);
+}
+
+#[cfg(feature = "tcp")]
+const VICTIM: NodeId = NodeId(701);
+#[cfg(feature = "tcp")]
+const ATTACKER: NodeId = NodeId(702);
+
+/// A node that knows `VICTIM` and `ATTACKER` as cluster members.
+#[cfg(feature = "tcp")]
+fn node_with_victim_and_attacker() -> Runtime {
+    let mut rt = start_distributed_node();
+    let cluster = rt.distributed.cluster.as_mut().unwrap();
+    cluster.handle_heartbeat(VICTIM, SocketAddr::from(([127, 0, 0, 1], 7010)));
+    cluster.handle_heartbeat(ATTACKER, SocketAddr::from(([127, 0, 0, 1], 7020)));
+    rt
+}
+
+#[cfg(feature = "tcp")]
+fn victim_status(rt: &Runtime) -> crate::runtime::cluster::NodeStatus {
+    let cluster = rt.distributed.cluster.as_ref().unwrap();
+    cluster.get_node(VICTIM).unwrap().status
+}
+
+#[cfg(feature = "tcp")]
+#[test]
+fn test_heartbeat_revives_only_the_node_that_sent_it() {
+    use crate::runtime::cluster::NodeStatus;
+    let mut rt = node_with_victim_and_attacker();
+    let cluster = rt.distributed.cluster.as_mut().unwrap();
+    cluster.merge_membership(vec![crate::runtime::cluster::NodeGossip {
+        node_id: VICTIM,
+        address: SocketAddr::from(([127, 0, 0, 1], 7010)),
+        status: NodeStatus::Failed,
+        incarnation: 100,
+    }]);
+    let heartbeat = crate::runtime::network::Packet::Heartbeat {
+        node_id: VICTIM,
+        timestamp: 0,
+    };
+
+    deliver_from(&mut rt, ATTACKER, heartbeat.clone());
+    assert_eq!(victim_status(&rt), NodeStatus::Failed);
+
+    deliver_from(&mut rt, VICTIM, heartbeat);
+    assert_eq!(victim_status(&rt), NodeStatus::Healthy);
+    shutdown_nodes(&mut [&mut rt]);
+}
+
+#[cfg(feature = "tcp")]
+#[test]
+fn test_goodbye_removes_only_the_node_that_sent_it() {
+    for (sender, accepted) in [(ATTACKER, false), (VICTIM, true)] {
+        let mut rt = node_with_victim_and_attacker();
+        deliver_from(
+            &mut rt,
+            sender,
+            crate::runtime::network::Packet::NodeGoodbye {
+                node_id: VICTIM,
+                durable: vec![(55, 9)],
+            },
+        );
+        let cluster = rt.distributed.cluster.as_mut().unwrap();
+        assert_eq!(cluster.directory_entry(55).is_some(), accepted);
+        // `mark_removed` returns false for a node that was already removed.
+        assert_eq!(!cluster.mark_removed(VICTIM), accepted);
+        shutdown_nodes(&mut [&mut rt]);
+    }
+}
+
+#[cfg(feature = "tcp")]
+#[test]
+fn test_down_is_accepted_only_from_the_actors_own_node() {
+    use crate::runtime::supervision::RemoteLink;
+    let mut rt = node_with_victim_and_attacker();
+    let watcher = RemoteLink {
+        node_id: rt.distributed.node_id.unwrap(),
+        actor_id: rt.spawn_actor(Box::new(|| vec![])),
+    };
+    let target = RemoteLink {
+        node_id: VICTIM,
+        actor_id: 100,
+    };
+    rt.remote_monitors.register(target, watcher);
+    let down = crate::runtime::network::Packet::Down {
+        target,
+        reason: "normal".to_string(),
+    };
+
+    deliver_from(&mut rt, ATTACKER, down.clone());
+    assert!(
+        rt.remote_monitors.get_watchers(target).is_some(),
+        "a third node must not report another node's actor as dead"
+    );
+
+    deliver_from(&mut rt, VICTIM, down);
+    assert!(rt.remote_monitors.get_watchers(target).is_none());
+    shutdown_nodes(&mut [&mut rt]);
+}
+
+#[cfg(feature = "tcp")]
+#[test]
+fn test_links_and_monitors_register_only_the_senders_actors() {
+    use crate::runtime::network::Packet;
+    use crate::runtime::supervision::RemoteLink;
+    let mut rt = node_with_victim_and_attacker();
+    let watcher = RemoteLink {
+        node_id: VICTIM,
+        actor_id: 100,
+    };
+    let target = RemoteLink {
+        node_id: rt.distributed.node_id.unwrap(),
+        actor_id: 1,
+    };
+
+    deliver_from(&mut rt, ATTACKER, Packet::Link { watcher, target });
+    deliver_from(&mut rt, ATTACKER, Packet::Monitor { watcher, target });
+    assert!(rt.remote_links.get_watchers(target).is_none());
+    assert!(rt.remote_monitors.get_watchers(target).is_none());
+
+    deliver_from(&mut rt, VICTIM, Packet::Link { watcher, target });
+    deliver_from(&mut rt, VICTIM, Packet::Monitor { watcher, target });
+    assert!(rt.remote_links.get_watchers(target).is_some());
+    assert!(rt.remote_monitors.get_watchers(target).is_some());
+    shutdown_nodes(&mut [&mut rt]);
+}
+
+#[cfg(feature = "tcp")]
+#[test]
+fn test_actor_message_cannot_claim_another_senders_node() {
+    let mut rt = node_with_victim_and_attacker();
+    let target_actor = rt.spawn_actor(Box::new(|| vec![]));
+    rt.actors
+        .get_mut(&target_actor)
+        .unwrap()
+        .register_behavior("handle", |_, _| {});
+    let message = crate::runtime::network::Packet::ActorMessage {
+        target_actor,
+        behavior_name: "handle".to_string(),
+        content_hash: None,
+        required_protocol_id: None,
+        payload: vec![],
+        string_table: vec![],
+        object_table: vec![],
+        sender_actor: 100,
+        sender_node: VICTIM,
+        priority: MessagePriority::Normal,
+        trace_id: None,
+    };
+
+    deliver_from(&mut rt, ATTACKER, message.clone());
+    assert!(rt.actors[&target_actor].mailbox.is_empty());
+
+    deliver_from(&mut rt, VICTIM, message);
+    assert!(!rt.actors[&target_actor].mailbox.is_empty());
+    shutdown_nodes(&mut [&mut rt]);
+}
+
+#[cfg(feature = "tcp")]
+#[test]
+fn test_mutual_tls_join_by_seed_id_converges() {
+    let (ca_pem, ca_key) = generate_test_ca();
+    let (cert_a, key_a) = generate_test_leaf("node-a", &ca_key, &ca_pem);
+    let (cert_b, key_b) = generate_test_leaf("node-b", &ca_key, &ca_pem);
+    let mut rt_a = start_mutual_tls_node(&ca_pem, &cert_a, &key_a);
+    let mut rt_b = start_mutual_tls_node(&ca_pem, &cert_b, &key_b);
+    let b_addr = rt_b.distributed.transport.as_ref().unwrap().listen_addr();
+
+    rt_a.join_cluster_with_id(rt_b.distributed.node_id.unwrap(), b_addr);
+    pump_until_converged(&mut [&mut rt_a, &mut rt_b], 2, Duration::from_secs(15));
+    shutdown_nodes(&mut [&mut rt_a, &mut rt_b]);
 }
