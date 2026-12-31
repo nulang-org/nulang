@@ -1,0 +1,28 @@
+// Run with scripts/check_crash_recovery.py to verify recovery after SIGKILL.
+persistent actor Counter {
+    state durable count: Int = 0
+
+    behavior increment() {
+        self.count = self.count + 1
+        self.count
+    }
+
+    behavior get() { self.count }
+
+    behavior wait_for_crash() { perform Timer.sleep(60000) }
+}
+
+fn increment_and_wait() {
+    let counter = spawn Counter {}
+    let count = ask counter increment()
+    perform IO.print("After increment: " + perform Int.to_string(count))
+    // Leave the scheduler running so the harness can kill this process.
+    send counter wait_for_crash();
+    ()
+}
+
+fn read_count() {
+    let counter = spawn Counter {}
+    let count = ask counter get()
+    perform IO.print("Count: " + perform Int.to_string(count))
+}

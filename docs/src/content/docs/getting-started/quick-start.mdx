@@ -96,6 +96,23 @@ let c = spawn Counter {} in {
 
 Use `spawn` to create an actor, `ask` to call a behavior and wait for its return value, and `send` to fire-and-forget a message (useful in the full runtime where actors process messages concurrently).
 
+## Recover a durable actor after a crash
+
+On Linux or macOS, run this from a checkout of the [Nulang repository](https://github.com/nulang-org/nulang) with Python 3 and a native `nulang` binary on your `PATH`:
+
+```bash
+python3 scripts/check_crash_recovery.py
+```
+
+You can pass the path to a specific `nulang` binary as the first argument. The [example source](https://github.com/nulang-org/nulang/blob/main/examples/crash_recovery.nula) declares a `persistent actor` with a `state durable` field. The script waits for the increment reply, sends `SIGKILL` to the running process, then starts a new process that reads the counter from the same temporary JSON store. It also reads from a separate, empty store to check the declared initial value. The script removes both stores on exit.
+
+```text
+After increment: 1
+Stopped the runtime with SIGKILL.
+Recovered count: 1
+Fresh-store count: 0
+```
+
 ## Algebraic Effects
 
 ```nulang

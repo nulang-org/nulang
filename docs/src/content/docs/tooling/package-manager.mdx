@@ -6,7 +6,7 @@ description: The nula package manager — scaffolding packages, Nulang.toml mani
 Nulang ships a built-in package manager, `nula`, inside the `nulang` binary.
 It scaffolds packages, resolves dependencies from local paths, git, or a
 registry, type-checks and compiles packages, runs tests, and publishes
-tarballs to a registry server. Every `nula` command operates on the package
+tarballs to a registry server. Build, test, and run commands use the package
 in the current working directory (the one containing `Nulang.toml`).
 
 Run `nulang nula` with no arguments to list all subcommands.
@@ -247,6 +247,25 @@ Hello from Nulang!
 `nula run` resolves the package (updating the lockfile) and executes the
 entry point. `nulang nula run --watch` (or `nulang nula watch`) re-runs it
 whenever a `.nula` file under `src/` changes.
+
+### Check explicit spawn authority before an upgrade
+
+Keep the previous and incoming `.nbc` files and their adjacent `.behavior.json`
+sidecars from `nula build`. Compare artifacts for the same package with:
+
+```bash
+nulang nula check-spawn-authority previous/my-app.nbc incoming/my-app.nbc
+```
+
+The check verifies that each sidecar matches its bytecode. It exits nonzero
+if an incoming actor can receive a combination of explicit `spawn ... with`
+grants that no previous spawn of that actor could receive together. It prints
+the actor name and grant set, including exact network destinations. Reordering
+grants and removing grants from a previously covered set pass the check.
+
+Use this check with trusted build artifacts. It covers the explicit grants in
+native bytecode. Host policy, inherited authority, and Wasm are outside its
+coverage. It runs locally as a separate preflight command.
 
 ## Testing — `nula test`
 
