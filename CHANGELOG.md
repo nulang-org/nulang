@@ -4,6 +4,12 @@
 - **NuDB tablets gain an ordered `scan_prefix_latest` read** used for per-actor journal and event reads.
 - **Limits:** atomic durable transitions (`commit_transition`) remain fail-closed `Unsupported` for this backend; the in-memory MVCC tablet retains every version (checkpoints bound WAL size, not memory); one process must own the store directory at a time.
 
+### Dependency audit clean — 2026-12-31
+- **`cargo audit` passes again**, from 45 vulnerabilities to none reported, and `.cargo/audit.toml` shrinks from nine ignored advisories to three. Most came from compatible lockfile updates (`wasmtime`, `tokio`, `serde_json`, `url`, `rustix`, `rustls-webpki`, `curve25519-dalek` and others).
+- **Local SQLite moves from libSQL's bundled engine (3.47.0) to rusqlite's (3.54.1)** for both `LibsqlStore` and the AI store, fixing RUSTSEC-2026-0459. The two engines cannot be linked together. Existing database files open unchanged.
+- **Remote Turso connections use Nulang's rustls 0.23** through a small connector, replacing libSQL's end-of-life rustls 0.22. `http`, `https` and `libsql` URLs, system root certificates and HTTP/1.1 work as before.
+- **`DB.query` changes on local databases:** SQL with more than one statement is now an error (the extra statements used to be ignored silently), and libSQL-only SQL such as vector functions is no longer available. Remote databases are unaffected.
+
 ### Per-priority scheduler runnable backlog diagnostics — 2026-11-20
 - **Expose approximate queued High, Normal, and Low runnable task counts** in the existing scheduler metrics snapshot, including global injector and worker-local queues, without adding counters to scheduling hot paths.
 - **Regression tests cover mixed priority queues, dequeues, and metrics-counter reset.** Queue depths are sampled non-atomically for diagnostics only; they are not admission, fairness, or backpressure guarantees.

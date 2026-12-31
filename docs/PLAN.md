@@ -1055,11 +1055,9 @@ runtime withstands adversarial operational review. Both hold up as
    candidates — `httparse` + `ureq` (unify), `rustyline`'s feature surface,
    `tracing-subscriber` heavy features — remain untrimmed, rationale
    unchanged) → target ≤300.
-   `libsql` itself is now feature-trimmed to `core`+`remote`+`tls`
-   (dropped `replication`/`sync`, -36 crates including all of tonic/
-   axum) but its `core`/FFI/bindgen layer remains — full replacement
-   with a bytecode-only journal format is still a candidate if further
-   reduction is needed. Every dep gets a "why we depend on this" line
+   `libsql` is now only the remote Turso client (its `remote` feature);
+   its bundled SQLite, FFI and bindgen layer are gone from the tree, and
+   local databases use `rusqlite` (2026-12-31). Every dep gets a "why we depend on this" line
    in `SPEC2.md` §Implementation Status.
 
 **Acceptance.**
