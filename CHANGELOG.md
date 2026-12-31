@@ -2,6 +2,13 @@
 ### Fabric epoch transitions: model check and split-brain fix — 2026-12-31
 - **Add an exhaustive explicit-state model of Fabric Streams replication and epoch transitions** (`tests/fabric_epoch_model.rs`): application-ACK quorum commit, durable policies and promises, exact-tail votes, push repair, pull reconciliation, finalization and epoch commit, under an adversarial network that delays, reorders and duplicates messages. Weakened vote or fencing rules are caught.
 - **Fix a split brain where two concurrent transitions from the same installed policy could both finalize (Experimental).** A yes vote for a lower term stayed valid after the voter promised a higher term with a different leader, so two leaders could each commit a different record at the same sequence. Promises now record the leaders a node has voted for under its installed policy, and a yes vote for a different leader is marked `conflicting_accept` and no longer counts toward finalization. A real-runtime regression test covers the race, and the model checks the fixed rules for three nodes, two appends and two transitions. The fixed protocol can block failover until the earlier proposal finalizes; mixed-version clusters are not protected.
+### Fabric stream and subject-routing performance and crash safety — 2026-12-25
+- **Add `append_batch` / `fabric_stream_append_batch`** (one `fdatasync` per segment touched; not atomic).
+- **Stream reads seek through a sparse offset index, and publishes look up literal subjects by key** instead of scanning the whole log and every subscription. Queue-group cursors are now bounded at 65,536 topic/group pairs.
+- **Sync the directory after creating a stream or segment, and discard a final segment with a partial header on recovery.** Remove duplicate fsyncs after atomic metadata writes. See `docs/FABRIC_PERFORMANCE.md`.
+- **Cursor commits append to `cursors.log`** (one `fdatasync`, compacted into `cursors.json`), and wildcard subscriptions are matched through a token trie.
+- **Local appends are refused on replicated streams**, and a stream store can be opened by only one writer.
+
 
 ### Dependency audit clean — 2026-12-31
 - **`cargo audit` passes again**, from 45 vulnerabilities to none reported, and `.cargo/audit.toml` shrinks from nine ignored advisories to three. Most came from compatible lockfile updates (`wasmtime`, `tokio`, `serde_json`, `url`, `rustix`, `rustls-webpki`, `curve25519-dalek` and others).

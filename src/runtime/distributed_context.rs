@@ -193,6 +193,11 @@ enum FabricControl {
 #[derive(Default)]
 struct FabricRegistry {
     subscriptions: Vec<FabricSubscription>,
+    // Positions in `subscriptions`, ascending, so a publish only examines
+    // candidates: literal patterns by subject, wildcard patterns by trie walk.
+    exact: HashMap<String, Vec<usize>>,
+    wildcard: PatternTrie,
+    remote: usize,
     // Queue-group cursors are scoped by concrete topic as well as group name;
     // unrelated subjects using the same queue-group label must not perturb
     // one another's deterministic round-robin order.
@@ -203,13 +208,141 @@ struct FabricRegistry {
     remote_generations: HashMap<NodeId, u64>,
 }
 
+/// Bound on remembered queue-group cursors. Cursors are keyed by concrete
+/// topic, so unique subjects (request ids, inboxes) would otherwise grow the map
+/// without limit. Reaching the bound restarts round-robin for all groups.
+const MAX_GROUP_CURSORS: usize = 65_536;
+
+fn is_wildcard_pattern(pattern: &str) -> bool {
+    pattern.contains(['*', '>'])
+}
+
+/// Wildcard patterns keyed by token. Nodes live in one arena, so neither
+/// matching nor dropping recurses however long a remote pattern is.
+struct PatternTrie {
+    nodes: Vec<TrieNode>,
+}
+
+#[derive(Default)]
+struct TrieNode {
+    literal: HashMap<String, usize>,
+    star: Option<usize>,
+    /// Positions of patterns ending exactly here.
+    end: Vec<usize>,
+    /// Positions of patterns ending here with `>`.
+    tail: Vec<usize>,
+}
+
+impl Default for PatternTrie {
+    fn default() -> Self {
+        Self {
+            nodes: vec![TrieNode::default()],
+        }
+    }
+}
+
+impl PatternTrie {
+    fn insert(&mut self, pattern: &str, position: usize) {
+        let mut node = 0;
+        for token in pattern.split('.') {
+            if token == ">" {
+                self.nodes[node].tail.push(position);
+                return;
+            }
+            let next = self.nodes.len();
+            let child = if token == "*" {
+                *self.nodes[node].star.get_or_insert(next)
+            } else if let Some(&child) = self.nodes[node].literal.get(token) {
+                child
+            } else {
+                self.nodes[node].literal.insert(token.to_string(), next);
+                next
+            };
+            if child == next {
+                self.nodes.push(TrieNode::default());
+            }
+            node = child;
+        }
+        self.nodes[node].end.push(position);
+    }
+
+    /// Positions registered under exactly this pattern.
+    fn positions(&self, pattern: &str) -> Option<&Vec<usize>> {
+        let mut node = 0;
+        for token in pattern.split('.') {
+            match token {
+                ">" => return Some(&self.nodes[node].tail),
+                "*" => node = self.nodes[node].star?,
+                literal => node = *self.nodes[node].literal.get(literal)?,
+            }
+        }
+        Some(&self.nodes[node].end)
+    }
+
+    /// Positions of every pattern matching `topic`, in ascending order.
+    fn matches(&self, topic: &str) -> Vec<usize> {
+        let mut found = Vec::new();
+        if self.nodes.len() == 1 && self.nodes[0].tail.is_empty() {
+            return found;
+        }
+        let tokens: Vec<&str> = topic.split('.').collect();
+        let mut pending = vec![(0, 0)];
+        while let Some((node, depth)) = pending.pop() {
+            let node = &self.nodes[node];
+            let Some(&token) = tokens.get(depth) else {
+                found.extend_from_slice(&node.end);
+                continue;
+            };
+            found.extend_from_slice(&node.tail);
+            if let Some(&child) = node.literal.get(token) {
+                pending.push((child, depth + 1));
+            }
+            if let Some(child) = node.star {
+                pending.push((child, depth + 1));
+            }
+        }
+        found.sort_unstable();
+        found
+    }
+}
+
 impl FabricRegistry {
+    fn index(&mut self, position: usize) {
+        let sub = &self.subscriptions[position];
+        self.remote += usize::from(sub.node_id.is_some());
+        if is_wildcard_pattern(&sub.pattern) {
+            self.wildcard.insert(&sub.pattern, position);
+        } else if let Some(positions) = self.exact.get_mut(&sub.pattern) {
+            positions.push(position);
+        } else {
+            self.exact.insert(sub.pattern.clone(), vec![position]);
+        }
+    }
+
+    /// Positions shift on removal, so removals rebuild the index.
+    fn reindex(&mut self) {
+        self.exact.clear();
+        self.wildcard = PatternTrie::default();
+        self.remote = 0;
+        for position in 0..self.subscriptions.len() {
+            self.index(position);
+        }
+    }
+
     fn insert(&mut self, candidate: FabricSubscription) -> bool {
-        if let Some(existing) = self
-            .subscriptions
-            .iter_mut()
-            .find(|existing| existing.same_identity(&candidate))
-        {
+        let same_pattern = if is_wildcard_pattern(&candidate.pattern) {
+            self.wildcard.positions(&candidate.pattern)
+        } else {
+            self.exact.get(&candidate.pattern)
+        };
+        let existing = same_pattern.and_then(|positions| {
+            positions
+                .iter()
+                .copied()
+                .find(|&position| self.subscriptions[position].same_identity(&candidate))
+        });
+        if let Some(position) = existing {
+            let existing = &mut self.subscriptions[position];
             // Local hot reloads may keep the same subscription identity while
             // the numeric behavior-table slot changes. Refresh it rather than
             // silently retaining the stale id.
@@ -220,6 +353,7 @@ impl FabricRegistry {
             return false;
         }
         self.subscriptions.push(candidate);
+        self.index(self.subscriptions.len() - 1);
         true
     }
 
@@ -227,14 +361,22 @@ impl FabricRegistry {
         let before = self.subscriptions.len();
         self.subscriptions
             .retain(|sub| sub.node_id.is_some() || sub.actor_id != actor_id);
-        before - self.subscriptions.len()
+        let removed = before - self.subscriptions.len();
+        if removed > 0 {
+            self.reindex();
+        }
+        removed
     }
 
     fn remove_remote_subscriptions(&mut self, node_id: NodeId) -> usize {
         let before = self.subscriptions.len();
         self.subscriptions
             .retain(|sub| sub.node_id != Some(node_id));
-        before - self.subscriptions.len()
+        let removed = before - self.subscriptions.len();
+        if removed > 0 {
+            self.reindex();
+        }
+        removed
     }
 
     fn remove_remote_node(&mut self, node_id: NodeId) -> (usize, bool) {
@@ -316,10 +458,7 @@ impl FabricRegistry {
     }
 
     fn remote_len(&self) -> usize {
-        self.subscriptions
-            .iter()
-            .filter(|sub| sub.node_id.is_some())
-            .count()
+        self.remote
     }
 
     fn route_scored<F>(
@@ -338,10 +477,28 @@ impl FabricRegistry {
         let mut grouped: BTreeMap<String, Vec<(FabricTarget, FabricPlacementScore)>> =
             BTreeMap::new();
 
-        for sub in &self.subscriptions {
-            if !pattern_matches(&sub.pattern, topic) {
-                continue;
-            }
+        // Merge the two ascending candidate lists so targets keep
+        // subscription order, which routing determinism depends on.
+        let mut exact = self.exact.get(topic).map_or(&[][..], Vec::as_slice);
+        let matched = self.wildcard.matches(topic);
+        let mut wildcard = matched.as_slice();
+        loop {
+            let position = match (exact.first(), wildcard.first()) {
+                (Some(&e), Some(&w)) if e < w => {
+                    exact = &exact[1..];
+                    e
+                }
+                (_, Some(&w)) => {
+                    wildcard = &wildcard[1..];
+                    w
+                }
+                (Some(&e), None) => {
+                    exact = &exact[1..];
+                    e
+                }
+                (None, None) => break,
+            };
+            let sub = &self.subscriptions[position];
             let target = match (sub.node_id, sub.behavior_id) {
                 (None, Some(behavior_id)) => FabricTarget::Local {
                     actor_id: sub.actor_id,
@@ -384,6 +541,11 @@ impl FabricRegistry {
             }
 
             let key = (topic.to_string(), group);
+            if self.group_cursors.len() >= MAX_GROUP_CURSORS
+                && !self.group_cursors.contains_key(&key)
+            {
+                self.group_cursors.clear();
+            }
             let cursor = self.group_cursors.entry(key).or_insert(0);
             let index = *cursor % best_count;
             let selected = members
@@ -462,33 +624,26 @@ fn validate_pattern(pattern: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Reference matcher that the trie is tested against.
+#[cfg(test)]
 fn pattern_matches(pattern: &str, topic: &str) -> bool {
-    let pattern_tokens: Vec<&str> = pattern.split('.').collect();
-    let topic_tokens: Vec<&str> = topic.split('.').collect();
-    let mut p = 0;
-    let mut t = 0;
-
-    while p < pattern_tokens.len() {
-        match pattern_tokens[p] {
-            ">" => return t < topic_tokens.len(),
+    let mut topic_tokens = topic.split('.');
+    for token in pattern.split('.') {
+        match token {
+            ">" => return topic_tokens.next().is_some(),
             "*" => {
-                if t >= topic_tokens.len() {
+                if topic_tokens.next().is_none() {
                     return false;
                 }
-                p += 1;
-                t += 1;
             }
             literal => {
-                if t >= topic_tokens.len() || literal != topic_tokens[t] {
+                if topic_tokens.next() != Some(literal) {
                     return false;
                 }
-                p += 1;
-                t += 1;
             }
         }
     }
-
-    t == topic_tokens.len()
+    topic_tokens.next().is_none()
 }
 
 /// Distributed-subsystem state owned by [`Runtime`].
@@ -830,6 +985,7 @@ impl Runtime {
             .distributed
             .cluster
             .as_ref()
+            .filter(|_| self.distributed.fabric.remote_len() > 0)
             .map(|cluster| {
                 cluster
                     .healthy_members()
@@ -930,6 +1086,45 @@ mod tests {
     fn noop(_actor: &mut Actor, _args: &[Value]) {}
 
     #[test]
+    fn fabric_trie_agrees_with_reference_matcher() {
+        // Every pattern of up to three tokens over {a, b, *} plus `>` tails.
+        let mut patterns = vec![">".to_string()];
+        let mut topics = Vec::new();
+        let mut stems = vec![String::new()];
+        for _ in 0..3 {
+            let mut next = Vec::new();
+            for stem in &stems {
+                for token in ["a", "b", "*"] {
+                    let joined = if stem.is_empty() {
+                        token.to_string()
+                    } else {
+                        format!("{stem}.{token}")
+                    };
+                    patterns.push(joined.clone());
+                    patterns.push(format!("{joined}.>"));
+                    if !joined.contains('*') {
+                        topics.push(joined.clone());
+                    }
+                    next.push(joined);
+                }
+            }
+            stems = next;
+        }
+        topics.push("a.b.a.b".to_string());
+
+        let mut trie = PatternTrie::default();
+        for (position, pattern) in patterns.iter().enumerate() {
+            trie.insert(pattern, position);
+        }
+        for topic in &topics {
+            let expected: Vec<usize> = (0..patterns.len())
+                .filter(|&i| pattern_matches(&patterns[i], topic))
+                .collect();
+            assert_eq!(trie.matches(topic), expected, "topic {topic}");
+        }
+    }
+
+    #[test]
     fn fabric_subject_wildcards_match_expected_tokens() {
         assert!(pattern_matches("orders.created", "orders.created"));
         assert!(pattern_matches("orders.*", "orders.created"));
@@ -950,6 +1145,30 @@ mod tests {
         assert!(validate_topic("orders.created").is_ok());
         assert!(validate_topic("orders.*").is_err());
         assert!(validate_topic("orders..created").is_err());
+    }
+
+    #[test]
+    fn fabric_index_keeps_subscription_order_across_removals() {
+        let mut fabric = FabricRegistry::default();
+        for (pattern, actor) in [("a.b", 1), ("a.*", 2), ("a.b", 3), (">", 4), ("a.c", 5)] {
+            assert!(fabric
+                .insert(FabricSubscription::local(pattern, actor, "handle", 0, None).unwrap()));
+        }
+        assert!(!fabric.insert(FabricSubscription::local("a.*", 2, "handle", 0, None).unwrap()));
+        let actors = |fabric: &mut FabricRegistry| -> Vec<u64> {
+            fabric
+                .route("a.b")
+                .unwrap()
+                .into_iter()
+                .map(|target| match target {
+                    FabricTarget::Local { actor_id, .. } => actor_id,
+                    FabricTarget::Remote { actor_id, .. } => actor_id,
+                })
+                .collect()
+        };
+        assert_eq!(actors(&mut fabric), [1, 2, 3, 4]);
+        fabric.unsubscribe_local_actor(1);
+        assert_eq!(actors(&mut fabric), [2, 3, 4]);
     }
 
     #[test]
