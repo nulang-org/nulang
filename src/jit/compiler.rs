@@ -2,8 +2,7 @@
 //!
 //! Translates a contiguous region of Nulang bytecode into native machine
 //! code via Cranelift. Each opcode is mapped to one or more CLIF
-//! instructions, with NaN-tag-aware arithmetic delegated to runtime
-//! helper functions (see `runtime.rs`).
+//! instructions and runtime calls for operations that need host support.
 //!
 //! # Supported Opcodes
 //!
@@ -30,6 +29,7 @@ use cranelift_jit::JITModule;
 use cranelift_module::{Linkage, Module};
 
 use crate::bytecode::{Instruction, OpCode};
+use crate::cranelift_utils::{emit_bitcast_f64_to_i64_canonicalized, emit_tag_bool};
 use crate::runtime::heap::{ActorHeap, OrcaHeader, TypeTag};
 use crate::value_layout::{PAYLOAD_MASK, TAG_INT, TAG_MASK, TAG_NIL, TAG_PTR};
 
@@ -462,33 +462,9 @@ pub fn compile_bytecode_region(
                 RuntimeHelper::BitOr,
             ),
 
-            OpCode::FAdd => emit_binop(
-                &mut builder,
-                &helpers,
-                regs_ptr,
-                instr.op1 as usize,
-                instr.op2 as usize,
-                instr.op3 as usize,
-                RuntimeHelper::FAdd,
-            ),
-            OpCode::FSub => emit_binop(
-                &mut builder,
-                &helpers,
-                regs_ptr,
-                instr.op1 as usize,
-                instr.op2 as usize,
-                instr.op3 as usize,
-                RuntimeHelper::FSub,
-            ),
-            OpCode::FMul => emit_binop(
-                &mut builder,
-                &helpers,
-                regs_ptr,
-                instr.op1 as usize,
-                instr.op2 as usize,
-                instr.op3 as usize,
-                RuntimeHelper::FMul,
-            ),
+            OpCode::FAdd | OpCode::FSub | OpCode::FMul | OpCode::FCmpLt | OpCode::FCmpGt => {
+                emit_float_binop(&mut builder, regs_ptr, instr);
+            }
             OpCode::FDiv => emit_binop(
                 &mut builder,
                 &helpers,
@@ -561,24 +537,6 @@ pub fn compile_bytecode_region(
                 instr.op2 as usize,
                 instr.op3 as usize,
                 RuntimeHelper::FCmpEq,
-            ),
-            OpCode::FCmpLt => emit_binop(
-                &mut builder,
-                &helpers,
-                regs_ptr,
-                instr.op1 as usize,
-                instr.op2 as usize,
-                instr.op3 as usize,
-                RuntimeHelper::FCmpLt,
-            ),
-            OpCode::FCmpGt => emit_binop(
-                &mut builder,
-                &helpers,
-                regs_ptr,
-                instr.op1 as usize,
-                instr.op2 as usize,
-                instr.op3 as usize,
-                RuntimeHelper::FCmpGt,
             ),
 
             OpCode::Not => emit_unary(
@@ -757,15 +715,7 @@ pub fn compile_bytecode_region(
                 );
             }
             OpCode::ArrStore => {
-                emit_reg_call4(
-                    &mut builder,
-                    &helpers,
-                    regs_ptr,
-                    instr.op1,
-                    instr.op2,
-                    instr.op3,
-                    RuntimeHelper::ArrStore,
-                );
+                emit_arr_store(&mut builder, &helpers, regs_ptr, instr);
             }
             OpCode::ArrLen => {
                 emit_reg_call3(
@@ -872,7 +822,29 @@ pub(crate) fn emit_arr_load(
     idx_reg: usize,
     dst: usize,
 ) {
-    // Load NaN-boxed array pointer and index.
+    let nil_blk = builder.create_block();
+    let merge_blk = builder.create_block();
+    let addr = emit_checked_array_slot(builder, regs_ptr, arr_reg, idx_reg, nil_blk);
+    let result = builder.ins().load(types::I64, MemFlags::new(), addr, 0);
+    store_reg(builder, regs_ptr, dst, result);
+    builder.ins().jump(merge_blk, &[]);
+
+    builder.switch_to_block(nil_blk);
+    let nil_bits = builder.ins().iconst(types::I64, TAG_NIL as i64);
+    store_reg(builder, regs_ptr, dst, nil_bits);
+    builder.ins().jump(merge_blk, &[]);
+    builder.seal_block(nil_blk);
+    builder.seal_block(merge_blk);
+    builder.switch_to_block(merge_blk);
+}
+
+fn emit_checked_array_slot(
+    builder: &mut FunctionBuilder,
+    regs_ptr: Value,
+    arr_reg: usize,
+    idx_reg: usize,
+    invalid: Block,
+) -> Value {
     let arr_val = load_reg(builder, regs_ptr, arr_reg);
     let idx_val = load_reg(builder, regs_ptr, idx_reg);
 
@@ -885,7 +857,6 @@ pub(crate) fn emit_arr_load(
     let header_size = builder
         .ins()
         .iconst(types::I64, ActorHeap::HEADER_SIZE as i64);
-    let nil_bits = builder.ins().iconst(types::I64, TAG_NIL as i64);
 
     let arr_tag = builder.ins().band_imm(arr_val, TAG_MASK as i64);
     let is_ptr = builder
@@ -898,13 +869,11 @@ pub(crate) fn emit_arr_load(
 
     let header_blk = builder.create_block();
     let bounds_blk = builder.create_block();
-    let load_blk = builder.create_block();
-    let nil_blk = builder.create_block();
-    let merge_blk = builder.create_block();
+    let slot_blk = builder.create_block();
 
     builder
         .ins()
-        .brif(can_read_header, header_blk, &[], nil_blk, &[]);
+        .brif(can_read_header, header_blk, &[], invalid, &[]);
 
     // Header check: the object must carry the Array type tag.
     builder.switch_to_block(header_blk);
@@ -918,7 +887,7 @@ pub(crate) fn emit_arr_load(
     let is_array = builder
         .ins()
         .icmp_imm(IntCC::Equal, type_tag, TypeTag::Array as i64);
-    builder.ins().brif(is_array, bounds_blk, &[], nil_blk, &[]);
+    builder.ins().brif(is_array, bounds_blk, &[], invalid, &[]);
 
     // Bounds check: len = (header.size - header_size) / 8. The unsigned
     // compare also rejects negative indices (huge when viewed unsigned),
@@ -941,29 +910,94 @@ pub(crate) fn emit_arr_load(
     let zero = builder.ins().iconst(types::I64, 0);
     let idx_raw = builder.ins().select(is_int, idx_sext, zero);
     let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, idx_raw, len);
-    builder.ins().brif(in_bounds, load_blk, &[], nil_blk, &[]);
-
-    // In bounds: load the tagged Value at arr_ptr + idx * 8.
-    builder.switch_to_block(load_blk);
-    let offset = builder.ins().ishl_imm(idx_raw, 3);
-    let addr = builder.ins().iadd(arr_ptr, offset);
-    let result = builder.ins().load(types::I64, MemFlags::new(), addr, 0);
-    store_reg(builder, regs_ptr, dst, result);
-    builder.ins().jump(merge_blk, &[]);
-
-    // Any failed check produces nil, exactly like the interpreter.
-    builder.switch_to_block(nil_blk);
-    store_reg(builder, regs_ptr, dst, nil_bits);
-    builder.ins().jump(merge_blk, &[]);
-
-    // Every predecessor edge is emitted now; the caller adds the
-    // fallthrough jump out of merge_blk.
+    builder.ins().brif(in_bounds, slot_blk, &[], invalid, &[]);
     builder.seal_block(header_blk);
     builder.seal_block(bounds_blk);
-    builder.seal_block(load_blk);
-    builder.seal_block(nil_blk);
-    builder.seal_block(merge_blk);
-    builder.switch_to_block(merge_blk);
+    builder.seal_block(slot_blk);
+    builder.switch_to_block(slot_blk);
+    let offset = builder.ins().ishl_imm(idx_raw, 3);
+    builder.ins().iadd(arr_ptr, offset)
+}
+
+fn emit_arr_store(
+    builder: &mut FunctionBuilder,
+    helpers: &HashMap<RuntimeHelper, FuncRef>,
+    regs_ptr: Value,
+    instr: Instruction,
+) {
+    let done = builder.create_block();
+    let addr = emit_checked_array_slot(
+        builder,
+        regs_ptr,
+        instr.op1 as usize,
+        instr.op2 as usize,
+        done,
+    );
+    let value = load_reg(builder, regs_ptr, instr.op3 as usize);
+    let old = builder.ins().load(types::I64, MemFlags::new(), addr, 0);
+    let new_tag = builder.ins().band_imm(value, TAG_MASK as i64);
+    let old_tag = builder.ins().band_imm(old, TAG_MASK as i64);
+    let new_pointer = builder
+        .ins()
+        .icmp_imm(IntCC::Equal, new_tag, TAG_PTR as i64);
+    let old_pointer = builder
+        .ins()
+        .icmp_imm(IntCC::Equal, old_tag, TAG_PTR as i64);
+    let needs_barrier = builder.ins().bor(new_pointer, old_pointer);
+    let barrier = builder.create_block();
+    let scalar = builder.create_block();
+    builder.ins().brif(needs_barrier, barrier, &[], scalar, &[]);
+
+    builder.switch_to_block(scalar);
+    builder.ins().store(MemFlags::new(), value, addr, 0);
+    builder.ins().jump(done, &[]);
+
+    // An overwritten or newly stored pointer still needs the ORCA barrier.
+    builder.switch_to_block(barrier);
+    emit_reg_call4(
+        builder,
+        helpers,
+        regs_ptr,
+        instr.op1,
+        instr.op2,
+        instr.op3,
+        RuntimeHelper::ArrStore,
+    );
+    builder.ins().jump(done, &[]);
+    builder.seal_block(scalar);
+    builder.seal_block(barrier);
+    builder.seal_block(done);
+    builder.switch_to_block(done);
+}
+
+fn emit_float_binop(builder: &mut FunctionBuilder, regs_ptr: Value, instr: Instruction) {
+    let a = load_reg(builder, regs_ptr, instr.op1 as usize);
+    let b = load_reg(builder, regs_ptr, instr.op2 as usize);
+    // Use the same bitcasts and ordered comparisons as the scalar runtime
+    // helpers. Canonicalize arithmetic NaNs before they reach a Value slot.
+    let a = builder.ins().bitcast(types::F64, MemFlags::new(), a);
+    let b = builder.ins().bitcast(types::F64, MemFlags::new(), b);
+    let result = match instr.opcode {
+        OpCode::FCmpLt | OpCode::FCmpGt => {
+            let cc = if instr.opcode == OpCode::FCmpLt {
+                FloatCC::LessThan
+            } else {
+                FloatCC::GreaterThan
+            };
+            let cond = builder.ins().fcmp(cc, a, b);
+            emit_tag_bool(builder, cond)
+        }
+        opcode => {
+            let value = match opcode {
+                OpCode::FAdd => builder.ins().fadd(a, b),
+                OpCode::FSub => builder.ins().fsub(a, b),
+                OpCode::FMul => builder.ins().fmul(a, b),
+                _ => unreachable!(),
+            };
+            emit_bitcast_f64_to_i64_canonicalized(builder, value)
+        }
+    };
+    store_reg(builder, regs_ptr, instr.op3 as usize, result);
 }
 
 fn emit_binop(

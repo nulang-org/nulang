@@ -24,6 +24,7 @@
 //! a 16-bit tag and 48-bit payload, while floats retain raw IEEE-754 bits with
 //! NaNs canonicalized to a reserved non-tag pattern.
 
+use std::borrow::Cow;
 use std::ffi::{c_char, CStr, CString};
 
 #[cfg(feature = "native-codegen")]
@@ -436,14 +437,18 @@ impl StandaloneVmCallbacks {
 /// String-id values index the constant pool; pointer values are read as
 /// null-terminated UTF-8; everything else falls back to `to_string_repr`.
 pub fn resolve_value_string(constants: &[Constant], value: Value) -> String {
+    resolve_value_string_cow(constants, value).into_owned()
+}
+
+fn resolve_value_string_cow(constants: &[Constant], value: Value) -> Cow<'_, str> {
     if let Some(id) = value.as_string_id() {
         match constants.get(id as usize) {
-            Some(Constant::String(s)) => s.clone(),
-            _ => String::new(),
+            Some(Constant::String(s)) => Cow::Borrowed(s),
+            _ => Cow::Borrowed(""),
         }
     } else if let Some(ptr) = value.as_ptr() {
         if ptr.is_null() {
-            String::new()
+            Cow::Borrowed("")
         } else {
             // SAFETY: heap string payloads are null-terminated
             // (allocate_string and the standalone IO.read path both write
@@ -452,10 +457,11 @@ pub fn resolve_value_string(constants: &[Constant], value: Value) -> String {
                 CStr::from_ptr(ptr as *const c_char)
                     .to_string_lossy()
                     .into_owned()
+                    .into()
             }
         }
     } else {
-        value.to_string_repr()
+        value.to_string_repr().into()
     }
 }
 
@@ -1199,11 +1205,11 @@ impl ActorVmCallbacks for StandaloneVmCallbacks {
         }
 
         if effect_name == "String" && op_name == Some("length") {
-            let s = resolve_value_string(constants, *regs.first().unwrap_or(&Value::nil()));
+            let s = resolve_value_string_cow(constants, *regs.first().unwrap_or(&Value::nil()));
             return Some(Value::int(s.len() as i64));
         }
         if effect_name == "String" && op_name == Some("charAt") {
-            let s = resolve_value_string(constants, *regs.first().unwrap_or(&Value::nil()));
+            let s = resolve_value_string_cow(constants, *regs.first().unwrap_or(&Value::nil()));
             let idx = regs.get(1).and_then(|v| v.as_int()).unwrap_or(-1);
             if idx < 0 || idx as usize >= s.len() {
                 return Some(Value::int(-1));
@@ -3975,18 +3981,26 @@ impl VM {
     ) -> NuResult<()> {
         let eff_name_idx = instr.imm16();
         let dst_reg = instr.op3;
-        let qualified_name = self.module_const_string(module_idx, eff_name_idx as usize);
+        let qualified_name = match self
+            .modules
+            .get(module_idx)
+            .and_then(|module| module.constants.get(eff_name_idx as usize))
+        {
+            Some(Constant::String(name)) => Cow::Borrowed(name.as_str()),
+            _ => Cow::Owned(self.module_const_string(module_idx, eff_name_idx as usize)),
+        };
         // The MIR pipeline encodes the performed operation as
         // "Effect.op" (e.g. "IO.print"); hand-built modules may
         // carry a bare name with no operation.
-        let (effect_name, op_name) = match qualified_name.split_once('.') {
-            Some((effect, op)) => (effect.to_string(), Some(op.to_string())),
-            None => (qualified_name.clone(), None),
-        };
+        let (effect_name, op_name) = qualified_name
+            .split_once('.')
+            .map_or((qualified_name.as_ref(), None), |(effect, op)| {
+                (effect, Some(op))
+            });
         // ---- Test effect: assertion primitives ----
         // Handled inline so assertion failures produce RuntimeError.
         if effect_name == "Test" {
-            match op_name.as_deref() {
+            match op_name {
                 Some("assert") => {
                     let cond = self.frames[frame_idx]
                         .regs
@@ -4062,14 +4076,14 @@ impl VM {
         if self.handler_stack.is_empty() {
             let result = match self.modules.get(module_idx) {
                 Some(module) => self.actor_callbacks.perform_builtin_effect_in_module(
-                    &effect_name,
-                    op_name.as_deref(),
+                    effect_name,
+                    op_name,
                     module,
                     &self.frames[frame_idx].regs,
                 ),
                 None => self.actor_callbacks.perform_builtin_effect(
-                    &effect_name,
-                    op_name.as_deref(),
+                    effect_name,
+                    op_name,
                     &[],
                     &self.frames[frame_idx].regs,
                 ),
@@ -4143,14 +4157,14 @@ impl VM {
             // performing module's constant pool.
             let result = match self.modules.get(module_idx) {
                 Some(module) => self.actor_callbacks.perform_builtin_effect_in_module(
-                    &effect_name,
-                    op_name.as_deref(),
+                    effect_name,
+                    op_name,
                     module,
                     &self.frames[frame_idx].regs,
                 ),
                 None => self.actor_callbacks.perform_builtin_effect(
-                    &effect_name,
-                    op_name.as_deref(),
+                    effect_name,
+                    op_name,
                     &[],
                     &self.frames[frame_idx].regs,
                 ),

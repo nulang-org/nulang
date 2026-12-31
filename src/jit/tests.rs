@@ -287,17 +287,44 @@ fn test_jit_compile_integer_loop() {
 
 #[test]
 fn test_jit_compile_float_ops() {
+    use crate::vm::Value;
+
     let mut jit = make_jit();
     let instructions = vec![
         Instruction::new3(OpCode::FAdd, 0, 1, 2),
         Instruction::new3(OpCode::FSub, 2, 1, 3),
         Instruction::new3(OpCode::FMul, 3, 0, 4),
         Instruction::new3(OpCode::FDiv, 4, 1, 5),
+        Instruction::new3(OpCode::FCmpLt, 0, 1, 6),
+        Instruction::new3(OpCode::FCmpGt, 2, 0, 7),
         Instruction::new0(OpCode::Halt),
     ];
-    let ptr =
-        unsafe { jit.compile_region(0, 0, 5, &instructions, &std::collections::HashMap::new()) };
-    assert!(ptr.is_some());
+    let ptr = unsafe {
+        jit.compile_region(
+            0,
+            0,
+            instructions.len(),
+            &instructions,
+            &std::collections::HashMap::new(),
+        )
+    }
+    .expect("compile float operations");
+    let mut regs = [0; 256];
+    regs[0] = Value::float(2.0).as_raw();
+    regs[1] = Value::float(4.0).as_raw();
+    ptr(regs.as_mut_ptr(), std::ptr::null());
+    assert_eq!(regs[5], Value::float(1.0).as_raw());
+    assert_eq!(regs[6], Value::bool(true).as_raw());
+    assert_eq!(regs[7], Value::bool(true).as_raw());
+
+    regs[0] = Value::float(f64::NEG_INFINITY).as_raw();
+    regs[1] = Value::float(f64::INFINITY).as_raw();
+    ptr(regs.as_mut_ptr(), std::ptr::null());
+    for result in &regs[2..=5] {
+        assert_eq!(*result, crate::value_layout::CANONICAL_NAN_BITS);
+    }
+    assert_eq!(regs[6], Value::bool(true).as_raw());
+    assert_eq!(regs[7], Value::bool(false).as_raw());
 }
 
 #[test]
@@ -2111,6 +2138,32 @@ fn test_arrlen_scalar_register_destination() {
         "JIT-compiled loop (including ArrLen) must match the interpreter; cold={expected} warm={}",
         warm_val.as_int().unwrap_or(-1)
     );
+}
+
+#[test]
+fn test_scalar_array_store_checks_bounds_and_keeps_owned_slots() {
+    use crate::vm::VM;
+
+    let source = r#"
+        let value = [7]
+        let slots = [[1], [2]]
+        let counts = [0, 0]
+        var i = 0
+        while i < 3000 {
+            slots[-1] = value
+            slots[2] = value
+            slots[0] = value
+            counts[i % 2] = i
+            i = i + 1
+        }
+        slots[0][0] + slots[1][0] + counts[0] + counts[1]
+    "#;
+    let program = crate::fuzz::compile_for_diff(source).expect("compile");
+    let mut vm = VM::new();
+    vm.load_module(program.code_module);
+
+    assert_eq!(vm.run().expect("run").as_int(), Some(6006));
+    assert!(vm.jit_compiled_count() > 0, "array loop must compile");
 }
 
 /// `compute_may_suspend` and `direct_call_target`: a pure recursive function
