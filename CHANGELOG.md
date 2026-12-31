@@ -1,5 +1,10 @@
 # Nulang Changelog
 
+### Native backend compiles loops with if/else — 2026-12-31
+- **`--backend native` no longer fails Cranelift verification on loops whose body branches.** Merge blocks now carry every live-in local that is assigned anywhere, and each block starts from its immediate dominator's values instead of a map shared across sibling blocks.
+- **Fix three native wrong-result bugs:** builtin `perform` in an all-Int function received raw ints (`Int.to_string(3)` printed `0`); unboxed callers passed raw ints to boxed callees; float arithmetic on array elements was typed Int and added as integers.
+- **Nine bytecode-vs-native parity regressions** in `tests/native_loop_control_flow.rs`, including reduced runs of the LangBench sieve, n-body and matmul ports.
+
 ### Dependency audit clean — 2026-12-31
 - **`cargo audit` passes again**, from 45 vulnerabilities to none reported, and `.cargo/audit.toml` shrinks from nine ignored advisories to three. Most came from compatible lockfile updates (`wasmtime`, `tokio`, `serde_json`, `url`, `rustix`, `rustls-webpki`, `curve25519-dalek` and others).
 - **Local SQLite moves from libSQL's bundled engine (3.47.0) to rusqlite's (3.54.1)** for both `LibsqlStore` and the AI store, fixing RUSTSEC-2026-0459. The two engines cannot be linked together. Existing database files open unchanged.
