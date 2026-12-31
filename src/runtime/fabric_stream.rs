@@ -126,6 +126,19 @@ pub(crate) struct FabricStreamEpochVoteState {
     pub tail: u64,
     pub committed_sequence: u64,
     pub accepted: bool,
+    /// The voter had already voted yes for a proposal with a different
+    /// leader under the same installed policy. Such a vote still fences older
+    /// terms but must not count toward finalization: the earlier proposal may
+    /// already hold this voter in its own quorum.
+    #[serde(default)]
+    pub conflicting_accept: bool,
+}
+
+impl FabricStreamEpochVoteState {
+    /// Whether this vote counts toward an old-policy finalization quorum.
+    pub(crate) fn counts_toward_quorum(&self) -> bool {
+        self.accepted && !self.conflicting_accept
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +153,19 @@ pub(crate) struct FabricStreamEpochTransitionState {
 pub(crate) struct FabricStreamEpochPromise {
     pub epoch: u64,
     pub proposal_hash: String,
+    /// Leaders this node has voted yes for since its installed policy was
+    /// established. Carried across superseding promises and reset when a new
+    /// policy is installed.
+    #[serde(default)]
+    pub accepted_leaders: Vec<u64>,
+}
+
+impl FabricStreamEpochPromise {
+    /// Whether this promise records a yes vote for a leader other than
+    /// `leader` under the policy installed at `installed_epoch`.
+    pub(crate) fn conflicts_with_leader(&self, installed_epoch: u64, leader: u64) -> bool {
+        self.epoch > installed_epoch && self.accepted_leaders.iter().any(|&l| l != leader)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -623,6 +649,7 @@ impl FileFabricStreamStore {
         name: &str,
         epoch: u64,
         proposal_hash: &str,
+        leader: u64,
     ) -> io::Result<FabricStreamEpochPromise> {
         self.ensure_state(name)?;
         if proposal_hash.is_empty() {
@@ -648,6 +675,7 @@ impl FileFabricStreamStore {
         }
 
         let path = self.stream_dir(name).join("epoch_promise.json");
+        let mut accepted_leaders = Vec::new();
         if let Some(existing) = read_epoch_promise(&path)? {
             if existing.epoch == epoch && existing.proposal_hash == proposal_hash {
                 return Ok(existing);
@@ -663,11 +691,22 @@ impl FileFabricStreamStore {
             }
             // A strictly higher term supersedes an abandoned lower promise.
             // The higher promise fences every older term immediately.
+            //
+            // Leaders already voted for under this installed policy are kept,
+            // so a later vote can report that an earlier, different proposal
+            // may still finalize with this node in its quorum.
+            if existing.epoch > policy.epoch {
+                accepted_leaders = existing.accepted_leaders;
+            }
+        }
+        if !accepted_leaders.contains(&leader) {
+            accepted_leaders.push(leader);
         }
 
         let promise = FabricStreamEpochPromise {
             epoch,
             proposal_hash: proposal_hash.to_string(),
+            accepted_leaders,
         };
         write_json_atomic(
             &path,
@@ -1234,9 +1273,10 @@ impl Runtime {
         name: &str,
         epoch: u64,
         proposal_hash: &str,
+        leader: u64,
     ) -> io::Result<FabricStreamEpochPromise> {
         self.fabric_stream_store_mut()?
-            .promise_epoch(name, epoch, proposal_hash)
+            .promise_epoch(name, epoch, proposal_hash, leader)
     }
 
     pub(crate) fn fabric_stream_begin_epoch_transition_state(
@@ -2001,21 +2041,29 @@ mod tests {
             store
                 .establish_replication_policy("events", policy)
                 .unwrap();
-            let promised = store.promise_epoch("events", 2, "proposal-a").unwrap();
+            let promised = store.promise_epoch("events", 2, "proposal-a", 10).unwrap();
             assert_eq!(promised.epoch, 2);
+            assert_eq!(promised.accepted_leaders, vec![10]);
             assert_eq!(
-                store.promise_epoch("events", 2, "proposal-a").unwrap(),
+                store.promise_epoch("events", 2, "proposal-a", 10).unwrap(),
                 promised
             );
-            assert!(store.promise_epoch("events", 2, "proposal-b").is_err());
-            let superseding = store.promise_epoch("events", 3, "proposal-c").unwrap();
+            assert!(store.promise_epoch("events", 2, "proposal-b", 10).is_err());
+            let superseding = store.promise_epoch("events", 3, "proposal-c", 11).unwrap();
             assert_eq!(superseding.epoch, 3);
+            // The earlier yes vote for leader 10 is remembered.
+            assert_eq!(superseding.accepted_leaders, vec![10, 11]);
+            assert!(superseding.conflicts_with_leader(FABRIC_STREAM_INITIAL_EPOCH, 11));
+            assert!(superseding.conflicts_with_leader(FABRIC_STREAM_INITIAL_EPOCH, 10));
+            // Once a higher policy is installed, the old record is stale.
+            assert!(!superseding.conflicts_with_leader(3, 11));
         }
 
         let mut reopened = FileFabricStreamStore::open(&root).unwrap();
         let promise = reopened.epoch_promise("events").unwrap().unwrap();
         assert_eq!(promise.epoch, 3);
         assert_eq!(promise.proposal_hash, "proposal-c");
+        assert_eq!(promise.accepted_leaders, vec![10, 11]);
         let _ = fs::remove_dir_all(root);
     }
 

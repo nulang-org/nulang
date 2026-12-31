@@ -23,7 +23,7 @@
 //! term metadata are added, extend this model first; the `unsafe_variant_*`
 //! tests show the checker does find violations when a rule is weakened.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 const NODES: u8 = 3;
 const ALL: u8 = 0b111;
@@ -81,6 +81,9 @@ struct Node {
     /// installed epoch.
     acks: Vec<Mask>,
     transition: Option<Transition>,
+    /// Leaders this node has voted yes for under its current installed
+    /// policy (the proposed fix records these durably).
+    accepted_leaders: Mask,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -106,6 +109,9 @@ enum Msg {
         from: u8,
         yes: bool,
         tail: u8,
+        /// Proposed fix: the voter earlier voted yes for a different leader
+        /// under the same installed policy.
+        conflict: bool,
     },
     Repair {
         p: Proposal,
@@ -148,6 +154,10 @@ struct Config {
     vote_yes_when_longer: bool,
     /// Unsafe variant: a durable promise does not fence old-epoch appends.
     promise_does_not_fence: bool,
+    /// Proposed fix: a yes vote only counts toward finalization when the
+    /// voter has not already voted yes for a different leader under the
+    /// same installed policy.
+    reject_conflicting_accepts: bool,
 }
 
 impl Config {
@@ -157,6 +167,14 @@ impl Config {
             max_transitions,
             vote_yes_when_longer: false,
             promise_does_not_fence: false,
+            reject_conflicting_accepts: false,
+        }
+    }
+
+    fn fixed(max_appends: u8, max_transitions: u8) -> Self {
+        Self {
+            reject_conflicting_accepts: true,
+            ..Self::real(max_appends, max_transitions)
         }
     }
 }
@@ -175,6 +193,7 @@ impl State {
             commit: 0,
             acks: Vec::new(),
             transition: None,
+            accepted_leaders: 0,
         };
         Self {
             nodes: vec![node; NODES as usize],
@@ -276,10 +295,13 @@ impl State {
                     let mut s = self.clone();
                     s.transitions += 1;
                     let me = &mut s.nodes[n as usize];
+                    let conflict = me.accepted_leaders & !bit(n) != 0;
                     me.promise = Some(p);
+                    me.accepted_leaders |= bit(n);
+                    let self_yes = !(cfg.reject_conflicting_accepts && conflict);
                     me.transition = Some(Transition {
                         proposal: p,
-                        yes: bit(n),
+                        yes: if self_yes { bit(n) } else { 0 },
                         rejected: BTreeMap::new(),
                         finalized: false,
                     });
@@ -365,6 +387,7 @@ impl State {
         let me = &mut self.nodes[c as usize];
         me.transition.as_mut().unwrap().finalized = true;
         me.installed = p.to;
+        me.accepted_leaders = 0;
         me.commit = me.commit.max(p.tail);
         me.acks = vec![ALL; p.tail as usize];
         let commit = me.commit;
@@ -391,14 +414,18 @@ impl State {
         }
         let tail = node.log.len() as u8;
         let yes = tail == p.tail || (cfg.vote_yes_when_longer && tail > p.tail);
+        let conflict = node.accepted_leaders & !bit(p.to.leader) != 0;
         if yes {
-            self.nodes[v as usize].promise = Some(p);
+            let me = &mut self.nodes[v as usize];
+            me.promise = Some(p);
+            me.accepted_leaders |= bit(p.to.leader);
         }
         Some(Msg::Vote {
             p,
             from: v,
             yes,
             tail,
+            conflict,
         })
     }
 
@@ -451,7 +478,13 @@ impl State {
                 };
                 s.net.insert(vote);
             }
-            Msg::Vote { p, from, yes, tail } => {
+            Msg::Vote {
+                p,
+                from,
+                yes,
+                tail,
+                conflict,
+            } => {
                 let c = p.candidate;
                 let Some(t) = s.nodes[c as usize].transition.as_mut() else {
                     return Ok(None);
@@ -459,7 +492,10 @@ impl State {
                 if t.proposal != p || t.finalized {
                     return Ok(None);
                 }
-                if yes {
+                if yes && cfg.reject_conflicting_accepts && conflict {
+                    // Counts for neither side: the voter may already belong
+                    // to another leader's quorum.
+                } else if yes {
                     t.yes |= bit(from);
                     t.rejected.remove(&from);
                 } else if t.yes & bit(from) == 0 {
@@ -543,6 +579,7 @@ impl State {
                 }
                 let me = &mut s.nodes[to as usize];
                 me.installed = p.to;
+                me.accepted_leaders = 0;
                 me.commit = me.commit.max(p.tail);
                 me.acks.clear();
                 let commit = me.commit;
@@ -553,50 +590,54 @@ impl State {
     }
 }
 
-/// Breadth-first exploration. Returns the number of distinct states, or the
-/// first safety violation with the shortest trace that reaches it.
+/// Exhaustive depth-first exploration that stores only a 64-bit fingerprint
+/// per visited state (as TLC does), so large bounds fit in memory. Returns the
+/// number of distinct states, or the first safety violation with the path
+/// that reached it.
 fn explore(cfg: Config, state_limit: usize) -> Result<usize, String> {
+    use std::hash::{Hash, Hasher};
+    fn fingerprint(state: &State) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        state.hash(&mut hasher);
+        hasher.finish()
+    }
     let initial = State::initial();
-    let mut index: HashMap<State, usize> = HashMap::new();
-    let mut states: Vec<State> = vec![initial.clone()];
-    let mut parent: Vec<usize> = vec![usize::MAX];
-    index.insert(initial, 0);
-    let mut queue = VecDeque::from([0usize]);
-    while let Some(at) = queue.pop_front() {
-        let next = match states[at].successors(&cfg) {
-            Ok(next) => next,
-            Err(error) => return Err(format!("{error}\n{}", trace(&states, &parent, at))),
+    let mut seen: HashSet<u64> = HashSet::new();
+    seen.insert(fingerprint(&initial));
+    // Each frame holds a state and its not-yet-explored successors.
+    let mut stack: Vec<(State, Vec<State>)> = Vec::new();
+    let first = initial
+        .successors(&cfg)
+        .map_err(|e| format!("{e}\n{}", trace(std::slice::from_ref(&initial))))?;
+    stack.push((initial, first));
+    while let Some((_, pending)) = stack.last_mut() {
+        let Some(next) = pending.pop() else {
+            stack.pop();
+            continue;
         };
-        for succ in next {
-            if index.contains_key(&succ) {
-                continue;
+        if !seen.insert(fingerprint(&next)) {
+            continue;
+        }
+        assert!(
+            seen.len() <= state_limit,
+            "state space exceeded {state_limit}; shrink the bounds"
+        );
+        match next.successors(&cfg) {
+            Ok(succ) => stack.push((next, succ)),
+            Err(error) => {
+                let mut path: Vec<State> = stack.iter().map(|(s, _)| s.clone()).collect();
+                path.push(next);
+                return Err(format!("{error}\n{}", trace(&path)));
             }
-            let id = states.len();
-            index.insert(succ.clone(), id);
-            states.push(succ);
-            parent.push(at);
-            assert!(
-                states.len() <= state_limit,
-                "state space exceeded {state_limit}; shrink the bounds"
-            );
-            queue.push_back(id);
         }
     }
-    Ok(states.len())
+    Ok(seen.len())
 }
 
-/// Render the path from the initial state to `at` (the state whose
-/// successor violated safety).
-fn trace(states: &[State], parent: &[usize], mut at: usize) -> String {
-    let mut path = Vec::new();
-    while at != usize::MAX {
-        path.push(at);
-        at = parent[at];
-    }
-    path.reverse();
+/// Render a path of states, oldest first.
+fn trace(path: &[State]) -> String {
     let mut out = String::new();
-    for (step, id) in path.iter().enumerate() {
-        let st = &states[*id];
+    for (step, st) in path.iter().enumerate() {
         out.push_str(&format!("step {step}:\n"));
         for (n, node) in st.nodes.iter().enumerate() {
             out.push_str(&format!(
@@ -616,7 +657,7 @@ fn trace(states: &[State], parent: &[usize], mut at: usize) -> String {
 }
 
 fn assert_safe(cfg: Config) -> usize {
-    let states = explore(cfg, 20_000_000).unwrap_or_else(|e| panic!("safety violation: {e}"));
+    let states = explore(cfg, 500_000_000).unwrap_or_else(|e| panic!("safety violation: {e}"));
     assert!(
         states > 500,
         "model explored suspiciously few states: {states}"
@@ -637,7 +678,8 @@ fn replication_and_one_transition_never_diverge_three_appends() {
     assert_safe(Config::real(3, 1));
 }
 
-/// Two concurrent transitions from one installed policy can both finalize.
+/// Two concurrent transitions from one installed policy can both finalize
+/// under the rules before the fix.
 ///
 /// Counterexample (8 steps, current rules): node 0 proposes epoch 2 to {0};
 /// node 1 votes yes and promises epoch 2; node 1 then proposes epoch 3 to {1}
@@ -648,18 +690,56 @@ fn replication_and_one_transition_never_diverge_three_appends() {
 /// `concurrent_epoch_transitions_from_one_policy_must_not_both_commit` in
 /// `tests/fabric_stream_network.rs`.
 #[test]
-#[ignore = "known Fabric epoch split brain; fix pending"]
+#[ignore = "documents the pre-fix split brain; expected to fail"]
 fn replication_and_two_transitions_never_diverge() {
     assert_safe(Config::real(2, 2));
 }
 
-/// Pins the counterexample so the finding cannot silently disappear from the
-/// model. Delete this test when the protocol is fixed.
+/// Pins the counterexample, so the model keeps showing why the fix exists.
 #[test]
 fn current_rules_reach_the_known_two_transition_split_brain() {
-    let error = explore(Config::real(2, 2), 20_000_000)
+    let error = explore(Config::real(2, 2), 500_000_000)
         .expect_err("the known split brain should be reachable with today's rules");
     assert!(error.contains("divergent commit"), "{error}");
+}
+
+/// Fast check of the fix for the default debug test run.
+#[test]
+fn fixed_rules_with_two_transitions_and_one_append_never_diverge() {
+    assert_safe(Config::fixed(1, 2));
+}
+
+/// The fix closes the split brain at the bound that finds it. About 23
+/// minutes in release: `cargo test --release --test fabric_epoch_model --
+/// --ignored fixed_rules_with_two_transitions_never_diverge`.
+#[test]
+#[ignore = "slow exhaustive bound; run in release"]
+fn fixed_rules_with_two_transitions_never_diverge() {
+    assert_safe(Config::fixed(2, 2));
+}
+
+/// The fix must not make transitions impossible: a second epoch can still be
+/// installed after a first, and a state with commits in both epochs exists.
+#[test]
+fn fixed_rules_still_reach_a_second_installed_epoch() {
+    let cfg = Config::fixed(2, 2);
+    let initial = State::initial();
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::from([initial.clone()]);
+    seen.insert(initial);
+    let mut reached = false;
+    while let Some(state) = queue.pop_front() {
+        if state.nodes.iter().any(|node| node.installed.epoch >= 3) {
+            reached = true;
+            break;
+        }
+        for succ in state.successors(&cfg).expect("fixed rules are safe") {
+            if seen.insert(succ.clone()) {
+                queue.push_back(succ);
+            }
+        }
+    }
+    assert!(reached, "no state installs a second epoch under the fix");
 }
 
 #[test]
@@ -668,7 +748,7 @@ fn unsafe_variant_voting_yes_with_a_longer_tail_is_caught() {
         vote_yes_when_longer: true,
         ..Config::real(2, 1)
     };
-    let error = explore(cfg, 20_000_000).expect_err("weakened vote rule must diverge");
+    let error = explore(cfg, 500_000_000).expect_err("weakened vote rule must diverge");
     assert!(error.contains("divergent commit"), "{error}");
 }
 
@@ -678,7 +758,7 @@ fn unsafe_variant_promises_that_do_not_fence_are_caught() {
         promise_does_not_fence: true,
         ..Config::real(3, 1)
     };
-    let error = explore(cfg, 20_000_000).expect_err("unfenced promises must diverge");
+    let error = explore(cfg, 500_000_000).expect_err("unfenced promises must diverge");
     assert!(
         error.contains("divergent commit") || error.contains("commits through"),
         "{error}"

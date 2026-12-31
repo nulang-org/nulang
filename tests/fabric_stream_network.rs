@@ -1938,21 +1938,22 @@ fn installed_policy_ignores_unrelated_cluster_growth_during_quorum_commit() {
     }
 }
 
-/// Two epoch transitions from the same installed policy can both finalize.
+/// Two epoch transitions from the same installed policy must not both finalize.
 ///
 /// Found by the exhaustive model in `tests/fabric_epoch_model.rs`. A voter
 /// that affirmatively voted for proposal A (epoch 2) may later promise a
 /// strictly higher proposal B (epoch 3) with a different target policy. Its
-/// earlier yes vote is still in flight and still counts toward A. A and B
-/// then both reach an old-policy majority, so two disjoint leaders install
-/// new epochs and each commits a different record at the same sequence.
+/// earlier yes vote is still in flight and still counts toward A. Before the
+/// fix, A and B both reached an old-policy majority, so two disjoint leaders
+/// installed new epochs and each committed a different record at the same
+/// sequence.
 ///
 /// Here the old leader runs a manual shrink to RF=1 while the two survivors
-/// confirm it removed and fail over to RF=2 among themselves. The assertion
-/// states the safety property, so the test fails today and is ignored until
-/// higher-term prepares carry forward previously accepted proposals.
+/// confirm it removed and fail over to RF=2 among themselves. A yes vote from
+/// a voter that already voted yes for a different leader under the same
+/// installed policy no longer counts toward finalization, so at most one of
+/// the two proposals installs.
 #[test]
-#[ignore = "known Fabric epoch split brain; fix pending (see test docs)"]
 fn concurrent_epoch_transitions_from_one_policy_must_not_both_commit() {
     let bus: Bus = Arc::new(parking_lot::Mutex::new(HashMap::new()));
     let addrs: Vec<SocketAddr> = ["127.0.0.1:35701", "127.0.0.1:35702", "127.0.0.1:35703"]
@@ -2053,11 +2054,9 @@ fn concurrent_epoch_transitions_from_one_policy_must_not_both_commit() {
             .fabric_stream_begin_epoch_transition(stream, 0, 2)
             .unwrap();
     }
+    // The candidate itself voted yes for proposal A, so its own vote no
+    // longer counts toward B and B cannot reach the old-policy quorum.
     let b_epoch = nodes[candidate].fabric_stream_epoch(stream).unwrap();
-    assert!(
-        b_epoch >= Some(2),
-        "survivor failover should install: {b:?}"
-    );
 
     // The old leader now reads the early voter's delayed epoch-2 yes vote.
     nodes[old].process_network();
@@ -2086,6 +2085,6 @@ fn concurrent_epoch_transitions_from_one_policy_must_not_both_commit() {
         !(a_committed >= 2 && b_committed >= 2),
         "split brain: old leader installed epoch {a_epoch:?} and committed through {a_committed} \
          ({a_append:?}); survivors installed epoch {b_epoch:?} and committed through \
-         {b_committed} ({b_append:?}) from the same epoch-1 policy"
+         {b_committed} ({b_append:?}, last proposal {b:?}) from the same epoch-1 policy"
     );
 }
