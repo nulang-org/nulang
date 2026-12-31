@@ -849,34 +849,31 @@ impl Runtime {
         spawn::spawn_actor_with_models(self, init, HashMap::new(), false, None)
     }
 
-    /// Spawn an actor co-located on the same shard as `near_actor_id`.
-    ///
-    /// Runtime primitive for locality-aware placement (borrow P5): a child
-    /// that communicates heavily with `near_actor_id` is placed on that
-    /// actor's shard, turning cross-shard traffic into same-shard
-    /// (thread-confined) mailbox traffic. In a single-shard runtime this is
-    /// exactly [`Runtime::spawn_actor`].
-    ///
-    /// Ids are drawn from the global counter until one maps to the target
-    /// shard, so the `actor_id % shard_count` ownership invariant is
-    /// preserved; skipped ids are never assigned. Co-location is a *hint*:
-    /// it changes placement, not correctness.
+    /// Reserve a globally unique id that routes to this runtime's shard.
+    pub(crate) fn fresh_local_actor_id(&self) -> u64 {
+        if self.shard_count == 1 {
+            return fresh_actor_id();
+        }
+
+        let count = u64::from(self.shard_count);
+        let owner = u64::from(self.shard_idx);
+        let routed_id = |next| next + (owner + count - next % count) % count;
+        let previous = ACTOR_ID_COUNTER
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                Some(routed_id(next) + 1)
+            })
+            .expect("actor id reservation always supplies a next value");
+        routed_id(previous)
+    }
+
+    /// Spawn locally, co-locating with the hinted actor if it lives here.
+    /// A hint naming another shard leaves placement on the calling shard.
     pub fn spawn_actor_near(
         &mut self,
-        near_actor_id: u64,
+        _near_actor_id: u64,
         init: Box<dyn FnOnce() -> Vec<(String, Value)>>,
     ) -> u64 {
-        let id = if self.shard_count > 1 {
-            let target_shard = (near_actor_id % self.shard_count as u64) as u16;
-            loop {
-                let candidate = fresh_actor_id();
-                if (candidate % self.shard_count as u64) as u16 == target_shard {
-                    break candidate;
-                }
-            }
-        } else {
-            fresh_actor_id()
-        };
+        let id = self.fresh_local_actor_id();
         spawn::spawn_actor_with_id(self, id, init, HashMap::new(), false, None)
     }
 
@@ -3011,7 +3008,7 @@ impl Runtime {
                 return id;
             }
         }
-        let id = fresh_actor_id();
+        let id = self.fresh_local_actor_id();
         let mut actor = Actor::new(id, "__dlq", 0);
         actor.set_state_field("count", Value::int(0));
         self.actors.insert(id, actor);
@@ -7045,7 +7042,7 @@ impl Runtime {
     // -- Supervisor Management --
 
     pub fn create_supervisor(&mut self, name: &str, strategy: RestartStrategy) -> u64 {
-        let id = fresh_actor_id();
+        let id = self.fresh_local_actor_id();
         let mut actor = Actor::new(id, name.to_string(), 0);
         actor.state = ActorState::Running;
         self.actors.insert(id, actor);

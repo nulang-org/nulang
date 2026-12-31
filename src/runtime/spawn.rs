@@ -11,7 +11,7 @@ use crate::runtime::actor::{Actor, ActorBackend, BehaviorEntry};
 use crate::runtime::persistence::{ActorSnapshot, PersistedValue, StateModel, WorkflowEvent};
 use crate::runtime::timer_fired_handler;
 use crate::runtime::Runtime;
-use crate::runtime::{bytecode_step_placeholder, fresh_actor_id, map_ast_state_model};
+use crate::runtime::{bytecode_step_placeholder, map_ast_state_model};
 use crate::vm::Value;
 
 /// Core spawn logic shared by infallible compatibility entry points.
@@ -62,9 +62,10 @@ fn try_spawn_actor_with_models_for_schema(
     initial_authority: Option<&AuthorityManifest>,
     expected_schema: Option<(&crate::bytecode::CodeModule, &str)>,
 ) -> std::io::Result<u64> {
+    let id = rt.fresh_local_actor_id();
     try_spawn_actor_with_id(
         rt,
-        fresh_actor_id(),
+        id,
         init,
         state_models,
         persistent,

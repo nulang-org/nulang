@@ -1944,6 +1944,49 @@ fn test_spawn_actor_near_colocates_on_shard() {
     }
 }
 
+#[test]
+fn test_sharded_spawn_delivers_work_to_all_sixteen_scheduler_threads() {
+    fn work(actor: &mut Actor, args: &[Value]) {
+        actor.set_state_field("result", args[0]);
+    }
+
+    let mut shards = Runtime::new_sharded(16);
+    let actors: Vec<_> = shards
+        .iter_mut()
+        .map(|shard| {
+            let actor_id = shard.spawn_actor(Box::new(Vec::new));
+            let second_id = shard.spawn_actor(Box::new(Vec::new));
+            for id in [actor_id, second_id] {
+                assert_eq!(id % u64::from(shard.shard_count), u64::from(shard.shard_idx));
+            }
+            shard
+                .actors
+                .get_mut(&actor_id)
+                .unwrap()
+                .register_behavior("work", work);
+            actor_id
+        })
+        .collect();
+
+    for (index, &actor_id) in actors.iter().enumerate() {
+        shards[0].send_message_by_id(actor_id, 0, &[Value::int(index as i64)]);
+    }
+
+    std::thread::scope(|scope| {
+        for (index, (mut shard, actor_id)) in shards.into_iter().zip(actors).enumerate() {
+            scope.spawn(move || {
+                shard.run_scheduler();
+                assert_eq!(
+                    shard.actors[&actor_id]
+                        .get_state_field("result")
+                        .and_then(|value| value.as_int()),
+                    Some(index as i64)
+                );
+            });
+        }
+    });
+}
+
 // ========================================================================
 // v0.7 Persistence Tests
 // ========================================================================

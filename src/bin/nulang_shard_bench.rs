@@ -96,18 +96,14 @@ fn measurement_order(shard_counts: &[usize], iteration: u32) -> Vec<usize> {
     order
 }
 
-fn spawn_counter_for_shard(runtime: &mut Runtime, shard_index: usize, shard_count: usize) -> u64 {
-    loop {
-        let actor_id = runtime.spawn_actor(Box::new(|| vec![("count".to_string(), Value::int(0))]));
-        if actor_id % shard_count as u64 == shard_index as u64 {
-            runtime
-                .actors
-                .get_mut(&actor_id)
-                .expect("new benchmark actor must exist")
-                .register_behavior("inc", increment);
-            return actor_id;
-        }
-    }
+fn spawn_counter_for_shard(runtime: &mut Runtime) -> u64 {
+    let actor_id = runtime.spawn_actor(Box::new(|| vec![("count".to_string(), Value::int(0))]));
+    runtime
+        .actors
+        .get_mut(&actor_id)
+        .expect("new benchmark actor must exist")
+        .register_behavior("inc", increment);
+    actor_id
 }
 
 fn run_independent(shard_count: usize, total_messages: usize) -> Measurement {
@@ -119,7 +115,7 @@ fn run_independent(shard_count: usize, total_messages: usize) -> Measurement {
     let mut expected_per_shard = Vec::with_capacity(shard_count);
 
     for (index, runtime) in runtimes.iter_mut().enumerate() {
-        let actor_id = spawn_counter_for_shard(runtime, index, shard_count);
+        let actor_id = spawn_counter_for_shard(runtime);
         actor_ids.push(actor_id);
 
         // Clear any spawn-time ready state before preloading benchmark work.

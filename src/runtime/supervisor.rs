@@ -321,7 +321,7 @@ impl Supervisor {
                 return None;
             }
         };
-        let new_id = fresh_actor_id();
+        let new_id = runtime.fresh_local_actor_id();
         let child_name = format!("{}_child_{}", self.name, spec.id);
         let mut new_actor = Actor::new(new_id, child_name, 0);
 
