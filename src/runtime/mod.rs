@@ -67,6 +67,8 @@ pub mod crdt_reg;
 mod distribution;
 mod exit;
 mod http_server;
+#[cfg(feature = "sqlite")]
+mod libsql_tls;
 #[cfg(feature = "ai-runtime")]
 mod llm;
 mod metrics;
@@ -76,6 +78,8 @@ mod registry;
 pub mod resp;
 pub mod resp_cache;
 mod spawn;
+#[cfg(feature = "sqlite")]
+mod sql_conn;
 #[cfg(feature = "native-codegen")]
 pub(crate) use spawn::spawn_from_module_with_authority;
 mod timer;
