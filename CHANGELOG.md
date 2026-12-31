@@ -1,4 +1,8 @@
 # Nulang Changelog
+### Fabric epoch transition model check and known split brain — 2026-12-31
+- **Add an exhaustive explicit-state model of Fabric Streams replication and epoch transitions** (`tests/fabric_epoch_model.rs`): application-ACK quorum commit, durable policies and promises, exact-tail votes, push repair, pull reconciliation, finalization and epoch commit, under an adversarial network that delays, reorders and duplicates messages. With one transition no reachable state commits divergent history; weakened vote or fencing rules are caught.
+- **Known issue (Experimental): two concurrent transitions from the same installed policy can both finalize.** A yes vote for a lower term stays valid after the voter promises a higher term with a different target policy. The model's counterexample is reproduced on the real runtime by an ignored regression test in `tests/fabric_stream_network.rs`, and `docs/FABRIC_STREAMS.md` describes it. No protocol change is made here.
+
 ### Per-priority scheduler runnable backlog diagnostics — 2026-11-20
 - **Expose approximate queued High, Normal, and Low runnable task counts** in the existing scheduler metrics snapshot, including global injector and worker-local queues, without adding counters to scheduling hot paths.
 - **Regression tests cover mixed priority queues, dequeues, and metrics-counter reset.** Queue depths are sampled non-atomically for diagnostics only; they are not admission, fairness, or backpressure guarantees.

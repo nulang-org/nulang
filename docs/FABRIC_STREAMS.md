@@ -723,6 +723,28 @@ the exact-tail requirement and avoid repeatedly shrinking replication factor
 without explicit policy.
 
 
+### Known issue: concurrent transitions can both finalize
+
+An exhaustive model of this protocol (`tests/fabric_epoch_model.rs`) found a
+split brain, reproduced against the real runtime by
+`concurrent_epoch_transitions_from_one_policy_must_not_both_commit` in
+`tests/fabric_stream_network.rs` (ignored until fixed).
+
+A voter that affirmatively votes for proposal A at epoch `N+1` may later
+promise a strictly higher proposal B at epoch `N+2` with a different target
+policy. Its earlier yes vote can still arrive at A's candidate and count
+toward A's old-policy majority. When the two target policies have disjoint
+leaders, both candidates finalize from the same installed policy and each
+commits a different record at the same sequence. The reproduction uses a
+manual shrink to RF=1 on the old leader that races survivor failover after the
+old leader is confirmed removed.
+
+The higher-term prepare carries no information about earlier accepted
+proposals, so the higher-term candidate cannot know A might finalize. A fix
+needs a Paxos-style rule: votes report the voter's highest accepted proposal,
+and a higher-term candidate must not finalize a conflicting target policy when
+an earlier proposal could already have reached an old-policy majority.
+
 ## Proposal-scoped repair for lagging epoch voters
 
 A proposed new-policy replica may be behind the prospective leader even though
