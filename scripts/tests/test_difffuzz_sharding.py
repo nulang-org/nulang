@@ -40,6 +40,12 @@ done
 printf '%s,%s,%s\\n' "$base" "$seeds" "${time:-}" >> "$DIFF_FUZZ_TRACE"
 if [[ "${FAIL_AT_BASE:-}" == "$base" ]]; then exit 1; fi
 if [[ -n "${FUZZ_SLEEP:-}" ]]; then sleep "$FUZZ_SLEEP"; fi
+if [[ "${FUZZ_OMIT_SUMMARY:-}" != 1 ]]; then
+  printf 'campaign: %s programs generated in 0.1s\\n' "${FUZZ_GENERATED:-$seeds}"
+  if [[ "${FUZZ_DUPLICATE_SUMMARY:-}" == 1 ]]; then
+    printf 'campaign: %s programs generated in 0.1s\\n' "$seeds"
+  fi
+fi
 """)
         fuzzer.chmod(0o755)
 
@@ -79,6 +85,28 @@ if [[ -n "${FUZZ_SLEEP:-}" ]]; then sleep "$FUZZ_SLEEP"; fi
         self.assertEqual(result.returncode, 2)
         self.assertEqual(self.invocations(), [])
 
+    def test_exact_batch_multiple_does_not_schedule_empty_tail(self):
+        result = self.run_fuzz("--seeds", "1600")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.invocations(), ["0,800,", "800,800,"])
+
+    def test_decimal_arguments_with_leading_zeros_are_not_octal(self):
+        result = self.run_fuzz("--seeds", "0009", "--seed-base", "0008", "--batch-size", "0004")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.invocations(), ["8,4,", "12,4,", "16,1,"])
+
+    def test_hex_seed_wraps_inside_batch_boundary(self):
+        result = self.run_fuzz("--seeds", "5", "--seed-base", "0xffffffffffffffff", "--batch-size", "2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.invocations(), ["18446744073709551615,2,", "1,2,", "3,1,"])
+
+    def test_first_batch_failure_never_schedules_second_batch(self):
+        result = self.run_fuzz("--seeds", "801", FAIL_AT_BASE="0")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.invocations(), ["0,800,"])
+        self.assertNotIn("complete;", result.stderr)
+
+
     def test_release_build_invokes_release_binary(self):
         release = self.root / "target" / "release"
         release.mkdir()
@@ -111,6 +139,41 @@ if [[ -n "${FUZZ_SLEEP:-}" ]]; then sleep "$FUZZ_SLEEP"; fi
                 result = self.run_fuzz(*args)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertEqual(self.invocations(), [])
+
+    def test_rejects_zero_seed_and_zero_second_campaigns(self):
+        for args in (("--seeds", "0"), ("--time", "0")):
+            with self.subTest(args=args):
+                result = self.run_fuzz(*args)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(self.invocations(), [])
+
+    def test_refuses_missing_duplicate_or_invalid_campaign_summary(self):
+        for environment in (
+            {"FUZZ_OMIT_SUMMARY": "1"},
+            {"FUZZ_DUPLICATE_SUMMARY": "1"},
+            {"FUZZ_GENERATED": "999"},
+            {"FUZZ_GENERATED": "0"},
+            {"FUZZ_GENERATED": "garbage"},
+        ):
+            with self.subTest(environment=environment):
+                result = self.run_fuzz("--seeds", "4", **environment)
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.invocations(), ["0,4,"])
+                self.trace.unlink()
+
+    def test_unbounded_campaign_rejects_partial_batch(self):
+        result = self.run_fuzz("--seeds", "8", "--batch-size", "5", FUZZ_GENERATED="3")
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.invocations(), ["0,5,"])
+        self.assertIn("3 of 8", result.stderr)
+
+    def test_time_limited_campaign_reports_only_generated_seeds(self):
+        result = self.run_fuzz("--seeds", "8", "--batch-size", "5",
+                               "--time", "30", FUZZ_GENERATED="3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.invocations(), ["0,5,30"])
+        self.assertIn("3 of 8", result.stderr)
+        self.assertNotIn("8 of 8", result.stderr)
 
     def test_single_global_time_limit_applies_across_batched_processes(self):
         result = self.run_fuzz("--seeds", "1800", "--time", "1", FUZZ_SLEEP="1.1")
