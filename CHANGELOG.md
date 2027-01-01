@@ -2004,6 +2004,20 @@ everything before it is implicitly Experimental.
 
 ## Experimental tier
 
+### Canonical formatter and progressive syntax candidate — 2026-12-21
+- Preserve transport and literal ask timeouts, mutable binding syntax, defaults,
+  scope and supported declaration metadata; refuse unsupported source instead
+  of silently discarding it.
+- Distinguish positional spawn parentheses from named-field initializer braces;
+  canonicalize local sends to the `!` form without changing remote delivery.
+- Draft RFC 0032 records the canonical-source policy, current formatter refusal
+  boundaries and later syntax phases under stabilization gate #231.
+- Preserve explicit statement boundaries where newlines are ambiguous and
+  refuse function contracts and historical module-level mutable bindings when
+  they cannot safely round-trip. Parser lowering and the Frozen grammar are unchanged.
+
+
+
 ### ORCA deferred reclamation scan reduction — 2026-09-21
 - **Deferred ORCA reclamation avoids redundant linear scans.** Foreign-ref reclamation no longer searches the deferred list twice, and `process_deferred` skips the self-removal lookup after it already `swap_remove`s the current header. Recursive child cleanup keeps the defensive removal path.
 ### Cloud control-plane placement foundation — 2026-09-24

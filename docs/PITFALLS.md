@@ -1,10 +1,10 @@
 # Common Pitfalls & Idioms
 
-The Nulang syntax is clean and consistent once you know the rules, but
-newcomers reliably trip on the same few things.  Each section below is
-a one-line rule, a ❌ wrong snippet, and a ✅ correct one — all verified
-against `examples/`, `docs/GETTING_STARTED.md`, and the integration-test
-suite.
+Nulang may accept compatibility spellings while syntax evolves, but
+`nulang fmt` defines canonical source spelling for the safely supported
+subset. It refuses files containing comments, interpolated strings, or
+unsupported metadata rather than silently erasing them. The examples below
+illustrate parser syntax, not a promise that every snippet can be formatted.
 
 > **Verified against commit `e0cf432`.**  Several previously-listed
 > pitfalls have been fixed — see *Recently Fixed* at the bottom.
@@ -127,10 +127,11 @@ let r = { p .. x = 10, y = 20 }  // multiple overrides
 
 ---
 
-### 7. `spawn` field overrides use `=`
+### 7. `spawn` named fields use `=`
 
-When spawning an actor, state-field overrides use `FieldName = value`
-(not `:`).  This overrides the default declared in the actor body.
+Positional constructor arguments use parentheses; named state-field overrides
+use braces. Both `FieldName: value` and `FieldName = value` parse; the
+formatter emits the latter.
 
 ```nula
 actor Counter {
@@ -138,19 +139,26 @@ actor Counter {
     behavior add(n: Int) { self.count = self.count + n }
 }
 
-// ❌
+// Accepted compatibility spelling
 let c = spawn Counter { count: 42 }
 
-// ✅
+// Canonical spelling
 let c = spawn Counter { count = 42 }
 ```
 
+Use `spawn Counter()` for an empty positional construction. The formatter
+preserves positional and named-field construction separately;
+`spawn Counter(count = 42)` is not a named initializer.
+
 ---
 
-### 8. Message sends use `!`, not `.`
+### 8. Local message sends canonically use `!`, not `.`
 
-Sending a message to an actor requires the `!` operator.
-The dotted form (`actor.field`) is field *access*, not a send.
+Sending a local asynchronous message canonically uses the `!` operator.
+The dotted form (`actor.field`) is field *access*, not a send. The parser
+also accepts `send actor behavior(...)` for compatibility; the formatter
+rewrites local sends to `!`. Explicit `send remote ...` remains keyword
+syntax because the transport choice changes semantics.
 
 ```nula
 // ❌
@@ -380,6 +388,7 @@ let pos = filter(fn(r) { r.x > 0 }, [{x: 1}, {x: -1}, {x: 2}])  // [{x:1}, {x:2}
 | While loop | `while i < n { i = i + 1 }` |
 | Array literal | `[1, 2, 3]` — `.len()`, `[i]`, `.push(v)` |
 | Tuple | `(1, "hello")` — field access: `t.0`, `t.1`, `t.0.1` |
+| String interpolation | `f"hello {name}"` |
 
 ---
 
