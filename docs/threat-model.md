@@ -31,7 +31,7 @@
 
 | ID | Threat | Mitigation | Status |
 |---|---|---|---|
-| D1 | **Node impersonation** — attacker spoofs another node's ID in the NUL0 handshake | `TlsConfig::MutualTls` enforces client certs. Node IDs are validated against the TLS identity. | Partial: TLS config exists but is not CLI-wired yet. |
+| D1 | **Node impersonation** — attacker spoofs another node's ID in the NUL0 handshake | `TlsConfig::MutualTls` requires certificates from the cluster CA. A node's ID is a hash of its certificate, and both sides refuse a peer whose certificate does not match the ID it claims. Packets that name another node as their sender are dropped. | Implemented for mutual TLS (`nulang node --tls-cert --tls-key --tls-ca`). Plaintext clusters are not authenticated. |
 | D2 | **Wire-protocol tampering** — attacker modifies length-prefixed frames in transit | TLS encrypts the TCP stream. Big-endian frame encoding is deterministic, so truncation is detectable. | Partial: TLS available but not default. |
 | D3 | **Split-brain** — network partition causes two clusters to diverge | `StaticQuorumResolver` (configurable via `set_cluster_config`) requires a quorum to accept membership changes. | Available: operator must configure expected node count. |
 | D4 | **CRDT delta flooding** — malicious node sends oversized delta-sync packets | `sync_crdts_delta` limits delta batches to changed entries only. Full sync is rate-limited by `CRDT_FULL_SYNC_INTERVAL` (16 rounds). | Implemented. |
@@ -107,6 +107,7 @@ An attacker uploads a `.wasm` module to a Nulang service that runs user code.
 ## 4. Security Checklist for Operators
 
 - [ ] Enable `TlsConfig::MutualTls` for all production clusters (not default yet).
+- [ ] Give every node its own certificate, issued by a CA used only for the cluster. Include `localhost` as a DNS name: `nulang node` checks peers against that name. A renewed certificate gives the node a new ID, so update any `--seed <NODE_ID>@<ADDR>` that names it.
 - [ ] Configure `StaticQuorumResolver` with `expected_nodes > 1` to prevent split-brain.
 - [ ] Use `--ffi-sandbox --ffi-allow /path/to/lib.so` in production. Never use `--ffi-sandbox` with an empty allowlist (it will deny all FFI).
 - [ ] Monitor `Mailbox` depths and actor reduction counts for DoS.
