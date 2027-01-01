@@ -219,7 +219,7 @@ fn is_wildcard_pattern(pattern: &str) -> bool {
 
 /// Wildcard patterns keyed by token. Nodes live in one arena, so neither
 /// matching nor dropping recurses however long a remote pattern is.
-struct PatternTrie {
+pub(super) struct PatternTrie {
     nodes: Vec<TrieNode>,
 }
 
@@ -242,7 +242,7 @@ impl Default for PatternTrie {
 }
 
 impl PatternTrie {
-    fn insert(&mut self, pattern: &str, position: usize) {
+    pub(super) fn insert(&mut self, pattern: &str, position: usize) {
         let mut node = 0;
         for token in pattern.split('.') {
             if token == ">" {
@@ -280,7 +280,7 @@ impl PatternTrie {
     }
 
     /// Positions of every pattern matching `topic`, in ascending order.
-    fn matches(&self, topic: &str) -> Vec<usize> {
+    pub(super) fn matches(&self, topic: &str) -> Vec<usize> {
         let mut found = Vec::new();
         if self.nodes.len() == 1 && self.nodes[0].tail.is_empty() {
             return found;
@@ -572,7 +572,7 @@ impl FabricRegistry {
 ///
 /// Topics are dot-separated and cannot contain wildcards. Empty segments are
 /// rejected so `orders..created` cannot silently alias another subject.
-fn validate_topic(topic: &str) -> Result<(), String> {
+pub(super) fn validate_topic(topic: &str) -> Result<(), String> {
     if topic.is_empty() {
         return Err("Fabric topic cannot be empty".to_string());
     }
@@ -594,7 +594,7 @@ fn validate_topic(topic: &str) -> Result<(), String> {
 /// `*` matches exactly one token. `>` matches one-or-more remaining tokens
 /// and must be the final token. Wildcard characters must occupy an entire
 /// token, preventing ambiguous spellings such as `orders.foo*`.
-fn validate_pattern(pattern: &str) -> Result<(), String> {
+pub(super) fn validate_pattern(pattern: &str) -> Result<(), String> {
     if pattern.is_empty() {
         return Err("Fabric subscription pattern cannot be empty".to_string());
     }
@@ -664,6 +664,7 @@ pub struct DistributedContext {
     /// Optional durable local stream store. Stream replication is layered on
     /// top later; this first slice owns the append log and replay cursors.
     pub(crate) fabric_streams: Option<FileFabricStreamStore>,
+    pub(super) fabric_gateway: Option<super::fabric_gateway::FabricGateway>,
     /// Leader-local pending quorum tickets for durable Fabric stream appends.
     /// The durable committed boundary itself lives in the stream store.
     pub(crate) fabric_stream_replication: FabricStreamReplicationState,
