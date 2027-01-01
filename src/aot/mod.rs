@@ -125,6 +125,7 @@ impl AotModule {
         let mut unboxed_ids: Vec<Option<cranelift_module::FuncId>> =
             vec![None; mir_module.functions.len()];
 
+        let unboxed_ok = codegen::unboxed_eligibility(&mir_module.functions);
         for (idx, func) in mir_module.functions.iter().enumerate() {
             let func_name = format!("nulang_fn_{}", idx);
             let mut sig = jit_module.make_signature();
@@ -143,7 +144,7 @@ impl AotModule {
                 })?;
             func_ids.push(fid);
             // If the function is all-Int, also declare an unboxed variant.
-            if codegen::is_all_int(func) {
+            if unboxed_ok[idx] {
                 let ub_name = format!("nulang_fn_{}_unboxed", idx);
                 let mut ub_sig = jit_module.make_signature();
                 for _ in &func.params {
@@ -165,6 +166,13 @@ impl AotModule {
 
         // Pass 2: compile each function body (boxed + optionally unboxed).
         let mut entry_idx: Option<usize> = None;
+        // Unboxed bodies call their (all-unboxed) callees' unboxed variants
+        // directly with raw Ints, skipping the boxing wrapper.
+        let unboxed_call_ids: Vec<cranelift_module::FuncId> = func_ids
+            .iter()
+            .zip(unboxed_ids.iter())
+            .map(|(boxed, ub)| ub.unwrap_or(*boxed))
+            .collect();
 
         for (idx, func) in mir_module.functions.iter().enumerate() {
             // For all-Int functions: compile unboxed body first, then
@@ -174,8 +182,8 @@ impl AotModule {
             if let Some(ub_fid) = unboxed_ids[idx] {
                 // Compile unboxed variant (self-recursive calls resolve to ub_fid).
                 let mut ctx2 = codegen::AotContext::new(&mut jit_module, &mut builder_context);
-                ctx2.func_ids = func_ids.clone();
-                ctx2.func_ids[idx] = ub_fid;
+                ctx2.func_ids = unboxed_call_ids.clone();
+                debug_assert_eq!(ctx2.func_ids[idx], ub_fid);
                 ctx2.field_map = field_map.clone();
                 ctx2.constants = constants.clone();
                 ctx2.foreign_functions = mir_module.foreign_functions.clone();
