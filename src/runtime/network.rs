@@ -327,8 +327,8 @@ impl TransportStream {
     /// Return the peer's certificate fingerprint as a `NodeId`, if TLS is
     /// active and the peer presented a certificate.
     ///
-    /// Used to verify that the NUL0 handshake's claimed `node_id` matches
-    /// the cryptographic identity established by the TLS session.
+    /// The TLS handshake runs lazily on first I/O, so this returns `None`
+    /// until bytes have been exchanged.
     fn peer_cert_node_id(&self) -> Option<NodeId> {
         let certs: Option<Vec<rustls::pki_types::CertificateDer>> = match self {
             TransportStream::TlsServer(s) => {
@@ -350,6 +350,26 @@ impl TransportStream {
                 }
             })
             .map(|cert| NodeId::from_cert_der(&cert))
+    }
+
+    /// Check that the peer's certificate proves it is `claimed`.
+    ///
+    /// Call this after the NUL0 handshake, when the certificate is known. A
+    /// TLS peer without one is refused. Plaintext peers cannot prove an
+    /// identity, so for them the claim is all there is.
+    fn verify_peer_identity(&self, claimed: NodeId) -> io::Result<()> {
+        if matches!(self, TransportStream::Raw(_)) {
+            return Ok(());
+        }
+        match self.peer_cert_node_id() {
+            Some(certified) if certified == claimed => Ok(()),
+            certified => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "TLS identity mismatch: peer claims {claimed:?}, certificate proves {certified:?}"
+                ),
+            )),
+        }
     }
 }
 
@@ -2138,6 +2158,11 @@ impl TcpTransport {
     /// 1. **Listener** – accepts incoming TCP connections.
     /// 2. **Sender** – drains the outgoing queue and writes to TCP streams.
     pub fn bind(addr: SocketAddr, tls_config: TlsConfig) -> io::Result<Self> {
+        if !tls_config.is_plaintext() {
+            // Report unusable certificates now, not on every connection.
+            tls_config.server_config()?;
+            tls_config.client_config()?;
+        }
         let listener = TcpListener::bind(addr)?;
         let listen_addr = listener.local_addr()?;
         let node_id = if let Some(cert_der) = tls_config.server_cert_der() {
@@ -2225,75 +2250,15 @@ impl TcpTransport {
             }
         }
 
-        let tcp = TcpStream::connect_timeout(&addr, IO_TIMEOUT)?;
-        tcp.set_read_timeout(Some(IO_TIMEOUT))?;
-        tcp.set_write_timeout(Some(IO_TIMEOUT))?;
-        tcp.set_nodelay(true)?;
-
-        let mut stream = if self.tls_config.is_plaintext() {
-            TransportStream::Raw(tcp)
-        } else {
-            tls_wrap_client(tcp, &self.tls_config)?
-        };
-
-        // When TLS is active, verify the peer's certificate matches the
-        // expected node identity *before* accepting the NUL0 handshake.
-        if !self.tls_config.is_plaintext() {
-            if let Some(cert_id) = stream.peer_cert_node_id() {
-                if cert_id != node_id {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "TLS cert identity mismatch: expected {:?}, cert fingerprint {:?}",
-                            node_id, cert_id
-                        ),
-                    ));
-                }
-            }
-        }
-
-        write_handshake(&mut stream, self.node_id)?;
-        let peer_id = read_handshake(&mut stream)?;
-
-        if peer_id != node_id {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "handshake mismatch: expected {:?}, got {:?}",
-                    node_id, peer_id
-                ),
-            ));
-        }
-
-        let generation = next_connection_generation();
-        let conn = TcpConnection {
+        dial(
+            &self.connections,
+            &self.incoming_tx,
+            &self.shutdown_flag,
+            self.node_id,
             node_id,
-            generation,
             addr,
-            stream,
-            last_activity: Instant::now(),
-        };
-
-        // Short read timeout so the reader periodically releases the Mutex,
-        // giving the sender thread windows to interleave writes.
-        let _ = conn
-            .stream
-            .set_read_timeout(Some(Duration::from_millis(50)));
-
-        let read_stream = conn.stream.try_clone()?;
-        {
-            let mut conns = lock_ignore_poison(&self.connections);
-            conns.insert(node_id, conn);
-        }
-        let in_tx = self.incoming_tx.clone();
-        let conns = Arc::clone(&self.connections);
-        let flag = Arc::clone(&self.shutdown_flag);
-        let _ = thread::Builder::new()
-            .name(format!("nulang-net-reader-out-{}", addr.port()))
-            .spawn(move || {
-                connection_read_loop(read_stream, node_id, generation, in_tx, conns, flag)
-            });
-        Ok(())
+            &self.tls_config,
+        )
     }
 
     /// Send a packet to a remote node.
@@ -2544,18 +2509,9 @@ fn connection_reader(
         Err(_) => return,
     };
 
-    // When TLS is active, verify the peer's certificate fingerprint
-    // matches the node_id claimed in the NUL0 handshake.
-    if !tls_config.is_plaintext() {
-        if let Some(cert_id) = stream.peer_cert_node_id() {
-            if cert_id != peer_id {
-                warn!(
-                    "TLS cert identity mismatch for {}: handshake claims {:?}, cert fingerprint {:?}",
-                    addr, peer_id, cert_id
-                );
-                return;
-            }
-        }
+    if let Err(e) = stream.verify_peer_identity(peer_id) {
+        warn!("nulang-net: refusing connection from {}: {}", addr, e);
+        return;
     }
 
     // Short read timeout so the reader periodically releases the Mutex,
@@ -2834,7 +2790,7 @@ fn sender_thread(
 
         // Establish connection if missing.
         if needs_connect {
-            if let Err(e) = connect_in_sender(
+            if let Err(e) = dial(
                 &connections,
                 &incoming_tx,
                 &shutdown_flag,
@@ -2892,15 +2848,17 @@ fn sender_thread(
     }
 }
 
-/// Establish a TCP connection from inside the sender thread.
+/// Connect to `node_id` at `addr` and register the connection.
 ///
-/// This is a best-effort connect that performs the 8-byte handshake.
+/// The connection is registered only if the peer completes the NUL0 handshake
+/// as `node_id` and, under TLS, its certificate proves that identity.
+///
 /// A reader thread is spawned on a cloned handle so the link is fully
 /// duplex: without it, a node that only ever dials out (e.g. a cluster
 /// joiner) could never receive packets over the connection it
 /// established, and heartbeat replies from its seed would be lost.
 #[cfg(feature = "tcp")]
-fn connect_in_sender(
+fn dial(
     connections: &Arc<Mutex<HashMap<NodeId, TcpConnection>>>,
     incoming_tx: &mpsc::SyncSender<IncomingPacket>,
     shutdown_flag: &Arc<AtomicBool>,
@@ -2920,28 +2878,19 @@ fn connect_in_sender(
         tls_wrap_client(tcp, tls_config)?
     };
 
-    // When TLS is active, verify the peer's certificate matches the
-    // expected node identity.
-    if !tls_config.is_plaintext() {
-        if let Some(cert_id) = stream.peer_cert_node_id() {
-            if cert_id != node_id {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "TLS cert identity mismatch in sender connect",
-                ));
-            }
-        }
-    }
-
     write_handshake(&mut stream, local_node_id)?;
     let peer_id = read_handshake(&mut stream)?;
-
     if peer_id != node_id {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "node id handshake mismatch in sender connect",
+            format!("handshake mismatch: expected {node_id:?}, got {peer_id:?}"),
         ));
     }
+    stream.verify_peer_identity(peer_id)?;
+
+    // Short read timeout so the reader periodically releases the Mutex,
+    // giving the sender thread windows to interleave writes.
+    stream.set_read_timeout(Some(Duration::from_millis(50)))?;
 
     let read_stream = stream.try_clone()?;
     let generation = next_connection_generation();
@@ -2978,6 +2927,120 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
     #[cfg(feature = "tcp")]
     use std::thread::sleep;
+
+    /// mTLS configs for two nodes whose certificates share a CA.
+    #[cfg(feature = "tcp")]
+    fn two_mtls_configs() -> (TlsConfig, TlsConfig) {
+        use crate::runtime::tests::{generate_test_ca, generate_test_leaf};
+        let (ca, ca_key) = generate_test_ca();
+        let config = |name: &str| {
+            let (cert, key) = generate_test_leaf(name, &ca_key, &ca);
+            TlsConfig::MutualTls {
+                ca_cert_pem: ca.clone(),
+                server_cert_pem: cert,
+                server_key_pem: key,
+                server_name: None,
+            }
+        };
+        (config("node-a"), config("node-b"))
+    }
+
+    /// Accept one mTLS connection and claim `forged` in the NUL0 handshake,
+    /// holding the connection open until the peer closes it.
+    #[cfg(feature = "tcp")]
+    fn forging_listener(tls: TlsConfig, forged: NodeId) -> (SocketAddr, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut stream = tls_wrap_server(tcp, &tls).unwrap();
+            read_handshake(&mut stream).unwrap();
+            write_handshake(&mut stream, forged).unwrap();
+            let _ = stream.read(&mut [0u8; 1]);
+        });
+        (addr, handle)
+    }
+
+    #[cfg(feature = "tcp")]
+    const FORGED_ID: NodeId = NodeId(0xF0F0_F0F0);
+
+    #[cfg(feature = "tcp")]
+    #[test]
+    fn test_mtls_connect_refuses_peer_claiming_another_node_id() {
+        let (local, attacker) = two_mtls_configs();
+        let mut transport = TcpTransport::bind((Ipv4Addr::LOCALHOST, 0).into(), local).unwrap();
+        let (addr, peer) = forging_listener(attacker, FORGED_ID);
+
+        let error = transport
+            .connect(FORGED_ID, addr)
+            .expect_err("a certificate for another node must not prove this id");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        assert_eq!(transport.connection_count(), 0);
+        peer.join().unwrap();
+        transport.shutdown();
+    }
+
+    #[cfg(feature = "tcp")]
+    #[test]
+    fn test_mtls_sender_thread_refuses_peer_claiming_another_node_id() {
+        let (local, attacker) = two_mtls_configs();
+        let mut transport = TcpTransport::bind((Ipv4Addr::LOCALHOST, 0).into(), local).unwrap();
+        let (addr, peer) = forging_listener(attacker, FORGED_ID);
+
+        transport.send(FORGED_ID, addr, Packet::Ack { packet_seq: 1 });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut failures = Vec::new();
+        while failures.is_empty() && Instant::now() < deadline {
+            failures = transport.drain_send_failures();
+            sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            failures.len(),
+            1,
+            "the send must fail, not reach the forger"
+        );
+        assert_eq!(failures[0].to_node, FORGED_ID);
+        assert_eq!(transport.connection_count(), 0);
+        peer.join().unwrap();
+        transport.shutdown();
+    }
+
+    #[cfg(feature = "tcp")]
+    #[test]
+    fn test_mtls_listener_refuses_peer_claiming_another_node_id() {
+        let (local, attacker) = two_mtls_configs();
+        let mut transport = TcpTransport::bind((Ipv4Addr::LOCALHOST, 0).into(), local).unwrap();
+        let tcp = TcpStream::connect(transport.listen_addr()).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut stream = tls_wrap_client(tcp, &attacker).unwrap();
+        write_handshake(&mut stream, FORGED_ID).unwrap();
+        // The listener may answer before it checks the claim; either way it
+        // must then hang up instead of holding the connection open.
+        let _ = read_handshake(&mut stream);
+        let hung_up = match stream.read(&mut [0u8; 1]) {
+            Ok(n) => n == 0,
+            Err(e) => !matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+        };
+        assert!(hung_up, "the listener must close a forged connection");
+        assert_eq!(transport.connection_count(), 0);
+        transport.shutdown();
+    }
+
+    #[cfg(feature = "tcp")]
+    #[test]
+    fn test_bind_rejects_unusable_tls_material() {
+        let tls = TlsConfig::MutualTls {
+            ca_cert_pem: Vec::new(),
+            server_cert_pem: Vec::new(),
+            server_key_pem: Vec::new(),
+            server_name: None,
+        };
+        assert!(TcpTransport::bind((Ipv4Addr::LOCALHOST, 0).into(), tls).is_err());
+    }
 
     // Regress a real TCP failure mode: a short socket read timeout can
     // interrupt a frame *after* some bytes were already consumed. Retrying
