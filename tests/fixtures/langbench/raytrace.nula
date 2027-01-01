@@ -1,0 +1,171 @@
+// Same algorithm as hbench 12_raytrace/bench.c: 512x512, 6 spheres plus a
+// checkered plane, hard shadows, up to 4 reflection bounces.
+fn vec(x: Float, y: Float, z: Float) -> { x: Float, y: Float, z: Float } { { x: x, y: y, z: z } }
+fn vadd(a, b) { vec(a.x + b.x, a.y + b.y, a.z + b.z) }
+fn vsub(a, b) { vec(a.x - b.x, a.y - b.y, a.z - b.z) }
+fn vmul(a, s: Float) { vec(a.x * s, a.y * s, a.z * s) }
+fn vdot(a, b) -> Float { a.x * b.x + a.y * b.y + a.z * b.z }
+fn vnorm(a) { vmul(a, 1.0 / perform Float.sqrt(vdot(a, a))) }
+
+fn floor_int(x: Float) -> Int {
+    let t = perform Float.to_int(x)
+    if perform Int.to_float(t) > x then t - 1 else t
+}
+
+fn sphere(c, r: Float, col, refl: Float) { { center: c, radius: r, color: col, refl: refl } }
+
+fn scene() {
+    [
+        sphere(vec(0.0, 0.0, -4.5), 1.0, vec(0.90, 0.25, 0.20), 0.35),
+        sphere(vec(-2.1, -0.2, -5.2), 0.8, vec(0.20, 0.85, 0.30), 0.25),
+        sphere(vec(2.0, 0.1, -5.0), 0.9, vec(0.20, 0.45, 0.95), 0.45),
+        sphere(vec(-0.8, 1.2, -6.2), 0.7, vec(0.95, 0.85, 0.20), 0.30),
+        sphere(vec(1.1, -0.4, -3.2), 0.45, vec(0.85, 0.30, 0.90), 0.50),
+        sphere(vec(-1.2, -0.55, -3.4), 0.35, vec(0.25, 0.90, 0.90), 0.40)
+    ]
+}
+
+// Returns the hit record, or one with hit = false.
+fn intersect_scene(sp, ro, rd) {
+    let h = { hit: false, t: 1.0e30, n: vec(0.0, 0.0, 0.0), col: vec(0.0, 0.0, 0.0), refl: 0.0 }
+    var i = 0
+    while i < 6 {
+        let s = sp[i]
+        let oc = vsub(ro, s.center)
+        let b = vdot(oc, rd)
+        let c = vdot(oc, oc) - s.radius * s.radius
+        let disc = b * b - c
+        if disc > 0.0 then {
+            let sq = perform Float.sqrt(disc)
+            var t = 0.0 - b - sq
+            if t < 0.0001 then { t = 0.0 - b + sq } else { unit }
+            if t > 0.0001 && t < h.t then {
+                h.t = t
+                let p = vadd(ro, vmul(rd, t))
+                h.n = vmul(vsub(p, s.center), 1.0 / s.radius)
+                h.col = s.color
+                h.refl = s.refl
+                h.hit = true
+            } else { unit }
+        } else { unit }
+        i = i + 1
+    }
+    if rd.y < -0.000001 || rd.y > 0.000001 then {
+        let t = (-1.0 - ro.y) / rd.y
+        if t > 0.0001 && t < h.t then {
+            h.t = t
+            let p = vadd(ro, vmul(rd, t))
+            let cx = floor_int(p.x * 1.5)
+            let cz = floor_int(p.z * 1.5)
+            let chk = (cx + cz) & 1
+            h.n = vec(0.0, 1.0, 0.0)
+            h.col = if chk == 1 then vec(0.85, 0.85, 0.85) else vec(0.20, 0.22, 0.26)
+            h.refl = 0.20
+            h.hit = true
+        } else { unit }
+    } else { unit }
+    h
+}
+
+fn in_shadow(sp, p, ldir, max_d: Float) -> Bool {
+    var i = 0
+    var hit = false
+    while i < 6 {
+        let s = sp[i]
+        let oc = vsub(p, s.center)
+        let b = vdot(oc, ldir)
+        let c = vdot(oc, oc) - s.radius * s.radius
+        let disc = b * b - c
+        if disc > 0.0 then {
+            let t = 0.0 - b - perform Float.sqrt(disc)
+            if t > 0.0001 && t < max_d then { hit = true; i = 6 } else { unit }
+        } else { unit }
+        i = i + 1
+    }
+    hit
+}
+
+fn trace_ray(sp, ro0, rd0) {
+    let light_pos = vec(4.0, 6.0, -1.0)
+    var ro = ro0
+    var rd = rd0
+    var accum = vec(0.0, 0.0, 0.0)
+    var weight = 1.0
+    var bounce = 0
+    while bounce < 4 {
+        let h = intersect_scene(sp, ro, rd)
+        if h.hit == false then {
+            let sky = 0.5 * (rd.y + 1.0)
+            let bg = vec(0.15 + 0.35 * sky, 0.25 + 0.45 * sky, 0.45 + 0.50 * sky)
+            accum = vadd(accum, vmul(bg, weight))
+            bounce = 4
+        } else {
+            let n = h.n
+            let col = h.col
+            let refl = h.refl
+            let p = vadd(ro, vmul(rd, h.t))
+            let to_l = vsub(light_pos, p)
+            let ldist = perform Float.sqrt(vdot(to_l, to_l))
+            let ldir = vmul(to_l, 1.0 / ldist)
+            var diff = 0.0
+            var spec = 0.0
+            if in_shadow(sp, vadd(p, vmul(n, 0.0001)), ldir, ldist) == false then {
+                let ndl = vdot(n, ldir)
+                if ndl > 0.0 then {
+                    diff = ndl
+                    let hvec = vnorm(vsub(ldir, rd))
+                    let ndh = vdot(n, hvec)
+                    if ndh > 0.0 then {
+                        let p2 = ndh * ndh
+                        let p4 = p2 * p2
+                        let p8 = p4 * p4
+                        let p16 = p8 * p8
+                        spec = p16 * p16 * 0.6
+                    } else { unit }
+                } else { unit }
+            } else { unit }
+            let shade = 0.14 + 0.86 * diff
+            let local_c = vec(col.x * shade + spec, col.y * shade + spec, col.z * shade + spec)
+            accum = vadd(accum, vmul(local_c, weight * (1.0 - refl)))
+            weight = weight * refl
+            if weight < 0.01 then { bounce = 4 } else {
+                let rdn = vdot(rd, n)
+                rd = vnorm(vsub(rd, vmul(n, 2.0 * rdn)))
+                ro = vadd(p, vmul(n, 0.0001))
+                bounce = bounce + 1
+            }
+        }
+    }
+    accum
+}
+
+fn clamp01(x: Float) -> Float { if x > 1.0 then 1.0 else if x < 0.0 then 0.0 else x }
+
+fn run_raytrace(w: Int, hgt: Int) -> Int {
+    let sp = scene()
+    let cam = vec(0.0, 0.35, 1.2)
+    var sum_r = 0.0
+    var sum_g = 0.0
+    var sum_b = 0.0
+    var y = 0
+    while y < hgt {
+        let v = 1.0 - 2.0 * (perform Int.to_float(y) + 0.5) / perform Int.to_float(hgt)
+        var x = 0
+        while x < w {
+            let u = 2.0 * (perform Int.to_float(x) + 0.5) / perform Int.to_float(w) - 1.0
+            let rd = vnorm(vec(u, v, -1.6))
+            let c = trace_ray(sp, cam, rd)
+            sum_r = sum_r + clamp01(c.x)
+            sum_g = sum_g + clamp01(c.y)
+            sum_b = sum_b + clamp01(c.z)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    let qr = perform Float.to_int(sum_r * 100.0 + 0.5)
+    let qg = perform Float.to_int(sum_g * 100.0 + 0.5)
+    let qb = perform Float.to_int(sum_b * 100.0 + 0.5)
+    perform IO.print("RESULT=" + perform Int.to_string(qr) + ":" + perform Int.to_string(qg) + ":" + perform Int.to_string(qb))
+    qr
+}
+run_raytrace(512, 512)

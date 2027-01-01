@@ -1,4 +1,8 @@
 # Nulang Changelog
+### Four more LangBench ports run natively — 2027-01-01
+- **FFT, raytrace, SHA-256 and binary trees** join sieve, nbody and matmul as fixtures in `tests/fixtures/langbench/`, with bytecode-vs-native parity tests at reduced sizes. At full size each prints the exact `RESULT=` line hbench expects, on the VM and with `--backend native`.
+- **Native timings on a 4-vCPU cloud VM against gcc -O3:** sieve 5.3x, FFT 7.8x, binary trees 14.4x, SHA-256 14.7x, nbody 15.9x, matmul 26.6x and raytrace 53x slower than C, about 15x as a geometric mean of the seven. No language change.
+
 ### Type checker no longer overflows the stack on recursive variants — 2027-01-01
 - **A recursive function that passes its own result straight to a constructor of a recursive type now type-checks.** For `type Tree = Leaf | Node((Tree, Tree))`, a function such as `fn mk(d: Int) -> Tree { if d > 0 then Node((mk(d - 1), mk(d - 1))) else Leaf }` crashed `nulang` (and `--check`) with a stack overflow, because unification bound the inner `Tree` variable to an unrolling of itself. Binding through the extra `let` that worked around it is no longer needed.
 - Wrong payloads are still rejected (`Node((1, Leaf))`, a branch returning `Int`). Found while porting LangBench's binary-trees workload.

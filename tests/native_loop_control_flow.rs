@@ -9,6 +9,11 @@
 //! `perform Int.to_string(3)` produced "0", and arithmetic on array
 //! elements was typed Int, so float products were added as integers.
 //!
+//! The LangBench ports in that folder (sieve, nbody, matmul, fft,
+//! raytrace, sha256, binary_trees) run here at reduced sizes; at full size
+//! each prints the exact `RESULT=` line in hbench's
+//! `benchmarks/expected.json`.
+//!
 //! Every case runs on the bytecode VM and on the native backend and requires
 //! the exact same tagged result.
 
@@ -212,6 +217,51 @@ fn langbench_matmul_port_runs_natively() {
         "run_matmul(24)",
     );
     assert_parity_int(&src, 0);
+}
+
+#[test]
+fn langbench_fft_port_runs_natively() {
+    let src = shrink(
+        include_str!("fixtures/langbench/fft.nula"),
+        "run_fft(262144, 12)",
+        "run_fft(256, 2)",
+    );
+    assert_parity(&src);
+}
+
+#[test]
+fn langbench_raytrace_port_runs_natively() {
+    // Records (vectors, hit records) and an array of sphere records.
+    let src = shrink(
+        include_str!("fixtures/langbench/raytrace.nula"),
+        "run_raytrace(512, 512)",
+        "run_raytrace(16, 12)",
+    );
+    assert_parity(&src);
+}
+
+#[test]
+fn langbench_sha256_port_runs_natively() {
+    // 3 x 1000 bytes exercises the partial-block buffering path too.
+    // Python: hashlib.sha256(chunk * 3) starts 54bebf60.
+    let src = shrink(
+        include_str!("fixtures/langbench/sha256.nula"),
+        "run_sha256(1048576, 128)",
+        "run_sha256(1000, 3)",
+    );
+    assert_parity_int(&src, 0x54be_bf60);
+}
+
+#[test]
+fn langbench_binary_trees_port_runs_natively() {
+    // Recursive variant built from the function's own recursive calls.
+    // Depths 4 and 6: 64 trees of 31 nodes plus 16 trees of 127 nodes.
+    let src = shrink(
+        include_str!("fixtures/langbench/binary_trees.nula"),
+        "run_trees(4, 16)",
+        "run_trees(4, 6)",
+    );
+    assert_parity_int(&src, 64 * 31 + 16 * 127);
 }
 
 // ---------------------------------------------------------------------------
