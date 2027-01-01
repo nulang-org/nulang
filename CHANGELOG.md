@@ -3,13 +3,20 @@
 - **Durable actors can now persist through NuDB with `nudb:<dir>`.** The new experimental `NuDbStore` stores snapshots, journals, workflow events and event-sourced entries in one WAL-backed NuDB tablet; every store write is WAL-appended and fsynced before it becomes visible, and `clear` deletes an actor's records in a single atomic WAL record. This is the first runtime caller of `src/database/`.
 - **NuDB tablets gain an ordered `scan_prefix_latest` read** used for per-actor journal and event reads.
 - **Limits:** atomic durable transitions (`commit_transition`) remain fail-closed `Unsupported` for this backend; the in-memory MVCC tablet retains every version (checkpoints bound WAL size, not memory); one process must own the store directory at a time.
+### Fabric stream fail-closed recovery, limits and trimming — 2026-12-31
+- **Recovery no longer discards acknowledged records.** A log that ends before its committed sequence or a consumer cursor, or that has a damaged record length, now fails with `InvalidData` and is left untouched; previously it was truncated and its sequences reused.
+- **A failed fsync blocks the stream until the store is reopened**, instead of trusting pages the disk may never have received.
+- **Payloads too large to replicate are refused before they are stored.** Previously the leader kept a record that could never reach quorum, blocking every later commit.
+- **Consumers of a replicated stream read and commit only up to the quorum-committed sequence.** This changes behavior for callers that relied on reading the uncommitted tail.
+- **Add `FabricStreamLimits`**: an optional byte quota (`QuotaExceeded`), and a default cap of 1,024 records awaiting quorum (`WouldBlock`). **Add `trim_through` and `remove_consumer`** for standalone streams; replicated streams cannot be trimmed yet. `FabricStreamInfo` gains `stored_bytes` and `first_sequence`.
+- See `docs/FABRIC_STREAMS.md`. This does not qualify Fabric for production.
+
 ### Fabric stream and subject-routing performance and crash safety — 2026-12-25
 - **Add `append_batch` / `fabric_stream_append_batch`** (one `fdatasync` per segment touched; not atomic).
 - **Stream reads seek through a sparse offset index, and publishes look up literal subjects by key** instead of scanning the whole log and every subscription. Queue-group cursors are now bounded at 65,536 topic/group pairs.
 - **Sync the directory after creating a stream or segment, and discard a final segment with a partial header on recovery.** Remove duplicate fsyncs after atomic metadata writes. See `docs/FABRIC_PERFORMANCE.md`.
 - **Cursor commits append to `cursors.log`** (one `fdatasync`, compacted into `cursors.json`), and wildcard subscriptions are matched through a token trie.
 - **Local appends are refused on replicated streams**, and a stream store can be opened by only one writer.
-
 
 ### Dependency audit clean — 2026-12-31
 - **`cargo audit` passes again**, from 45 vulnerabilities to none reported, and `.cargo/audit.toml` shrinks from nine ignored advisories to three. Most came from compatible lockfile updates (`wasmtime`, `tokio`, `serde_json`, `url`, `rustix`, `rustls-webpki`, `curve25519-dalek` and others).
