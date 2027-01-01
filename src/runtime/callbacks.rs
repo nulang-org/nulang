@@ -821,6 +821,9 @@ impl crate::vm::ActorVmCallbacks for RuntimeVmCallbacks {
         constants: &[crate::bytecode::Constant],
         regs: &[crate::vm::Value],
     ) -> Option<crate::vm::Value> {
+        if let Some(result) = crate::float_pair::perform(self, effect_name, op_name, regs) {
+            return Some(result);
+        }
         if effect_name == "Array" && op_name == Some("add_scaled_floats") {
             return Some(crate::float_array::add_scaled(self, regs));
         }
@@ -1748,6 +1751,9 @@ impl crate::vm::ActorVmCallbacks for BytecodeRuntimeCallbacks {
         constants: &[crate::bytecode::Constant],
         regs: &[crate::vm::Value],
     ) -> Option<crate::vm::Value> {
+        if let Some(result) = crate::float_pair::perform(self, effect_name, op_name, regs) {
+            return Some(result);
+        }
         if effect_name == "Array" && op_name == Some("add_scaled_floats") {
             return Some(crate::float_array::add_scaled(self, regs));
         }

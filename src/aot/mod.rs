@@ -16,6 +16,7 @@
 //! a linker — the trampoline calls into the JIT module at startup.
 
 pub mod codegen;
+mod float_pair;
 
 use cranelift::prelude::*;
 use cranelift_frontend::FunctionBuilderContext;
@@ -985,6 +986,9 @@ macro_rules! define_aot_perform {
                 }
             });
             let handled = crate::jit::runtime::try_with_callbacks(|cb| {
+                if let Some(pair) = crate::float_pair::perform(cb, &effect, Some(&op), &regs) {
+                    return Some(pair);
+                }
                 // Numeric formatting owns its result on the active native
                 // heap, including when there is no interpreter VM on a shard.
                 let first = regs.first().copied();

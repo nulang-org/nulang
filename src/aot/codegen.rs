@@ -444,7 +444,7 @@ fn resuming_threading(
 }
 
 /// Collect the MIR locals a statement's RValue reads (as registers).
-fn stmt_rvalue_uses(op: &mir::RValue) -> Vec<mir::LocalId> {
+pub(super) fn stmt_rvalue_uses(op: &mir::RValue) -> Vec<mir::LocalId> {
     let mut out = Vec::new();
     match op {
         mir::RValue::Load(l) => out.push(*l),
@@ -1143,13 +1143,21 @@ pub fn compile_mir_function_body(
     let codegen_ctx: &mut codegen::Context = &mut aot.codegen_ctx;
     let builder_ctx: &mut FunctionBuilderContext = aot.builder_context;
     let local_base = mir::FunctionBuilder::LOCAL_BASE;
-    let type_meta = mir_func.type_metadata.clone();
+    let mut type_meta = mir_func.type_metadata.clone();
     // Static float-typedness, mirroring the bytecode compiler's `float_locals`
     // opcode-selection analysis. The conservative `type_meta` marks nil-capable
     // values Unknown, losing float-typedness (e.g. `1.0/0.0` → nil); AOT float
     // arithmetic must still match the interpreter's statically-float `F*`
     // opcode semantics (nil operand → 0.0), so select helpers from this too.
     let float_typed = crate::mir_codegen::float_locals(mir_func);
+    let vector_locals = if mode == CompileMode::Boxed {
+        super::float_pair::unboxed_locals(mir_func)
+    } else {
+        HashSet::new()
+    };
+    if !vector_locals.is_empty() {
+        super::float_pair::mark_known_masks(mir_func, &mut type_meta);
+    }
     aot.cap_metadata = CapabilityMetadata::from_mir_function(mir_func);
 
     // Analyze block predecessors.
@@ -1764,7 +1772,12 @@ pub fn compile_mir_function_body(
                 if let Some(liveins) = block_liveins.get(&block.id) {
                     let mut params = Vec::new();
                     for &reg in liveins {
-                        builder.append_block_param(blk, types::I64);
+                        let ty = if vector_locals.contains(&reg) {
+                            types::F64X2
+                        } else {
+                            types::I64
+                        };
+                        builder.append_block_param(blk, ty);
                         params.push(reg);
                     }
                     // Merge with handler-effect params (dedup, stable order:
@@ -1857,6 +1870,7 @@ pub fn compile_mir_function_body(
                     stmt,
                     &type_meta,
                     &float_typed,
+                    !vector_locals.is_empty(),
                     &h,
                     &call_targets,
                     &mut closure_targets,
@@ -2190,6 +2204,7 @@ fn compile_stmt(
     stmt: &mir::Stmt,
     type_meta: &TypeMetadata,
     float_typed: &[bool],
+    unboxed_pairs: bool,
     helpers: &HashMap<&str, FuncRef>,
     call_targets: &HashMap<usize, FuncRef>,
     closure_targets: &mut HashMap<u32, usize>,
@@ -2401,6 +2416,20 @@ fn compile_stmt(
                 closure_targets.insert(reg, *func);
                 if !captures.is_empty() {
                     captured_closure_locals.insert(reg);
+                }
+            }
+            if unboxed_pairs {
+                if let Some((operation, [a, b])) = super::float_pair::builtin(op) {
+                    let reg = |id: &mir::LocalId| mir::FunctionBuilder::LOCAL_BASE + id.0;
+                    let a = *local_vals.get(&reg(a)).ok_or_else(|| {
+                        AotCompileError::Internal("uninitialized float pair operand".into())
+                    })?;
+                    let b = *local_vals.get(&reg(b)).ok_or_else(|| {
+                        AotCompileError::Internal("uninitialized float pair operand".into())
+                    })?;
+                    let val = super::float_pair::emit(builder, operation, a, b);
+                    local_vals.insert(reg(dst), val);
+                    return Ok(());
                 }
             }
             let val = compile_rvalue(

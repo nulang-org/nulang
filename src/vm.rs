@@ -1077,6 +1077,9 @@ impl ActorVmCallbacks for StandaloneVmCallbacks {
         constants: &[Constant],
         regs: &[Value],
     ) -> Option<Value> {
+        if let Some(result) = crate::float_pair::perform(self, effect_name, op_name, regs) {
+            return Some(result);
+        }
         if effect_name == "Actor" || effect_name == "Otp" {
             return Some(Value::nil());
         }

@@ -102,6 +102,7 @@ pub mod typechecker;
 pub mod types;
 pub mod value_layout;
 mod float_array;
+mod float_pair;
 pub mod vm;
 #[cfg(feature = "wasm-backend")]
 pub mod wasm_component_runtime;
