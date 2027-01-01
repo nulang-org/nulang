@@ -2,6 +2,10 @@
 ### Loopback-only NATS gateway for Fabric — 2026-12-25
 - **Add `fabric_gateway_start` / `_poll` / `_listen` / `_take` and `fabric_publish_bytes`**: NATS core publish, subscribe, queue groups and request/reply for programs on the same machine. Off until started, loopback addresses only, no authentication. Client messages are not delivered to actors. See `docs/FABRIC_NATS_GATEWAY.md`.
 
+### Type checker no longer overflows the stack on recursive variants — 2027-01-01
+- **A recursive function that passes its own result straight to a constructor of a recursive type now type-checks.** For `type Tree = Leaf | Node((Tree, Tree))`, a function such as `fn mk(d: Int) -> Tree { if d > 0 then Node((mk(d - 1), mk(d - 1))) else Leaf }` crashed `nulang` (and `--check`) with a stack overflow, because unification bound the inner `Tree` variable to an unrolling of itself. Binding through the extra `let` that worked around it is no longer needed.
+- Wrong payloads are still rejected (`Node((1, Leaf))`, a branch returning `Int`), and a value that would have to contain itself, such as `if b then x else Some(x)`, is now an infinite-type error instead of a stack overflow. Found while porting LangBench's binary-trees workload.
+
 ### Node identity bound to the TLS certificate — 2026-12-31
 - **Outbound mutual-TLS connections now verify that the peer's certificate proves the node id it claims.** The check ran before the TLS handshake, when no certificate was available yet, and was silently skipped, so any holder of a certificate from the cluster CA could impersonate another node to a peer that dialed it. A TLS peer whose certificate cannot be checked is now refused.
 - **Packets that name their sender are dropped unless they name the connection's authenticated peer.** This covers heartbeats, goodbyes, actor messages, links, monitors and `Down` notices. Previously one member could revive or remove another, or report its actors dead.
