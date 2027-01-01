@@ -794,8 +794,15 @@ fn compile_terminator_with_params(
                 .get(else_)
                 .ok_or_else(|| AotCompileError::Internal("branch else unknown".into()))?;
 
-            let false_val = builder.ins().iconst(types::I64, TAG_BOOL_I64);
-            let is_true = builder.ins().icmp(IntCC::NotEqual, cond_val, false_val);
+            // A condition produced by `emit_tag_bool` is `select(c, true, false)`:
+            // branch on `c` directly instead of re-comparing the tagged bool.
+            let is_true = match tagged_bool_condition(builder, cond_val) {
+                Some(c) => c,
+                None => {
+                    let false_val = builder.ins().iconst(types::I64, TAG_BOOL_I64);
+                    builder.ins().icmp(IntCC::NotEqual, cond_val, false_val)
+                }
+            };
             let then_args = block_param_args(builder, block_params, then_, local_vals);
             let else_args = block_param_args(builder, block_params, else_, local_vals);
             builder
@@ -894,6 +901,40 @@ fn compile_terminator_with_params(
 
 /// Build the argument list for a jump/branch to `target`: one Value per
 /// block parameter, taken from the current `local_vals`.
+/// If `v` is `select(c, TAG_BOOL|1, TAG_BOOL|0)` (what `emit_tag_bool`
+/// emits), return `c`, the condition it was built from.
+fn tagged_bool_condition(builder: &FunctionBuilder, v: Value) -> Option<Value> {
+    use cranelift::codegen::ir::{InstructionData, Opcode, ValueDef};
+    let dfg = &builder.func.dfg;
+    let ValueDef::Result(inst, 0) = dfg.value_def(v) else {
+        return None;
+    };
+    let InstructionData::Ternary {
+        opcode: Opcode::Select,
+        args,
+    } = dfg.insts[inst]
+    else {
+        return None;
+    };
+    let iconst_of = |x: Value| -> Option<i64> {
+        let ValueDef::Result(i, 0) = dfg.value_def(x) else {
+            return None;
+        };
+        match dfg.insts[i] {
+            InstructionData::UnaryImm {
+                opcode: Opcode::Iconst,
+                imm,
+            } => Some(imm.bits()),
+            _ => None,
+        }
+    };
+    if iconst_of(args[1]) == Some(TAG_BOOL_I64 | 1) && iconst_of(args[2]) == Some(TAG_BOOL_I64) {
+        Some(args[0])
+    } else {
+        None
+    }
+}
+
 fn block_param_args(
     builder: &mut FunctionBuilder,
     block_params: &HashMap<mir::BlockId, Vec<u32>>,

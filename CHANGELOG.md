@@ -21,6 +21,11 @@
 - **Cursor commits append to `cursors.log`** (one `fdatasync`, compacted into `cursors.json`), and wildcard subscriptions are matched through a token trie.
 - **Local appends are refused on replicated streams**, and a stream store can be opened by only one writer.
 
+### Leaner native integer and branch code — 2027-01-01
+- **Sign-extending a tagged Int takes two instructions (`ishl`/`sshr`) instead of five**, in both the JIT and the native backend. Results are identical for every input.
+- **Native `if`/`while` conditions branch on the comparison itself** instead of building a tagged Bool and comparing it again.
+- **About 15% faster on the LangBench ports natively** (sieve, nbody, matmul), measured side by side against the previous build on the same cloud VM.
+
 ### Native backend inlines arithmetic and array access on dynamic values — 2026-12-31
 - **`--backend native` no longer calls a runtime helper for every `+`, `-`, `*`, array load and array store on values of unknown type** (array elements, field loads). Int and finite-float operands, in-bounds loads, and stores that replace a non-pointer with a non-pointer are emitted inline; everything else still goes through the helper, so results are unchanged.
 - **LangBench ports, native, same cloud VM:** nbody 37.6 s to 21.4 s, matmul 2.24 s to about 1.5 s, sieve 1.88 s to about 1.5 s.
