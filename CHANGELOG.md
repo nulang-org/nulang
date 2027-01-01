@@ -1,4 +1,9 @@
 # Nulang Changelog
+### No VM step cap for programs run from the CLI — 2027-01-01
+- **`nulang <file>`, `--eval`, `--bench`, `--watch` and piped stdin no longer stop a program after 10 million VM steps.** Long computations (the LangBench ports, for example) ran out of steps unless `NULANG_STEP_LIMIT` was raised. The REPL, LSP, DAP, fuzzers, tests and embedders that create a `VM` keep the 10M-step safety net.
+- **Add `--step-limit <N|none>`**, which wins over `NULANG_STEP_LIMIT`. Both now accept `0`, `none`, `off` or `unlimited` for no limit, and `_` digit separators.
+- **Breaking for scripts that relied on the cap to stop a runaway loop:** set `NULANG_STEP_LIMIT=10000000` or pass `--step-limit 10000000` to restore it. Embedders can call `VM::set_default_step_limit` / `VM::set_step_limit_override`.
+
 ### Node identity bound to the TLS certificate — 2026-12-31
 - **Outbound mutual-TLS connections now verify that the peer's certificate proves the node id it claims.** The check ran before the TLS handshake, when no certificate was available yet, and was silently skipped, so any holder of a certificate from the cluster CA could impersonate another node to a peer that dialed it. A TLS peer whose certificate cannot be checked is now refused.
 - **Packets that name their sender are dropped unless they name the connection's authenticated peer.** This covers heartbeats, goodbyes, actor messages, links, monitors and `Down` notices. Previously one member could revive or remove another, or report its actors dead.
