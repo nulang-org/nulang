@@ -2443,7 +2443,7 @@ fn stmt_reads(stmt: &mir::Stmt, out: &mut HashSet<mir::LocalId>) {
         Stmt::StateSet { src, .. } => {
             out.insert(*src);
         }
-        Stmt::EnterHandle { .. } | Stmt::PopHandler | Stmt::ParallelMarker { .. } => {}
+        Stmt::EnterHandle { .. } | Stmt::PopHandler => {}
     }
 }
 
