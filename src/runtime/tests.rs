@@ -5542,21 +5542,6 @@ fn cluster_status(rt: &Runtime, node: NodeId) -> Option<NodeStatus> {
 /// but active views fill only through the 5 s repair cycle + reciprocal
 /// heartbeat confirmation.
 #[cfg(feature = "tcp")]
-/// True when every node's membership marks every other node `Healthy`.
-///
-/// Active-view convergence is not enough after a partition heals: a peer
-/// can be back in a node's active view while that node's failure detector
-/// still has it `Failed`, because `Failed -> Healthy` only happens when a
-/// heartbeat *from* that peer arrives. `send_distributed` drops messages to
-/// a non-`Healthy` node, so a cross-boundary send must wait for this too.
-fn all_statuses_healthy(nodes: &[&Runtime], ids: &[NodeId]) -> bool {
-    nodes.iter().all(|rt| {
-        let local = rt.distributed.node_id.unwrap();
-        ids.iter()
-            .all(|id| *id == local || cluster_status(rt, *id) == Some(NodeStatus::Healthy))
-    })
-}
-
 fn active_views_converged(nodes: &[&Runtime], ids: &[NodeId]) -> bool {
     nodes.iter().all(|rt| {
         let c = rt.distributed.cluster.as_ref().unwrap();
@@ -5695,7 +5680,7 @@ fn test_three_node_cluster_split_brain_detects_and_heals() {
         advance_all(&mut [&mut rt_a, &mut rt_b, &mut rt_c], step);
         let views = [&rt_a, &rt_b, &rt_c];
         let ids = [node_a, node_b, node_c];
-        if active_views_converged(&views, &ids) && all_statuses_healthy(&views, &ids) {
+        if healthy_active_views_converged(&views, &ids) {
             healed = true;
             break;
         }
