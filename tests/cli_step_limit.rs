@@ -58,7 +58,11 @@ fn script_runs_past_ten_million_steps_by_default() {
     // fib(31) makes about 2.7 million calls, well over 10M VM steps.
     let p = write_program("default", 31);
     let o = run(&p, None, &[]);
-    assert!(o.status.success(), "stderr: {}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        o.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
     assert!(stdout(&o).contains("fib=1346269"), "stdout: {}", stdout(&o));
 }
 
@@ -74,9 +78,17 @@ fn env_var_still_sets_a_cap() {
 fn flag_sets_a_cap_and_wins_over_env() {
     let p = write_program("flag", 20);
     assert!(hit_limit(&run(&p, None, &["--step-limit", "10000"])));
-    assert!(hit_limit(&run(&p, Some("none"), &["--step-limit", "10_000"])));
+    assert!(hit_limit(&run(
+        &p,
+        Some("none"),
+        &["--step-limit", "10_000"]
+    )));
     let o = run(&p, Some("10000"), &["--step-limit", "none"]);
-    assert!(o.status.success(), "stderr: {}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        o.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
     assert!(stdout(&o).contains("fib=6765"));
 }
 
