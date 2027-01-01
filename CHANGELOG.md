@@ -28,6 +28,8 @@
 **Also**
 - New warning `W0201` for durable actors spawned without a name; `--deny-warnings` makes it an error.
 - SIMD loop promotion is disabled. The vector compiler had no bounds or overflow checks.
+- **Hot loops over untyped string or float values keep their type.** The JIT assumed every `+`, `-` and `*` result was an `Int`, so `"ab" + "c"` doubled in a hot loop printed a number.
+- Tight integer loops are about 20–45% slower in the JIT because of the added checks.
 - The native backend no longer multiplies or adds floats as integers when its type metadata is wrong.
 - Conformance cases each run with their own durable store.
 

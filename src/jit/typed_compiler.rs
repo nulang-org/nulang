@@ -256,24 +256,15 @@ fn apply_type_transfer(instr: &Instruction, module: &CodeModule, state: &mut [Kn
             state.swap(op1, op2);
         }
 
-        // Integer results are unconditional: the interpreter and the JIT
-        // helpers tag any operand payload as an int.
-        OpCode::IAdd
-        | OpCode::ISub
-        | OpCode::IMul
-        | OpCode::Xor
-        | OpCode::Shl
-        | OpCode::Shr
-        | OpCode::BitAnd
-        | OpCode::BitOr => {
+        OpCode::IAdd | OpCode::ISub | OpCode::IMul | OpCode::IDiv | OpCode::IMod => {
+            state[op3] = arithmetic_result(state[op1], state[op2]);
+        }
+        // Bitwise results are always Int: the helpers tag any operand's payload.
+        OpCode::Xor | OpCode::Shl | OpCode::Shr | OpCode::BitAnd | OpCode::BitOr => {
             state[op3] = KnownType::Int;
         }
-        // Division/remainder by zero yields nil in the interpreter.
-        OpCode::IDiv | OpCode::IMod => {
-            state[op3] = KnownType::Unknown;
-        }
         OpCode::INeg => {
-            state[op2] = KnownType::Int;
+            state[op2] = arithmetic_result(state[op1], state[op1]);
         }
         OpCode::IInc | OpCode::IDec => {
             state[op1] = KnownType::Int;
@@ -810,6 +801,18 @@ impl SimpleCfgSsaPlan {
     }
 }
 
+/// Result type of an `I*` arithmetic opcode. The compiler also emits these for
+/// operands it could not type, and then they add floats or join strings, so the
+/// result is an Int only when both operands are. It is never nil: an operation
+/// without a result faults.
+fn arithmetic_result(a: KnownType, b: KnownType) -> KnownType {
+    if a == KnownType::Int && b == KnownType::Int {
+        KnownType::Int
+    } else {
+        KnownType::Unknown
+    }
+}
+
 fn apply_local_type_transfer(instr: &Instruction, state: &mut [KnownType; 256]) {
     let op1 = instr.op1 as usize;
     let op2 = instr.op2 as usize;
@@ -834,16 +837,13 @@ fn apply_local_type_transfer(instr: &Instruction, state: &mut [KnownType; 256]) 
             state[op2] = state[op1];
         }
         OpCode::Swap => state.swap(op1, op2),
-        OpCode::IAdd
-        | OpCode::ISub
-        | OpCode::IMul
-        | OpCode::Xor
-        | OpCode::Shl
-        | OpCode::Shr
-        | OpCode::BitAnd
-        | OpCode::BitOr => state[op3] = KnownType::Int,
-        OpCode::IDiv | OpCode::IMod => state[op3] = KnownType::Unknown,
-        OpCode::INeg => state[op2] = KnownType::Int,
+        OpCode::IAdd | OpCode::ISub | OpCode::IMul | OpCode::IDiv | OpCode::IMod => {
+            state[op3] = arithmetic_result(state[op1], state[op2]);
+        }
+        OpCode::Xor | OpCode::Shl | OpCode::Shr | OpCode::BitAnd | OpCode::BitOr => {
+            state[op3] = KnownType::Int;
+        }
+        OpCode::INeg => state[op2] = arithmetic_result(state[op1], state[op1]),
         OpCode::IInc | OpCode::IDec => state[op1] = KnownType::Int,
         OpCode::FAdd | OpCode::FSub | OpCode::FMul | OpCode::FNeg => {
             state[op3] = KnownType::Float;
@@ -1294,10 +1294,13 @@ fn emit_typed_idivmod(
         TypedIntDivOp::Div => builder.ins().sdiv(a, b),
         TypedIntDivOp::Mod => builder.ins().srem(a, b),
     };
-    let normalized = normalize_unboxed_int(builder, result);
-    let bad = builder.ins().icmp(IntCC::NotEqual, normalized, result);
-    emit_int_fault_if(builder, helpers, bad, helper, &[a, b]);
-    cache.set(dst, normalized);
+    // A remainder is no larger than its operands; only INT48_MIN / -1 overflows.
+    if matches!(op, TypedIntDivOp::Div) {
+        let normalized = normalize_unboxed_int(builder, result);
+        let bad = builder.ins().icmp(IntCC::NotEqual, normalized, result);
+        emit_int_fault_if(builder, helpers, bad, helper, &[a, b]);
+    }
+    cache.set(dst, result);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1989,6 +1992,10 @@ pub fn compile_bytecode_region_typed(
             // -- Integer Arithmetic (typed when both operands known Int) --
             OpCode::IAdd => {
                 let dst = instr.op3 as usize;
+                let result = arithmetic_result(
+                    meta.get_type(instr.op1 as usize),
+                    meta.get_type(instr.op2 as usize),
+                );
                 if meta.both_known(instr.op1 as usize, instr.op2 as usize, KnownType::Int) {
                     emit_typed_ibinop(
                         &mut builder,
@@ -2013,14 +2020,15 @@ pub fn compile_bytecode_region_typed(
                         "nulang_iadd",
                     );
                 }
-                // Both branches produce an Int result. The typed branch leaves
-                // it unboxed in the native cache; the fallback branch flushes
-                // the cache and stores a boxed result directly.
-                meta.set_type(dst, KnownType::Int);
+                meta.set_type(dst, result);
                 float_cache.invalidate(dst);
             }
             OpCode::ISub => {
                 let dst = instr.op3 as usize;
+                let result = arithmetic_result(
+                    meta.get_type(instr.op1 as usize),
+                    meta.get_type(instr.op2 as usize),
+                );
                 if meta.both_known(instr.op1 as usize, instr.op2 as usize, KnownType::Int) {
                     emit_typed_ibinop(
                         &mut builder,
@@ -2045,11 +2053,15 @@ pub fn compile_bytecode_region_typed(
                         "nulang_isub",
                     );
                 }
-                meta.set_type(dst, KnownType::Int);
+                meta.set_type(dst, result);
                 float_cache.invalidate(dst);
             }
             OpCode::IMul => {
                 let dst = instr.op3 as usize;
+                let result = arithmetic_result(
+                    meta.get_type(instr.op1 as usize),
+                    meta.get_type(instr.op2 as usize),
+                );
                 if meta.both_known(instr.op1 as usize, instr.op2 as usize, KnownType::Int) {
                     emit_typed_ibinop(
                         &mut builder,
@@ -2074,11 +2086,15 @@ pub fn compile_bytecode_region_typed(
                         "nulang_imul",
                     );
                 }
-                meta.set_type(dst, KnownType::Int);
+                meta.set_type(dst, result);
                 float_cache.invalidate(dst);
             }
             OpCode::IDiv => {
                 let dst = instr.op3 as usize;
+                let result = arithmetic_result(
+                    meta.get_type(instr.op1 as usize),
+                    meta.get_type(instr.op2 as usize),
+                );
                 if meta.both_known(instr.op1 as usize, instr.op2 as usize, KnownType::Int) {
                     emit_typed_idivmod(
                         &mut builder,
@@ -2103,13 +2119,15 @@ pub fn compile_bytecode_region_typed(
                         "nulang_idiv",
                     );
                 }
-                // The untyped path also divides floats, so the result is not
-                // provably Int.
-                meta.set_type(dst, KnownType::Unknown);
+                meta.set_type(dst, result);
                 float_cache.invalidate(dst);
             }
             OpCode::IMod => {
                 let dst = instr.op3 as usize;
+                let result = arithmetic_result(
+                    meta.get_type(instr.op1 as usize),
+                    meta.get_type(instr.op2 as usize),
+                );
                 if meta.both_known(instr.op1 as usize, instr.op2 as usize, KnownType::Int) {
                     emit_typed_idivmod(
                         &mut builder,
@@ -2134,11 +2152,13 @@ pub fn compile_bytecode_region_typed(
                         "nulang_imod",
                     );
                 }
-                meta.set_type(dst, KnownType::Unknown);
+                meta.set_type(dst, result);
                 float_cache.invalidate(dst);
             }
             OpCode::INeg => {
                 let dst = instr.op2 as usize;
+                let operand = meta.get_type(instr.op1 as usize);
+                let result = arithmetic_result(operand, operand);
                 if meta.is_known(instr.op1 as usize, KnownType::Int) {
                     emit_typed_iunary(
                         &mut builder,
@@ -2161,7 +2181,7 @@ pub fn compile_bytecode_region_typed(
                         "nulang_ineg",
                     );
                 }
-                meta.set_type(dst, KnownType::Int);
+                meta.set_type(dst, result);
                 float_cache.invalidate(dst);
             }
             OpCode::IInc => {
@@ -3947,7 +3967,7 @@ mod typed_tests {
     }
 
     #[test]
-    fn test_simple_loop_ssa_excludes_nullable_division_result() {
+    fn test_simple_loop_ssa_excludes_untyped_arithmetic_result() {
         let instructions = vec![
             Instruction::new3(OpCode::IDiv, 0, 2, 0),
             Instruction::new1(OpCode::IInc, 1),
@@ -3956,7 +3976,7 @@ mod typed_tests {
             Instruction::new0(OpCode::Halt),
         ];
         let mut meta = TypeMetadata::new();
-        for reg in [0usize, 1, 2, 6] {
+        for reg in [0usize, 1, 6] {
             meta.set_type(reg, KnownType::Int);
         }
 
@@ -3965,7 +3985,7 @@ mod typed_tests {
 
         assert!(
             !plan.carried.iter().any(|&(reg, _)| reg == 0),
-            "IDiv can produce nil, so its destination must not be carried as native Int"
+            "r2 is untyped, so r0 / r2 must not be carried as native Int"
         );
     }
 

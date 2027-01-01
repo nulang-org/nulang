@@ -9808,13 +9808,10 @@ match { a: 2, b: 9 } with {
                 Some(-0.32),
                 "wasm neg of computed float must match interpreter"
             );
-            // Int pow overflow wraps (wrapping_mul), not nil.
-            let val = run_source_to_value("1000000000 ** 1000000000").expect("run");
-            assert_eq!(
-                val.as_int(),
-                Some(0),
-                "wasm int pow overflow must wrap, not nil"
-            );
+            let err = run_source_to_value("1000000000 ** 1000000000")
+                .expect_err("int pow overflow faults")
+                .to_string();
+            assert!(err.contains("integer overflow"), "{err}");
         }
 
         #[test]
@@ -10330,14 +10327,15 @@ match { a: 2, b: 9 } with {
 
         #[test]
         fn test_wasm_run_array_oob() {
-            // Out-of-range and negative array indices must yield nil, not
-            // garbage. In-range access still works.
-            let v =
-                run_source_to_value(r#"fn f() -> Int { let a = [1, 2]; a[5] } f()"#).expect("run");
-            assert!(v.is_nil(), "a[5] must be nil, got {:?}", v.as_int());
-            let v =
-                run_source_to_value(r#"fn f() -> Int { let a = [1, 2]; a[-1] } f()"#).expect("run");
-            assert!(v.is_nil(), "a[-1] must be nil");
+            for src in [
+                "fn f() -> Int { let a = [1, 2]; a[5] } f()",
+                "fn f() -> Int { let a = [1, 2]; a[-1] } f()",
+            ] {
+                let err = run_source_to_value(src)
+                    .expect_err("must fault")
+                    .to_string();
+                assert!(err.contains("index out of bounds"), "{err}");
+            }
             let v = run_source_to_value(r#"fn f() -> Int { let a = [1, 2]; a[0] + a[1] } f()"#)
                 .expect("run");
             assert_eq!(v.as_int(), Some(3), "in-range access must still work");

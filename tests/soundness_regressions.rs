@@ -334,6 +334,22 @@ perform IO.print(go([1, 2, 3]))
     assert_prints(&run(src), &[&x.to_string()]);
 }
 
+/// Arithmetic on untyped parameters may mean string or float arithmetic; the JIT
+/// used to assume the results were ints once the loop became hot.
+#[test]
+fn hot_untyped_arithmetic_keeps_its_runtime_type() {
+    for (body, args, expected) in [
+        ("let t = a + b\nr = t + t", r#""ab", "c""#, "abcabc"),
+        ("let t = a * b\nr = t - t * t", "0.5, 3.0", "-0.75"),
+        ("let t = a * b\nr = t - t * t", "2, 3", "-30"),
+    ] {
+        let src = format!(
+            "fn go(a, b) {{\nvar i = 0\nvar r = a\nwhile i < 60000 {{\n{body}\ni = i + 1\n}}\nr\n}}\nperform IO.print(go({args}))"
+        );
+        assert_prints(&run(&src), &[expected]);
+    }
+}
+
 #[test]
 fn unrepresentable_literals_and_conversions_are_not_truncated() {
     assert_rejected(

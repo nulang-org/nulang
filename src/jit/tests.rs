@@ -1431,14 +1431,20 @@ fn test_infer_reg_types_conservative() {
     let mut module = CodeModule::new("typed_conservative");
     module.emit(Instruction::new1(OpCode::Const1, 0)); // 0: r0 = 1
     module.emit(Instruction::new1(OpCode::Const0, 1)); // 1: r1 = 0
-    module.emit(Instruction::new3(OpCode::IDiv, 0, 1, 2)); // 2: r2 = r0 / r1 (nil!)
+    module.emit(Instruction::new3(OpCode::IDiv, 0, 1, 2)); // 2: r2 = r0 / r1
     module.emit(Instruction::new3(OpCode::IAdd, 0, 1, 3)); // 3: r3 = r0 + r1
-    module.emit(Instruction::new0(OpCode::Halt)); // 4
+    module.emit(Instruction::new3(OpCode::IAdd, 0, 9, 4)); // 4: r4 = r0 + <untyped>
+    module.emit(Instruction::new0(OpCode::Halt)); // 5
     module.entry_point = Some(0);
 
-    let meta = infer_reg_types(&module, 4);
+    let meta = infer_reg_types(&module, 5);
     assert_eq!(meta.get_type(0), KnownType::Int);
-    assert_eq!(meta.get_type(2), KnownType::Unknown, "IDiv may produce nil");
+    assert_eq!(meta.get_type(2), KnownType::Int, "IDiv faults, never nil");
+    assert_eq!(
+        meta.get_type(4),
+        KnownType::Unknown,
+        "IAdd on an untyped operand may add floats or join strings"
+    );
     assert_eq!(meta.get_type(3), KnownType::Int);
 
     // An unmodeled opcode (Spawn) clobbers every register fact.
