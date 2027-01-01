@@ -21,6 +21,11 @@
 - **Cursor commits append to `cursors.log`** (one `fdatasync`, compacted into `cursors.json`), and wildcard subscriptions are matched through a token trie.
 - **Local appends are refused on replicated streams**, and a stream store can be opened by only one writer.
 
+### Native array access reads the array header once — 2027-01-01
+- **An array local with a single definition (a parameter, or one `let`) has its heap check and size read once, where it is defined,** instead of on every `xs[i]` load and store. Each access is then one bounds compare; out-of-bounds indexes and non-array values still go through the runtime helper, so results are unchanged.
+- **Arithmetic on elements of a `[Float]` array tries the float path first**, skipping the integer check. Ints and nil still reach the same helper.
+- **LangBench ports, native, side by side on the same cloud VM:** nbody 23.8 s to 19.7 s, matmul 1.61 s to 1.34 s, sieve within noise. No language change.
+
 ### Leaner native integer and branch code — 2027-01-01
 - **Sign-extending a tagged Int takes two instructions (`ishl`/`sshr`) instead of five**, in both the JIT and the native backend. Results are identical for every input.
 - **Native `if`/`while` conditions branch on the comparison itself** instead of building a tagged Bool and comparing it again.

@@ -285,3 +285,90 @@ fn main() -> Int {
 "#;
     assert_parity(src);
 }
+
+// Array locals with a single definition get their header read once, where
+// they are defined; these cover the places that definition can sit.
+
+#[test]
+fn array_param_accessed_in_branching_loop_matches_bytecode() {
+    let src = r#"
+fn fill(xs: [Int], n: Int) -> Int {
+    var i = 0
+    var acc = 0
+    while i < n {
+        if i < 4 then { xs[i] = i * 3 } else { acc = acc + 1 }
+        acc = acc + xs[i % 4]
+        i = i + 1
+    }
+    let over = xs[10]
+    if over == nil then acc else 0 - 1
+}
+fn main() -> Int {
+    fill([0, 0, 0, 0], 9)
+}
+"#;
+    assert_parity(src);
+}
+
+#[test]
+fn array_defined_inside_loop_body_is_reread_each_iteration() {
+    let src = r#"
+fn main() -> Int {
+    let m = [[1, 2, 3], [4, 5], [6]]
+    var i = 0
+    var total = 0
+    while i < 3 {
+        let row = m[i]
+        var j = 0
+        while j < 3 {
+            let v = row[j]
+            if v == nil then { total = total + 100 } else {
+                row[j] = v + 1
+                total = total + row[j]
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    total
+}
+"#;
+    assert_parity(src);
+}
+
+#[test]
+fn array_defined_in_one_branch_is_not_used_from_the_other() {
+    let src = r#"
+fn pick(flag: Int) -> Int {
+    var out = 0
+    if flag > 0 then {
+        let a = [10, 20, 30]
+        out = a[1] + a[2]
+    } else {
+        let b = [7, 8]
+        out = b[0] + b[1]
+    }
+    out
+}
+fn main() -> Int {
+    pick(1) * 1000 + pick(0)
+}
+"#;
+    assert_parity_int(src, 50015);
+}
+
+#[test]
+fn float_hinted_arithmetic_keeps_nil_and_int_semantics() {
+    let src = r#"
+fn main() -> Int {
+    let xs = [1.5, 2.25, 4.0]
+    let a = xs[0] + xs[1]
+    let b = xs[2] * xs[1] - xs[0]
+    let missing = xs[9]
+    let c = missing + 1.0
+    let d = a + b + c
+    if d > 0.0 then 1 else 0
+}
+"#;
+    assert_parity(src);
+}
