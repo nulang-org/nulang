@@ -11,13 +11,15 @@
 FROM rust:1.95-slim-bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    pkg-config libssl-dev \
+    pkg-config libssl-dev curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
 COPY . .
 
-RUN CARGO_TARGET_DIR=/build/target cargo build --release --no-default-features --features wasm-backend --bin nulang
+RUN --mount=type=cache,id=nulang-compiler-sccache-v017,target=/var/cache/sccache,sharing=locked \
+    RUSTC_WRAPPER="$(bash scripts/ci/sccache-bootstrap.sh)" && export RUSTC_WRAPPER && \
+    SCCACHE_DIR=/var/cache/sccache SCCACHE_CACHE_SIZE=2G CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/build/target cargo build --release --no-default-features --features wasm-backend --bin nulang
 
 # Smoke test: the compiler can emit WASM.
 RUN printf 'perform IO.print("x")\n' > /tmp/smoke.nula \

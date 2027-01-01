@@ -53,7 +53,11 @@ steps:
       - set -eux
       - echo "validating nulang core at revision $(git rev-parse HEAD)"
       - apt-get update
-      - DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-dev pkg-config
+      - DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl ca-certificates python3-dev pkg-config
+      - python3 scripts/ci/test_sccache_bootstrap.py
+      - RUSTC_WRAPPER="$(bash scripts/ci/sccache-bootstrap.sh)" || exit 1
+      - export RUSTC_WRAPPER
+      - export SCCACHE_CACHE_SIZE=2G
       - rustup component add rustfmt clippy
       - cargo fmt --all -- --check
       - cargo check --all-targets --no-default-features
