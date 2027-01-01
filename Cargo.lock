@@ -2447,6 +2447,7 @@ dependencies = [
  "libffi",
  "libloading",
  "libsql",
+ "memchr",
  "mimalloc",
  "mio",
  "nulang-ai",

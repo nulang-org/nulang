@@ -1247,6 +1247,11 @@ impl ActorVmCallbacks for StandaloneVmCallbacks {
             let s = resolve_value_string_cow(constants, *regs.first().unwrap_or(&Value::nil()));
             return Some(Value::int(s.len() as i64));
         }
+        if effect_name == "String" {
+            if let Some(result) = crate::string_bytes::perform(constants, op_name, regs) {
+                return Some(result);
+            }
+        }
         if effect_name == "String" && op_name == Some("charAt") {
             let s = resolve_value_string_cow(constants, *regs.first().unwrap_or(&Value::nil()));
             let idx = regs.get(1).and_then(|v| v.as_int()).unwrap_or(-1);

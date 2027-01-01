@@ -1394,6 +1394,15 @@ pub fn compile_mir_function_body(
                 .map_err(|e| AotCompileError::Cranelift(e.to_string()))?;
             h.insert(name, module.declare_func_in_func(function, builder.func));
         }
+        for (name, arity) in [("nulang_aot_byte_at", 2), ("nulang_aot_find_either_byte", 4)] {
+            let mut sig = module.make_signature();
+            sig.params.extend((0..arity).map(|_| AbiParam::new(types::I64)));
+            sig.returns.push(AbiParam::new(types::I64));
+            let function = module
+                .declare_function(name, Linkage::Import, &sig)
+                .map_err(|e| AotCompileError::Cranelift(e.to_string()))?;
+            h.insert(name, module.declare_func_in_func(function, builder.func));
+        }
         // perform helpers: nulang_aot_perform_N(eff, op, arg0..argN-1) -> i64
         const AOT_PERFORM_HELPERS: [&str; 9] = [
             "nulang_aot_perform_0",
@@ -2766,6 +2775,14 @@ fn compile_rvalue(
             }
             if effect == "Array" && op == "add_scaled_floats" && arg_vals.len() == 6 {
                 return compile_float_update(builder, helpers, &arg_vals);
+            }
+            let byte_helper = match (effect.as_str(), op.as_str(), arg_vals.len()) {
+                ("String", "byte_at", 2) => Some("nulang_aot_byte_at"),
+                ("String", "find_either_byte", 4) => Some("nulang_aot_find_either_byte"),
+                _ => None,
+            };
+            if let Some(helper) = byte_helper {
+                return call_helper(builder, helpers, helper, &arg_vals);
             }
             let helper_name = match arg_vals.len() {
                 0 => "nulang_aot_perform_0",

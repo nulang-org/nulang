@@ -1982,6 +1982,21 @@ fn register_runtime_helpers(builder: &mut JITBuilder) {
         "nulang_aot_prepare_float_update",
         prepare_float_update as *const u8,
     );
+    builder.symbol("nulang_aot_byte_at", aot_byte_at as *const u8);
+    builder.symbol("nulang_aot_find_either_byte", aot_find_either_byte as *const u8);
+}
+
+unsafe extern "C" fn aot_byte_at(text: u64, index: u64) -> u64 {
+    // SAFETY: both bits were passed by AOT code as live boxed values.
+    let [text, index] = [text, index].map(|bits| unsafe { crate::vm::Value::from_bits(bits) });
+    crate::string_bytes::byte_at(aot_module_constants(), text, index).as_raw()
+}
+
+unsafe extern "C" fn aot_find_either_byte(text: u64, start: u64, a: u64, b: u64) -> u64 {
+    // SAFETY: the bits were passed by AOT code as live boxed values.
+    let [text, start, a, b] =
+        [text, start, a, b].map(|bits| unsafe { crate::vm::Value::from_bits(bits) });
+    crate::string_bytes::find_either_byte(aot_module_constants(), text, start, a, b).as_raw()
 }
 
 /// Scan MIR statements to collect field names and string constants.

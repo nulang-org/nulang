@@ -830,6 +830,11 @@ impl crate::vm::ActorVmCallbacks for RuntimeVmCallbacks {
         if effect_name == "Array" && op_name == Some("new") {
             return Some(crate::vm::new_filled_array(self, regs));
         }
+        if effect_name == "String" {
+            if let Some(result) = crate::string_bytes::perform(constants, op_name, regs) {
+                return Some(result);
+            }
+        }
         if effect_name == "Workflow" && op_name == Some("query") {
             let workflow_id = regs.get(0)?.as_actor_id()?;
             let string_id = regs.get(1)?.as_string_id()?;
@@ -1759,6 +1764,11 @@ impl crate::vm::ActorVmCallbacks for BytecodeRuntimeCallbacks {
         }
         if effect_name == "Array" && op_name == Some("new") {
             return Some(crate::vm::new_filled_array(self, regs));
+        }
+        if effect_name == "String" {
+            if let Some(result) = crate::string_bytes::perform(constants, op_name, regs) {
+                return Some(result);
+            }
         }
         unsafe {
             if effect_name == "Workflow" && op_name == Some("query") {

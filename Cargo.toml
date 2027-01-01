@@ -100,6 +100,7 @@ difffuzz = ["native-codegen"]
 [dependencies]
 # Memory & concurrency
 mimalloc = "0.1"
+memchr = "2"
 crossbeam = "0.8"
 parking_lot = "0.12"
 mio = { version = "1.2", features = ["os-poll", "net"], optional = true }

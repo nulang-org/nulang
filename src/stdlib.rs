@@ -531,6 +531,22 @@ impl StdLib {
                     implemented_in: ImplSite::StandaloneVm,
                     description: "Create a single-character string from a Unicode code point. Returns nil for invalid code points (surrogates, out of range).",
                 },
+                BuiltinOp {
+                    name: "String.byte_at",
+                    effect: "String",
+                    op: "byte_at",
+                    signature: "byte_at(s: String, index: Int) -> Int",
+                    implemented_in: ImplSite::RuntimeHost,
+                    description: "Read a UTF-8 byte at the given offset, including embedded NUL bytes. Returns -1 for an invalid offset.",
+                },
+                BuiltinOp {
+                    name: "String.find_either_byte",
+                    effect: "String",
+                    op: "find_either_byte",
+                    signature: "find_either_byte(s: String, start: Int, a: Int, b: Int) -> Int",
+                    implemented_in: ImplSite::RuntimeHost,
+                    description: "Return the first byte offset at or after start matching a or b. Returns -1 if absent or if an argument is out of range.",
+                },
                 BuiltinOp { name: "String.concat", effect: "String", op: "concat", signature: "concat(a: String, b: String) -> String", implemented_in: ImplSite::StandaloneVm, description: "Concatenate two strings.", },
                 BuiltinOp { name: "String.substring", effect: "String", op: "substring", signature: "substring(s: String, start: Int, len: Int) -> String", implemented_in: ImplSite::StandaloneVm, description: "Extract a substring.", },
                 BuiltinOp {
