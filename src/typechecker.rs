@@ -978,6 +978,34 @@ fn var_subst(v: TypeVar, t: &Type, span: Span) -> NuResult<Substitution> {
     match t {
         Type::Skolem(_) => Ok(vec![(v, t.clone())]),
         Type::Var(v2) if *v2 == v => Ok(vec![]), // t = t
+        // `v` stands for a recursive type inside its own declaration (the
+        // parser unrolls `type Tree = Leaf | Node((Tree, Tree))` one level
+        // and leaves the inner `Tree` as this placeholder), and `t` is an
+        // unrolling of that type. The two are already equal, so record
+        // nothing. Binding `v := ... v ...` would make the substitution
+        // cyclic, and applying or unifying through it recursed forever: a
+        // stack overflow for any recursive function that passes its own
+        // result straight to a constructor, such as
+        // `fn mk(d) = if d > 0 then Node((mk(d - 1), Leaf)) else Leaf`.
+        t if v.is_recursive_placeholder() && !occurs_in(v, t) && occurs_under_variant(v, t) => {
+            Ok(vec![])
+        }
+        // An ordinary inference variable equal to a variant that contains it
+        // (`x` unified with `Some(x)`) is an infinite type. `occurs_in`
+        // skips variants so that recursive declarations type-check, so
+        // reject this case here instead of building a cyclic substitution.
+        t if !occurs_in(v, t) && occurs_under_variant(v, t) => Err(NuError::TypeError {
+            msg: format!(
+                "Infinite type: a value would have to contain itself, as when one \
+                 branch returns `x` and another returns a constructor applied to `x`. \
+                 (Type variable {} occurs in {})",
+                v, t
+            ),
+            span,
+            expected_type: None,
+            found_type: None,
+            similar_names: None,
+        }),
         t => {
             if occurs_in(v, t) {
                 return Err(NuError::TypeError {
@@ -996,6 +1024,33 @@ fn var_subst(v: TypeVar, t: &Type, span: Span) -> NuResult<Substitution> {
             }
             Ok(vec![(v, t.clone())])
         }
+    }
+}
+
+/// Whether `v` occurs anywhere in `t`, including inside variant payloads
+/// (which `occurs_in` deliberately skips).
+fn occurs_under_variant(v: TypeVar, t: &Type) -> bool {
+    match t {
+        Type::Var(v2) => *v2 == v,
+        Type::Primitive(_) | Type::Skolem(_) => false,
+        Type::Tuple(ts) => ts.iter().any(|t| occurs_under_variant(v, t)),
+        Type::Record(fs) => fs.iter().any(|(_, t)| occurs_under_variant(v, t)),
+        Type::Variant(vs) => vs
+            .iter()
+            .any(|(_, p)| p.as_ref().is_some_and(|p| occurs_under_variant(v, p))),
+        Type::Array(t) => occurs_under_variant(v, t),
+        Type::Function { param, ret, .. } => {
+            occurs_under_variant(v, param) || occurs_under_variant(v, ret)
+        }
+        Type::Actor { state, behavior } => {
+            occurs_under_variant(v, state) || occurs_under_variant(v, behavior)
+        }
+        Type::App { constructor, args } => {
+            occurs_under_variant(v, constructor) || args.iter().any(|a| occurs_under_variant(v, a))
+        }
+        Type::Reference { inner, .. } => occurs_under_variant(v, inner),
+        Type::Scheme { vars, body } => !vars.contains(&v) && occurs_under_variant(v, body),
+        Type::Nominal { underlying, .. } => occurs_under_variant(v, underlying),
     }
 }
 
@@ -4089,6 +4144,11 @@ impl TypeChecker {
             .difference(&ctx_fv)
             .copied()
             .filter(|v| !ref_fv.contains(v))
+            // A recursive type's placeholder names that one type everywhere
+            // it appears; generalizing it would turn the inner `Tree` of a
+            // constructor's payload into a fresh unconstrained variable at
+            // every use.
+            .filter(|v| !v.is_recursive_placeholder())
             .collect();
         // Skolem vars are always generalized (they represent type params).
         gen_vars.extend(skolem_vars);
@@ -5530,6 +5590,55 @@ mod tests {
         let module = parser.parse_module()?;
         let mut tc = TypeChecker::new();
         tc.check_module(&module)
+    }
+
+    #[test]
+    fn test_recursive_variant_built_from_own_recursive_call() {
+        // A recursive function that passes its own result straight to a
+        // constructor of a recursive variant used to bind the inner `Tree`
+        // variable to an unrolling of itself, and the type checker then
+        // recursed until the stack overflowed.
+        let tree = "type Tree = Leaf | Node((Tree, Tree))\n";
+        for body in [
+            "fn mk(d: Int) -> Tree { if d > 0 then Node((mk(d - 1), mk(d - 1))) else Node((Leaf, Leaf)) }",
+            "fn mk(d: Int) { if d > 0 then Node((mk(d - 1), Leaf)) else Leaf }",
+            "fn mk(d: Int) -> Tree { if d > 0 then Node((mk(d - 1), Node((Leaf, mk(d - 2))))) else Leaf }",
+        ] {
+            let src = format!("{tree}{body}\nmk(3)\n");
+            assert!(check_src(&src).is_ok(), "should type-check: {body}");
+        }
+        let walk = format!(
+            "{tree}fn chk(t: Tree) -> Int {{ match t {{ Node(p) => 1 + chk(p.0), Leaf => 0 }} }}\nchk(Node((Leaf, Leaf)))\n"
+        );
+        assert!(check_src(&walk).is_ok());
+    }
+
+    #[test]
+    fn test_recursive_variant_still_rejects_wrong_payloads() {
+        let tree = "type Tree = Leaf | Node((Tree, Tree))\n";
+        for body in [
+            "let t = Node((1, Leaf))",
+            "fn bad(d: Int) -> Tree { if d > 0 then Node((bad(d - 1), 5)) else Leaf }",
+            "fn bad(d: Int) -> Tree { if d > 0 then Node((bad(d - 1), Leaf)) else 7 }",
+        ] {
+            let src = format!("{tree}{body}\n");
+            assert!(check_src(&src).is_err(), "should be rejected: {body}");
+        }
+    }
+
+    #[test]
+    fn test_variable_equal_to_variant_containing_it_is_rejected() {
+        // `x` and `Some(x)` cannot have the same type. Before, this either
+        // overflowed the stack or, with a blanket skip for variant-guarded
+        // occurrences, type-checked `f(false, 1) + 2` as Int.
+        let src = "type Option[T] = None | Some(T)\n\
+                   fn f(b: Bool, x) { if b then x else Some(x) }\n\
+                   f(false, 1) + 2\n";
+        assert!(check_src(src).is_err());
+        let ok = "type Option[T] = None | Some(T)\n\
+                  fn g(b: Bool, x) { if b then Some(x) else None }\n\
+                  g(true, 1)\n";
+        assert!(check_src(ok).is_ok());
     }
 
     #[test]
