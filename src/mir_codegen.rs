@@ -2186,6 +2186,22 @@ fn prune_unreachable_blocks(func: &mut mir::Function) -> bool {
             stack.push(binding.body);
         }
     }
+    // Keep blocks that contain source-level effects even when ordinary CFG
+    // edges are folded away. Effect-site identity is captured before MIR
+    // optimization, and codegen must still emit each recorded operation.
+    for block in &func.blocks {
+        if block.stmts.iter().any(|stmt| {
+            matches!(
+                stmt,
+                mir::Stmt::Assign {
+                    op: mir::RValue::Perform { .. } | mir::RValue::PerformAsync { .. },
+                    ..
+                }
+            )
+        }) {
+            stack.push(block.id);
+        }
+    }
 
     while let Some(block_id) = stack.pop() {
         let idx = block_id.0 as usize;
