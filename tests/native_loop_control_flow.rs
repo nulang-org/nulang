@@ -213,3 +213,75 @@ fn langbench_matmul_port_runs_natively() {
     );
     assert_parity_int(&src, 0);
 }
+
+// ---------------------------------------------------------------------------
+// Inline fast paths for values of unknown type (array elements). Each case
+// mixes in values the fast path must hand to the runtime helper.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn int_array_arithmetic_wraps_like_bytecode() {
+    // Int elements take the inline int path, including 48-bit wraparound.
+    let src = r#"
+fn main() -> Int {
+    let xs = [3, 7, 140737488355327]
+    let a = xs[0] * xs[1]
+    let c = xs[2] + xs[0]
+    let e = xs[2] * xs[2]
+    let f = xs[0] - xs[2]
+    a + c + e + f
+}
+"#;
+    assert_parity(src);
+}
+
+#[test]
+fn float_array_overflow_and_nan_match_bytecode() {
+    // A finite product can overflow to infinity inline; infinity operands
+    // then take the helper, which produces the canonical NaN.
+    let src = r#"
+fn main() -> Int {
+    let xs = [1.0e308, 10.0, 0.0]
+    xs[2] = xs[0] * xs[1]
+    let d = xs[2] - xs[2]
+    let big = xs[2] > 1.0e308
+    let nan = d == d
+    if big then { if nan then 2 else 1 } else 0
+}
+"#;
+    assert_parity(src);
+}
+
+#[test]
+fn array_store_fast_path_keeps_pointer_elements_refcounted() {
+    // Storing nested arrays (heap pointers) and overwriting them must go
+    // through the refcounting helper.
+    let src = r#"
+fn main() -> Int {
+    let inner = [1, 2, 3]
+    let xs = [[0], [0], [0]]
+    xs[0] = inner
+    xs[1] = [7, 8]
+    let got = xs[0]
+    let first = got[2]
+    xs[0] = [9]
+    let back = xs[1]
+    let now = xs[0]
+    first * 100 + back[1] + now[0]
+}
+"#;
+    assert_parity_int(src, 317);
+}
+
+#[test]
+fn out_of_bounds_array_access_falls_back_to_helper() {
+    let src = r#"
+fn main() -> Int {
+    let xs = [1.5, 2.5]
+    xs[5] = 3.0
+    let v = xs[7]
+    if v == nil then 1 else 0
+}
+"#;
+    assert_parity(src);
+}
