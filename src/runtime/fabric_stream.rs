@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -27,6 +27,10 @@ pub(crate) const FABRIC_STREAM_INITIAL_EPOCH: u64 = 1;
 fn initial_stream_epoch() -> u64 {
     FABRIC_STREAM_INITIAL_EPOCH
 }
+
+/// One in `INDEX_STRIDE` records has its byte offset kept in memory so reads can
+/// seek close to the requested sequence instead of decoding the log from the start.
+const INDEX_STRIDE: u64 = 64;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -220,6 +224,42 @@ struct StreamState {
     next_sequence: u64,
     current_segment_base: u64,
     current_segment_len: u64,
+    /// Segments in base-sequence order.
+    segments: Vec<SegmentIndex>,
+}
+
+/// Sparse in-memory offset index for one segment, rebuilt during recovery.
+#[derive(Debug, Clone)]
+struct SegmentIndex {
+    base: u64,
+    /// `(sequence, byte offset of its frame)`, ascending.
+    checkpoints: Vec<(u64, u64)>,
+}
+
+impl SegmentIndex {
+    fn new(base: u64) -> Self {
+        Self {
+            base,
+            checkpoints: Vec::new(),
+        }
+    }
+
+    fn note(&mut self, sequence: u64, offset: u64) {
+        if (sequence - self.base).is_multiple_of(INDEX_STRIDE) {
+            self.checkpoints.push((sequence, offset));
+        }
+    }
+
+    /// Closest indexed position at or before `sequence`.
+    fn seek_point(&self, sequence: u64) -> (u64, u64) {
+        let after = self
+            .checkpoints
+            .partition_point(|&(seq, _)| seq <= sequence);
+        match after.checked_sub(1) {
+            Some(index) => self.checkpoints[index],
+            None => (self.base, SEGMENT_HEADER_LEN as u64),
+        }
+    }
 }
 
 /// File-backed segmented Fabric stream store.
@@ -232,15 +272,21 @@ struct StreamState {
 pub struct FileFabricStreamStore {
     root: PathBuf,
     states: HashMap<String, StreamState>,
+    cursor_logs: HashMap<String, CursorLog>,
+    /// Exclusive lock on `<root>/.lock`, held for the life of the store.
+    _lock: File,
 }
 
 impl FileFabricStreamStore {
     pub fn open(root: impl AsRef<Path>) -> io::Result<Self> {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(&root)?;
+        let lock = lock_root(&root)?;
         Ok(Self {
             root,
             states: HashMap::new(),
+            cursor_logs: HashMap::new(),
+            _lock: lock,
         })
     }
 
@@ -266,7 +312,8 @@ impl FileFabricStreamStore {
             config,
         };
         write_json_atomic(&metadata_path, &metadata)?;
-        sync_dir(&dir)?;
+        // Make the new stream directory itself durable.
+        sync_dir(&self.root)?;
         self.states.insert(
             name.to_string(),
             StreamState {
@@ -274,6 +321,7 @@ impl FileFabricStreamStore {
                 next_sequence: 1,
                 current_segment_base: 1,
                 current_segment_len: 0,
+                segments: Vec::new(),
             },
         );
         Ok(())
@@ -319,14 +367,54 @@ impl FileFabricStreamStore {
     }
 
     pub fn append(&mut self, name: &str, payload: &[u8]) -> io::Result<u64> {
+        self.append_batch(name, &[payload])
+    }
+
+    /// Append `payloads` in order with one `fdatasync` per segment touched.
+    ///
+    /// Returns the sequence of the first record; the rest follow contiguously.
+    /// Success means every record is durable. The batch is not atomic: after a
+    /// failure or crash a prefix of it may be present in the log.
+    ///
+    /// Fails with [`io::ErrorKind::PermissionDenied`] once the stream has a
+    /// replication policy: a local-only write would bypass quorum and epoch
+    /// fencing. Use `fabric_stream_replicated_append` for those streams.
+    pub fn append_batch<P: AsRef<[u8]>>(&mut self, name: &str, payloads: &[P]) -> io::Result<u64> {
+        validate_name("stream", name)?;
+        if self
+            .stream_dir(name)
+            .join("replication_policy.json")
+            .try_exists()?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("Fabric stream `{name}` is replicated; local append is not allowed"),
+            ));
+        }
+        self.append_local(name, payloads)
+    }
+
+    /// Append without the replication guard. The caller must already have
+    /// established that this node may write the stream.
+    pub(crate) fn append_local<P: AsRef<[u8]>>(
+        &mut self,
+        name: &str,
+        payloads: &[P],
+    ) -> io::Result<u64> {
+        if payloads.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Fabric append batch cannot be empty",
+            ));
+        }
         self.ensure_state(name)?;
-        let sequence = self
+        let first = self
             .states
             .get(name)
             .expect("stream state must exist after ensure_state")
             .next_sequence;
-        self.append_exact(name, sequence, payload)?;
-        Ok(sequence)
+        self.append_frames(name, first, payloads)?;
+        Ok(first)
     }
 
     /// Apply a replicated record at an exact sequence.
@@ -386,82 +474,52 @@ impl FileFabricStreamStore {
     }
 
     fn append_exact(&mut self, name: &str, sequence: u64, payload: &[u8]) -> io::Result<()> {
-        if payload.len() > u32::MAX as usize {
+        self.append_frames(name, sequence, &[payload])
+    }
+
+    fn append_frames<P: AsRef<[u8]>>(
+        &mut self,
+        name: &str,
+        first_sequence: u64,
+        payloads: &[P],
+    ) -> io::Result<()> {
+        // Reject the whole call before writing anything.
+        if payloads
+            .iter()
+            .any(|payload| payload.as_ref().len() > u32::MAX as usize)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Fabric stream record exceeds u32 payload limit",
             ));
         }
-
-        let (config, mut segment_base, mut segment_len) = {
-            let state = self
-                .states
-                .get(name)
-                .expect("stream state must exist before append_exact");
-            if state.next_sequence != sequence {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "Fabric append sequence mismatch: got {sequence}, expected {}",
-                        state.next_sequence
-                    ),
-                ));
-            }
-            (
-                state.config,
-                state.current_segment_base,
-                state.current_segment_len,
-            )
-        };
-        let frame = encode_record(sequence, payload);
+        u64::try_from(payloads.len())
+            .ok()
+            .and_then(|count| first_sequence.checked_add(count))
+            .ok_or_else(|| io::Error::other("Fabric sequence overflow"))?;
 
         let dir = self.stream_dir(name);
-        if segment_len == 0 {
-            segment_base = sequence;
-            let path = segment_path(&dir, segment_base);
-            if let Err(error) = create_segment(&path, segment_base) {
-                self.states.remove(name);
-                return Err(error);
-            }
-            segment_len = SEGMENT_HEADER_LEN as u64;
-        } else if segment_len > SEGMENT_HEADER_LEN as u64
-            && segment_len.saturating_add(frame.len() as u64) > config.segment_max_bytes
-        {
-            segment_base = sequence;
-            let path = segment_path(&dir, segment_base);
-            if let Err(error) = create_segment(&path, segment_base) {
-                self.states.remove(name);
-                return Err(error);
-            }
-            segment_len = SEGMENT_HEADER_LEN as u64;
-        }
-
-        let path = segment_path(&dir, segment_base);
-        let append_result = (|| -> io::Result<()> {
-            let mut file = OpenOptions::new().append(true).open(&path)?;
-            file.write_all(&frame)?;
-            file.flush()?;
-            file.sync_data()?;
-            Ok(())
-        })();
-
-        if let Err(error) = append_result {
-            // The write may have reached disk before an fsync error. Force the
-            // next operation to rescan/recover rather than trusting cached state.
-            self.states.remove(name);
-            return Err(error);
-        }
-
         let state = self
             .states
             .get_mut(name)
-            .expect("stream state must still exist after successful append");
-        state.next_sequence = sequence
-            .checked_add(1)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "Fabric sequence overflow"))?;
-        state.current_segment_base = segment_base;
-        state.current_segment_len = segment_len + frame.len() as u64;
-        Ok(())
+            .expect("stream state must exist before append");
+        if state.next_sequence != first_sequence {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Fabric append sequence mismatch: got {first_sequence}, expected {}",
+                    state.next_sequence
+                ),
+            ));
+        }
+
+        let result = write_frames(&dir, state, payloads);
+        if result.is_err() {
+            // A write may have reached disk before an fsync error. Force the
+            // next operation to rescan/recover rather than trusting cached state.
+            self.states.remove(name);
+        }
+        result
     }
 
     pub fn read_from(
@@ -471,21 +529,25 @@ impl FileFabricStreamStore {
         limit: usize,
     ) -> io::Result<Vec<FabricStreamRecord>> {
         self.ensure_state(name)?;
-        if limit == 0 {
+        let state = self
+            .states
+            .get(name)
+            .expect("stream state must exist after ensure_state");
+        if limit == 0 || start_sequence >= state.next_sequence {
             return Ok(Vec::new());
         }
 
+        let dir = self.stream_dir(name);
+        let first = state
+            .segments
+            .partition_point(|segment| segment.base <= start_sequence)
+            .saturating_sub(1);
         let mut result = Vec::with_capacity(limit.min(256));
-        for (base, path) in list_segments(&self.stream_dir(name))? {
-            let records = decode_segment(&path, base, false)?;
-            for record in records {
-                if record.sequence < start_sequence {
-                    continue;
-                }
-                result.push(record);
-                if result.len() == limit {
-                    return Ok(result);
-                }
+        for segment in &state.segments[first..] {
+            let path = segment_path(&dir, segment.base);
+            read_segment_from(&path, segment, start_sequence, limit, &mut result)?;
+            if result.len() == limit {
+                break;
             }
         }
         Ok(result)
@@ -533,7 +595,7 @@ impl FileFabricStreamStore {
         }
         commit.committed_sequence = sequence;
         write_json_atomic(&path, &commit)?;
-        sync_dir(&self.stream_dir(name))
+        Ok(())
     }
 
     /// Read only records at or below the persisted committed boundary.
@@ -601,7 +663,6 @@ impl FileFabricStreamStore {
             policy: policy.clone(),
         };
         write_json_atomic(&path, &file)?;
-        sync_dir(&self.stream_dir(name))?;
         Ok(policy)
     }
 
@@ -676,7 +737,6 @@ impl FileFabricStreamStore {
                 promise: promise.clone(),
             },
         )?;
-        sync_dir(&self.stream_dir(name))?;
         Ok(promise)
     }
 
@@ -740,7 +800,6 @@ impl FileFabricStreamStore {
                 transition: state.clone(),
             },
         )?;
-        sync_dir(&self.stream_dir(name))?;
         Ok(state)
     }
 
@@ -811,7 +870,6 @@ impl FileFabricStreamStore {
                 transition: transition.clone(),
             },
         )?;
-        sync_dir(&self.stream_dir(name))?;
         Ok(transition)
     }
 
@@ -846,7 +904,6 @@ impl FileFabricStreamStore {
                 transition: transition.clone(),
             },
         )?;
-        sync_dir(&self.stream_dir(name))?;
         Ok(transition)
     }
 
@@ -902,7 +959,7 @@ impl FileFabricStreamStore {
                 policy: to_policy.clone(),
             },
         )?;
-        sync_dir(&self.stream_dir(name))
+        Ok(())
     }
 
     /// Persist replication intent before the matching leader append.
@@ -953,7 +1010,7 @@ impl FileFabricStreamStore {
         }
         file.pending.insert(intent.sequence, intent);
         write_json_atomic(&path, &file)?;
-        sync_dir(&self.stream_dir(name))
+        Ok(())
     }
 
     pub(crate) fn pending_replication_intents(
@@ -980,7 +1037,6 @@ impl FileFabricStreamStore {
         let removed = file.pending.remove(&sequence).is_some();
         if removed {
             write_json_atomic(&path, &file)?;
-            sync_dir(&self.stream_dir(name))?;
         }
         Ok(removed)
     }
@@ -1017,7 +1073,7 @@ impl FileFabricStreamStore {
         }
         progress.replicas.insert(replica, sequence);
         write_json_atomic(&path, &progress)?;
-        sync_dir(&self.stream_dir(name))
+        Ok(())
     }
 
     pub(crate) fn append_reserved_replica(
@@ -1074,29 +1130,45 @@ impl FileFabricStreamStore {
             ));
         }
 
-        let path = self.stream_dir(name).join("cursors.json");
-        let mut cursors = read_cursors(&path)?;
-        let current = cursors.cursors.get(consumer).copied().unwrap_or(0);
-        if sequence < current {
+        let log = self.cursor_log(name)?;
+        let current = log.cursors.get(consumer).copied();
+        if let Some(current) = current.filter(|&current| sequence < current) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("Fabric cursor cannot move backwards from {current} to {sequence}"),
             ));
         }
-        cursors.cursors.insert(consumer.to_string(), sequence);
-        write_json_atomic(&path, &cursors)?;
-        sync_dir(&self.stream_dir(name))
+        if current == Some(sequence) {
+            return Ok(());
+        }
+        let result = log.commit(consumer, sequence);
+        if result.is_err() {
+            // The file may hold a partial record; reload before the next use.
+            self.cursor_logs.remove(name);
+        }
+        result
     }
 
     pub fn cursor(&mut self, name: &str, consumer: &str) -> io::Result<u64> {
         validate_name("consumer", consumer)?;
         self.ensure_state(name)?;
-        let path = self.stream_dir(name).join("cursors.json");
-        Ok(read_cursors(&path)?
+        Ok(self
+            .cursor_log(name)?
             .cursors
             .get(consumer)
             .copied()
             .unwrap_or(0))
+    }
+
+    fn cursor_log(&mut self, name: &str) -> io::Result<&mut CursorLog> {
+        if !self.cursor_logs.contains_key(name) {
+            let log = CursorLog::open(&self.stream_dir(name))?;
+            self.cursor_logs.insert(name.to_string(), log);
+        }
+        Ok(self
+            .cursor_logs
+            .get_mut(name)
+            .expect("cursor log was just inserted"))
     }
 
     fn stream_dir(&self, name: &str) -> PathBuf {
@@ -1131,6 +1203,17 @@ impl Runtime {
 
     pub fn fabric_stream_append(&mut self, name: &str, payload: &[u8]) -> io::Result<u64> {
         self.fabric_stream_store_mut()?.append(name, payload)
+    }
+
+    /// Append several records with one `fdatasync` per segment touched.
+    ///
+    /// Returns the first sequence. See [`FileFabricStreamStore::append_batch`].
+    pub fn fabric_stream_append_batch<P: AsRef<[u8]>>(
+        &mut self,
+        name: &str,
+        payloads: &[P],
+    ) -> io::Result<u64> {
+        self.fabric_stream_store_mut()?.append_batch(name, payloads)
     }
 
     pub fn fabric_stream_read(
@@ -1365,7 +1448,7 @@ impl Runtime {
         self.fabric_stream_store_mut()?.stream_config(name)
     }
 
-    fn fabric_stream_store_mut(&mut self) -> io::Result<&mut FileFabricStreamStore> {
+    pub(crate) fn fabric_stream_store_mut(&mut self) -> io::Result<&mut FileFabricStreamStore> {
         self.distributed.fabric_streams.as_mut().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -1402,10 +1485,21 @@ fn recover_stream(dir: &Path) -> io::Result<StreamState> {
     }
     let config = metadata.config.validate()?;
 
-    let segments = list_segments(dir)?;
+    let mut segments = list_segments(dir)?;
+    // A crash while rotating can leave a final segment with a partial header.
+    // Records are only written after the header is synced, so it holds none.
+    if let Some((_, path)) = segments.last() {
+        if fs::metadata(path)?.len() < SEGMENT_HEADER_LEN as u64 {
+            fs::remove_file(path)?;
+            sync_dir(dir)?;
+            segments.pop();
+        }
+    }
+
     let mut expected_sequence = 1_u64;
     let mut current_segment_base = 1_u64;
     let mut current_segment_len = 0_u64;
+    let mut indexes = Vec::with_capacity(segments.len());
 
     for (index, (base, path)) in segments.iter().enumerate() {
         if *base != expected_sequence {
@@ -1421,6 +1515,13 @@ fn recover_stream(dir: &Path) -> io::Result<StreamState> {
         }
         let repair_tail = index + 1 == segments.len();
         let records = decode_segment(path, *base, repair_tail)?;
+        let mut segment = SegmentIndex::new(*base);
+        let mut offset = SEGMENT_HEADER_LEN as u64;
+        for record in &records {
+            segment.note(record.sequence, offset);
+            offset += (RECORD_HEADER_LEN + record.payload.len()) as u64;
+        }
+        indexes.push(segment);
         expected_sequence = records
             .last()
             .map(|record| record.sequence.saturating_add(1))
@@ -1434,7 +1535,116 @@ fn recover_stream(dir: &Path) -> io::Result<StreamState> {
         next_sequence: expected_sequence,
         current_segment_base,
         current_segment_len,
+        segments: indexes,
     })
+}
+
+/// Encode and durably append `payloads`, rotating segments as needed.
+fn write_frames<P: AsRef<[u8]>>(
+    dir: &Path,
+    state: &mut StreamState,
+    payloads: &[P],
+) -> io::Result<()> {
+    let mut pending = Vec::new();
+    for payload in payloads {
+        let sequence = state.next_sequence;
+        let frame = encode_record(sequence, payload.as_ref());
+        let rotate = state.current_segment_len == 0
+            || (state.current_segment_len > SEGMENT_HEADER_LEN as u64
+                && state.current_segment_len.saturating_add(frame.len() as u64)
+                    > state.config.segment_max_bytes);
+        if rotate {
+            flush_frames(&segment_path(dir, state.current_segment_base), &mut pending)?;
+            create_segment(&segment_path(dir, sequence), sequence)?;
+            // Without this the new file can vanish on power loss, taking
+            // acknowledged records with it.
+            sync_dir(dir)?;
+            state.current_segment_base = sequence;
+            state.current_segment_len = SEGMENT_HEADER_LEN as u64;
+            state.segments.push(SegmentIndex::new(sequence));
+        }
+        state
+            .segments
+            .last_mut()
+            .expect("a segment exists once current_segment_len is non-zero")
+            .note(sequence, state.current_segment_len);
+        state.current_segment_len += frame.len() as u64;
+        state.next_sequence = sequence + 1;
+        pending.extend_from_slice(&frame);
+    }
+    flush_frames(&segment_path(dir, state.current_segment_base), &mut pending)
+}
+
+fn flush_frames(path: &Path, pending: &mut Vec<u8>) -> io::Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let mut file = OpenOptions::new().append(true).open(path)?;
+    file.write_all(pending)?;
+    file.flush()?;
+    file.sync_data()?;
+    pending.clear();
+    Ok(())
+}
+
+/// Read verified records at or after `start_sequence`, seeking via the index.
+fn read_segment_from(
+    path: &Path,
+    segment: &SegmentIndex,
+    start_sequence: u64,
+    limit: usize,
+    out: &mut Vec<FabricStreamRecord>,
+) -> io::Result<()> {
+    let (mut expected, mut offset) = segment.seek_point(start_sequence);
+    let mut file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    file.seek(SeekFrom::Start(offset))?;
+    let mut reader = BufReader::new(file);
+
+    while offset < file_len && out.len() < limit {
+        let remaining = file_len - offset;
+        if remaining < RECORD_HEADER_LEN as u64 {
+            return Err(truncated_record_error(path));
+        }
+        let mut header = [0_u8; RECORD_HEADER_LEN];
+        reader.read_exact(&mut header)?;
+        let sequence = u64::from_be_bytes(header[..8].try_into().expect("8-byte sequence"));
+        let payload_len = u32::from_be_bytes(header[8..12].try_into().expect("4-byte length"));
+        if u64::from(payload_len) > remaining - RECORD_HEADER_LEN as u64 {
+            return Err(truncated_record_error(path));
+        }
+        if sequence != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Fabric sequence gap in {}: got {sequence}, expected {expected}",
+                    path.display()
+                ),
+            ));
+        }
+        if sequence < start_sequence {
+            reader.seek_relative(i64::from(payload_len))?;
+        } else {
+            let mut payload = vec![0_u8; payload_len as usize];
+            reader.read_exact(&mut payload)?;
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&sequence.to_be_bytes());
+            hasher.update(&payload);
+            if hasher.finalize().as_bytes()[..16] != header[12..] {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Fabric checksum mismatch at sequence {sequence} in {}",
+                        path.display()
+                    ),
+                ));
+            }
+            out.push(FabricStreamRecord { sequence, payload });
+        }
+        expected += 1;
+        offset += (RECORD_HEADER_LEN as u64) + u64::from(payload_len);
+    }
+    Ok(())
 }
 
 fn create_segment(path: &Path, base_sequence: u64) -> io::Result<()> {
@@ -1757,6 +1967,120 @@ fn read_cursors(path: &Path) -> io::Result<CursorFile> {
     Ok(cursors)
 }
 
+/// Consumer cursors for one stream: a `cursors.json` snapshot plus an
+/// append-only `cursors.log`, so that a commit costs one `fdatasync`.
+///
+/// Log record: `u16 name_len | name | u64 sequence | 8-byte BLAKE3 prefix`,
+/// little-endian. Cursors only move forward, so replaying the log over a newer
+/// snapshot (a crash during compaction) is harmless.
+#[derive(Debug)]
+struct CursorLog {
+    dir: PathBuf,
+    cursors: BTreeMap<String, u64>,
+    file: File,
+    len: u64,
+}
+
+/// Log size at which it is folded back into the snapshot.
+const CURSOR_LOG_COMPACT_BYTES: u64 = 64 * 1024;
+const CURSOR_CHECKSUM_BYTES: usize = 8;
+
+impl CursorLog {
+    fn open(dir: &Path) -> io::Result<Self> {
+        let mut cursors = read_cursors(&dir.join("cursors.json"))?.cursors;
+        let path = dir.join("cursors.log");
+        let created = !path.try_exists()?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&path)?;
+        if created {
+            sync_dir(dir)?;
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let rest = &bytes[offset..];
+            // A crash can leave a short or zero-filled tail that was never
+            // acknowledged.
+            if rest.iter().all(|&byte| byte == 0) || rest.len() < 2 {
+                break;
+            }
+            let name_len = usize::from(u16::from_le_bytes([rest[0], rest[1]]));
+            let body_len = 2 + name_len + 8;
+            let record_len = body_len + CURSOR_CHECKSUM_BYTES;
+            if rest.len() < record_len {
+                break;
+            }
+            let digest = blake3::hash(&rest[..body_len]);
+            if digest.as_bytes()[..CURSOR_CHECKSUM_BYTES] != rest[body_len..record_len] {
+                if rest.len() == record_len {
+                    break;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "corrupt Fabric cursor log record",
+                ));
+            }
+            let consumer = std::str::from_utf8(&rest[2..2 + name_len])
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let mut sequence = [0u8; 8];
+            sequence.copy_from_slice(&rest[2 + name_len..body_len]);
+            let sequence = u64::from_le_bytes(sequence);
+            let entry = cursors.entry(consumer.to_string()).or_insert(0);
+            *entry = (*entry).max(sequence);
+            offset += record_len;
+        }
+        if offset < bytes.len() {
+            file.set_len(offset as u64)?;
+            file.sync_data()?;
+        }
+
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            cursors,
+            file,
+            len: offset as u64,
+        })
+    }
+
+    fn commit(&mut self, consumer: &str, sequence: u64) -> io::Result<()> {
+        let mut record = Vec::with_capacity(2 + consumer.len() + 8 + CURSOR_CHECKSUM_BYTES);
+        record.extend_from_slice(&(consumer.len() as u16).to_le_bytes());
+        record.extend_from_slice(consumer.as_bytes());
+        record.extend_from_slice(&sequence.to_le_bytes());
+        let digest = blake3::hash(&record);
+        record.extend_from_slice(&digest.as_bytes()[..CURSOR_CHECKSUM_BYTES]);
+
+        self.file.write_all(&record)?;
+        self.file.sync_data()?;
+        self.len += record.len() as u64;
+        self.cursors.insert(consumer.to_string(), sequence);
+
+        if self.len >= CURSOR_LOG_COMPACT_BYTES {
+            // The commit is already durable, so a failed compaction is not a
+            // failed commit; it is retried by the next one.
+            let _ = self.compact();
+        }
+        Ok(())
+    }
+
+    fn compact(&mut self) -> io::Result<()> {
+        let snapshot = CursorFile {
+            version: STREAM_FORMAT_VERSION,
+            cursors: self.cursors.clone(),
+        };
+        write_json_atomic(&self.dir.join("cursors.json"), &snapshot)?;
+        self.file.set_len(0)?;
+        self.file.sync_data()?;
+        self.len = 0;
+        Ok(())
+    }
+}
+
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     let bytes = serde_json::to_vec_pretty(value).map_err(json_error)?;
     let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -1789,6 +2113,25 @@ fn sync_dir(path: &Path) -> io::Result<()> {
 
 fn json_error(error: serde_json::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+fn lock_root(root: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join(".lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "Fabric stream store `{}` is already open by another writer",
+                root.display()
+            ),
+        )),
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    }
 }
 
 fn validate_name(kind: &str, name: &str) -> io::Result<()> {
@@ -1862,6 +2205,58 @@ mod tests {
         assert!(info.segment_count >= 2);
         assert_eq!(info.last_sequence, Some(3));
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn batch_append_and_indexed_reads_span_segments() {
+        let root = test_dir("batch-index");
+        let mut store = FileFabricStreamStore::open(&root).unwrap();
+        let config = FabricStreamConfig {
+            segment_max_bytes: 4096,
+        };
+        store.create_stream("s", config).unwrap();
+        let payloads: Vec<Vec<u8>> = (1..=500_u32).map(|i| i.to_be_bytes().to_vec()).collect();
+        assert_eq!(store.append_batch("s", &payloads).unwrap(), 1);
+        assert_eq!(store.append("s", b"tail").unwrap(), 501);
+        assert!(store.stream_info("s").unwrap().segment_count > 1);
+
+        let check = |store: &mut FileFabricStreamStore| {
+            for start in [0_u64, 1, 2, 64, 65, 66, 128, 250, 499, 500] {
+                let got = store.read_from("s", start, 3).unwrap();
+                let first = start.max(1);
+                assert_eq!(
+                    got.iter().map(|r| r.sequence).collect::<Vec<_>>(),
+                    (first..first + got.len() as u64).collect::<Vec<_>>()
+                );
+                assert_eq!(got[0].payload, (first as u32).to_be_bytes().to_vec());
+            }
+            assert_eq!(store.read_from("s", 1, usize::MAX).unwrap().len(), 501);
+            assert!(store.read_from("s", 502, 10).unwrap().is_empty());
+        };
+        check(&mut store);
+        drop(store);
+        // The index rebuilt by recovery must agree with the one built by appends.
+        check(&mut FileFabricStreamStore::open(&root).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_discards_final_segment_with_partial_header() {
+        let root = test_dir("partial-header");
+        let mut store = FileFabricStreamStore::open(&root).unwrap();
+        store
+            .create_stream("s", FabricStreamConfig::default())
+            .unwrap();
+        store.append("s", b"one").unwrap();
+        drop(store);
+        let torn = segment_path(&root.join("s"), 2);
+        fs::write(&torn, &SEGMENT_MAGIC[..3]).unwrap();
+
+        let mut store = FileFabricStreamStore::open(&root).unwrap();
+        assert_eq!(store.append("s", b"two").unwrap(), 2);
+        assert_eq!(store.read_from("s", 1, 10).unwrap().len(), 2);
+        assert!(!torn.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2173,6 +2568,73 @@ mod tests {
     }
 
     #[test]
+    fn local_append_is_refused_on_replicated_stream() {
+        let root = test_dir("replicated-guard");
+        let mut store = FileFabricStreamStore::open(&root).unwrap();
+        store
+            .create_stream("s", FabricStreamConfig::default())
+            .unwrap();
+        store.append("s", b"before").unwrap();
+        store
+            .establish_replication_policy(
+                "s",
+                FabricStreamReplicationPolicy {
+                    partition: 0,
+                    epoch: 1,
+                    leader: 1,
+                    membership_fingerprint: 7,
+                    replication_factor: 1,
+                    replicas: vec![1],
+                },
+            )
+            .unwrap();
+        let error = store.append_batch("s", &[b"after"]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(store.stream_info("s").unwrap().next_sequence, 2);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cursor_log_survives_compaction_and_torn_tail() {
+        let root = test_dir("cursor-log");
+        let log_path = root.join("s").join("cursors.log");
+        {
+            let mut store = FileFabricStreamStore::open(&root).unwrap();
+            store
+                .create_stream("s", FabricStreamConfig::default())
+                .unwrap();
+            let payloads = vec![[0u8; 1]; 4_000];
+            store.append_batch("s", &payloads).unwrap();
+            store.commit_cursor("s", "slow", 1).unwrap();
+            // Enough commits to cross the compaction threshold.
+            for sequence in 1..=4_000 {
+                store.commit_cursor("s", "fast", sequence).unwrap();
+            }
+        }
+        assert!(root.join("s").join("cursors.json").is_file());
+        assert!(fs::metadata(&log_path).unwrap().len() < CURSOR_LOG_COMPACT_BYTES);
+
+        let mut file = OpenOptions::new().append(true).open(&log_path).unwrap();
+        file.write_all(&[4, 0, b'f']).unwrap();
+        let mut store = FileFabricStreamStore::open(&root).unwrap();
+        assert_eq!(store.cursor("s", "fast").unwrap(), 4_000);
+        assert_eq!(store.cursor("s", "slow").unwrap(), 1);
+        store.commit_cursor("s", "slow", 2).unwrap();
+        drop(store);
+
+        // Damage before the final record fails closed.
+        let mut bytes = fs::read(&log_path).unwrap();
+        bytes[3] ^= 1;
+        fs::write(&log_path, bytes).unwrap();
+        let mut store = FileFabricStreamStore::open(&root).unwrap();
+        assert_eq!(
+            store.cursor("s", "fast").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn runtime_stream_api_survives_reopen() {
         let root = test_dir("runtime");
         let mut runtime = Runtime::new();
@@ -2184,6 +2646,12 @@ mod tests {
         runtime
             .fabric_stream_commit_cursor("audit", "consumer-a", 1)
             .unwrap();
+
+        assert_eq!(
+            Runtime::new().fabric_stream_open(&root).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(runtime);
 
         let mut restarted = Runtime::new();
         restarted.fabric_stream_open(&root).unwrap();
