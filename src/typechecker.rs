@@ -978,6 +978,16 @@ fn var_subst(v: TypeVar, t: &Type, span: Span) -> NuResult<Substitution> {
     match t {
         Type::Skolem(_) => Ok(vec![(v, t.clone())]),
         Type::Var(v2) if *v2 == v => Ok(vec![]), // t = t
+        // `v` appears inside `t` only under a variant constructor: `t` is an
+        // unrolling of the recursive type that `v` stands for (the parser
+        // expands `type Tree = Leaf | Node((Tree, Tree))` one level and
+        // leaves the inner `Tree` as a variable). The two are already equal,
+        // so record nothing. Binding `v := ... v ...` would make the
+        // substitution cyclic, and applying or unifying through it recurses
+        // forever: a stack overflow for any recursive function that passes
+        // its own result straight to a constructor, such as
+        // `fn mk(d) = if d > 0 then Node((mk(d - 1), Leaf)) else Leaf`.
+        t if !occurs_in(v, t) && occurs_under_variant(v, t) => Ok(vec![]),
         t => {
             if occurs_in(v, t) {
                 return Err(NuError::TypeError {
@@ -996,6 +1006,33 @@ fn var_subst(v: TypeVar, t: &Type, span: Span) -> NuResult<Substitution> {
             }
             Ok(vec![(v, t.clone())])
         }
+    }
+}
+
+/// Whether `v` occurs anywhere in `t`, including inside variant payloads
+/// (which `occurs_in` deliberately skips).
+fn occurs_under_variant(v: TypeVar, t: &Type) -> bool {
+    match t {
+        Type::Var(v2) => *v2 == v,
+        Type::Primitive(_) | Type::Skolem(_) => false,
+        Type::Tuple(ts) => ts.iter().any(|t| occurs_under_variant(v, t)),
+        Type::Record(fs) => fs.iter().any(|(_, t)| occurs_under_variant(v, t)),
+        Type::Variant(vs) => vs
+            .iter()
+            .any(|(_, p)| p.as_ref().is_some_and(|p| occurs_under_variant(v, p))),
+        Type::Array(t) => occurs_under_variant(v, t),
+        Type::Function { param, ret, .. } => {
+            occurs_under_variant(v, param) || occurs_under_variant(v, ret)
+        }
+        Type::Actor { state, behavior } => {
+            occurs_under_variant(v, state) || occurs_under_variant(v, behavior)
+        }
+        Type::App { constructor, args } => {
+            occurs_under_variant(v, constructor) || args.iter().any(|a| occurs_under_variant(v, a))
+        }
+        Type::Reference { inner, .. } => occurs_under_variant(v, inner),
+        Type::Scheme { vars, body } => !vars.contains(&v) && occurs_under_variant(v, body),
+        Type::Nominal { underlying, .. } => occurs_under_variant(v, underlying),
     }
 }
 
@@ -5530,6 +5567,40 @@ mod tests {
         let module = parser.parse_module()?;
         let mut tc = TypeChecker::new();
         tc.check_module(&module)
+    }
+
+    #[test]
+    fn test_recursive_variant_built_from_own_recursive_call() {
+        // A recursive function that passes its own result straight to a
+        // constructor of a recursive variant used to bind the inner `Tree`
+        // variable to an unrolling of itself, and the type checker then
+        // recursed until the stack overflowed.
+        let tree = "type Tree = Leaf | Node((Tree, Tree))\n";
+        for body in [
+            "fn mk(d: Int) -> Tree { if d > 0 then Node((mk(d - 1), mk(d - 1))) else Node((Leaf, Leaf)) }",
+            "fn mk(d: Int) { if d > 0 then Node((mk(d - 1), Leaf)) else Leaf }",
+            "fn mk(d: Int) -> Tree { if d > 0 then Node((mk(d - 1), Node((Leaf, mk(d - 2))))) else Leaf }",
+        ] {
+            let src = format!("{tree}{body}\nmk(3)\n");
+            assert!(check_src(&src).is_ok(), "should type-check: {body}");
+        }
+        let walk = format!(
+            "{tree}fn chk(t: Tree) -> Int {{ match t {{ Node(p) => 1 + chk(p.0), Leaf => 0 }} }}\nchk(Node((Leaf, Leaf)))\n"
+        );
+        assert!(check_src(&walk).is_ok());
+    }
+
+    #[test]
+    fn test_recursive_variant_still_rejects_wrong_payloads() {
+        let tree = "type Tree = Leaf | Node((Tree, Tree))\n";
+        for body in [
+            "let t = Node((1, Leaf))",
+            "fn bad(d: Int) -> Tree { if d > 0 then Node((bad(d - 1), 5)) else Leaf }",
+            "fn bad(d: Int) -> Tree { if d > 0 then Node((bad(d - 1), Leaf)) else 7 }",
+        ] {
+            let src = format!("{tree}{body}\n");
+            assert!(check_src(&src).is_err(), "should be rejected: {body}");
+        }
     }
 
     #[test]
