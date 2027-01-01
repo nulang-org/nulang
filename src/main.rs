@@ -234,7 +234,7 @@ fn main() {
         }
         return;
     }
-    // `nulang node --listen <ADDR> [--seed <ADDR>] ...` — run a distributed
+    // `nulang node --listen <ADDR> [--seed <SEED>] ...` — run a distributed
     // actor node (shard 0, network-enabled).
     if args[1] == "node" {
         if let Err(e) = run_node_cmd(&args[2..]) {
@@ -1126,7 +1126,7 @@ fn print_help() {
     println!("       nulang --lsp");
     println!("       nulang --dap");
     println!("       nulang fmt [--check] [<file>]");
-    println!("       nulang node --listen <ADDR> [--seed <ADDR>] [--expected-nodes <N>]");
+    println!("       nulang node --listen <ADDR> [--seed <SEED>] [--expected-nodes <N>]");
     println!("       nulang --doc");
     println!();
     println!("Options:");
@@ -1265,6 +1265,46 @@ fn emit_stdlib_docs(dir: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "tcp")]
+fn node_error(msg: impl Into<String>) -> NuError {
+    NuError::RuntimeError {
+        msg: msg.into(),
+        span: Span::default(),
+    }
+}
+
+#[cfg(feature = "tcp")]
+fn read_tls_file(path: &str) -> NuResult<Vec<u8>> {
+    std::fs::read(path).map_err(|e| node_error(format!("cannot read TLS file '{path}': {e}")))
+}
+
+/// Parse a `--seed` value: `<ADDR>`, or `<NODE_ID>@<ADDR>` with a hex node id.
+///
+/// A TLS node's id comes from its certificate, not its address, so a TLS seed
+/// must be named by id.
+#[cfg(feature = "tcp")]
+fn parse_seed(
+    seed: &str,
+    plaintext: bool,
+) -> NuResult<(Option<nulang::runtime::NodeId>, std::net::SocketAddr)> {
+    let (id, addr) =
+        match seed.split_once('@') {
+            Some((id, addr)) => {
+                let id = u64::from_str_radix(id, 16)
+                    .map_err(|e| node_error(format!("invalid seed node id '{id}': {e}")))?;
+                (Some(nulang::runtime::NodeId(id)), addr)
+            }
+            None if plaintext => (None, seed),
+            None => return Err(node_error(
+                "with TLS, --seed must be <NODE_ID>@<ADDR>; a node prints its id when it starts",
+            )),
+        };
+    let addr = addr
+        .parse()
+        .map_err(|e| node_error(format!("invalid seed address: {e}")))?;
+    Ok((id, addr))
+}
+
 /// Run a distributed Nulang node: parse arguments, create a Runtime,
 /// enable distribution, join a seed cluster if requested, and run forever.
 #[cfg(feature = "tcp")]
@@ -1339,7 +1379,8 @@ fn run_node_cmd(args: &[String]) -> NuResult<()> {
                 println!();
                 println!("Options:");
                 println!("  --listen <ADDR>       Bind address (default: 127.0.0.1:9000)");
-                println!("  --seed <ADDR>         Seed node to join (optional)");
+                println!("  --seed <SEED>         Seed node to join (optional): <ADDR>, or");
+                println!("                        <NODE_ID>@<ADDR>, which TLS requires");
                 println!("  --expected-nodes <N>  Expected cluster size for split-brain quorum");
                 println!("  --tls-cert <PATH>     Server certificate (PEM)");
                 println!("  --tls-key <PATH>      Server private key (PEM)");
@@ -1365,33 +1406,27 @@ fn run_node_cmd(args: &[String]) -> NuResult<()> {
     let tls_config = if plaintext {
         nulang::runtime::TlsConfig::PlaintextInsecure
     } else {
-        let cert = tls_cert
-            .as_ref()
-            .map(|p| std::fs::read_to_string(p).ok())
-            .flatten()
-            .unwrap_or_default();
-        let key = tls_key
-            .as_ref()
-            .map(|p| std::fs::read_to_string(p).ok())
-            .flatten()
-            .unwrap_or_default();
-        let ca = tls_ca
-            .as_ref()
-            .map(|p| std::fs::read_to_string(p).ok())
-            .flatten()
-            .unwrap_or_default();
-        if cert.is_empty() && key.is_empty() && ca.is_empty() {
-            eprintln!("Warning: no TLS certificates provided; using plaintext transport");
-            nulang::runtime::TlsConfig::PlaintextInsecure
-        } else {
-            nulang::runtime::TlsConfig::MutualTls {
-                ca_cert_pem: ca.into_bytes(),
-                server_cert_pem: cert.into_bytes(),
-                server_key_pem: key.into_bytes(),
+        match (&tls_cert, &tls_key, &tls_ca) {
+            (None, None, None) => {
+                eprintln!("Warning: no TLS certificates provided; using plaintext transport");
+                nulang::runtime::TlsConfig::PlaintextInsecure
+            }
+            (Some(cert), Some(key), Some(ca)) => nulang::runtime::TlsConfig::MutualTls {
+                ca_cert_pem: read_tls_file(ca)?,
+                server_cert_pem: read_tls_file(cert)?,
+                server_key_pem: read_tls_file(key)?,
                 server_name: None,
+            },
+            _ => {
+                return Err(node_error(
+                    "mutual TLS needs all of --tls-cert, --tls-key and --tls-ca",
+                ))
             }
         }
     };
+    let seed = seed_addr
+        .map(|seed| parse_seed(&seed, tls_config.is_plaintext()))
+        .transpose()?;
 
     let mut runtime = nulang::runtime::Runtime::new();
 
@@ -1410,19 +1445,14 @@ fn run_node_cmd(args: &[String]) -> NuResult<()> {
         });
     }
 
-    if let Some(seed) = seed_addr {
-        let seed_socket: std::net::SocketAddr =
-            seed.parse().map_err(|e| NuError::RuntimeError {
-                msg: format!("invalid seed address: {e}"),
-                span: Span::default(),
-            })?;
-        runtime.join_cluster(seed_socket);
+    match seed {
+        Some((Some(id), addr)) => runtime.join_cluster_with_id(id, addr),
+        Some((None, addr)) => runtime.join_cluster(addr),
+        None => {}
     }
 
-    eprintln!(
-        "Nulang node listening on {} (node_id: {:?})",
-        bind_addr, runtime.distributed.node_id
-    );
+    let node_id = runtime.distributed.node_id.map_or(0, |id| id.0);
+    eprintln!("Nulang node listening on {bind_addr} (node id: {node_id:016x})");
     runtime.run_distributed_node();
     Ok(())
 }
@@ -2807,6 +2837,21 @@ fn levenshtein_distance(a: &str, b: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "tcp")]
+    #[test]
+    fn test_parse_seed_requires_a_node_id_under_tls() {
+        let addr = "127.0.0.1:9000".parse().unwrap();
+        let id = nulang::runtime::NodeId(0xab);
+        assert_eq!(
+            parse_seed("ab@127.0.0.1:9000", false).unwrap(),
+            (Some(id), addr)
+        );
+        assert_eq!(parse_seed("127.0.0.1:9000", true).unwrap(), (None, addr));
+        assert!(parse_seed("127.0.0.1:9000", false).is_err());
+        assert!(parse_seed("xyz@127.0.0.1:9000", false).is_err());
+        assert!(parse_seed("ab@nowhere", false).is_err());
+    }
 
     /// An actor program run through the CLI path must create real actors
     /// and deliver sent messages: with the bare standalone VM the stub
