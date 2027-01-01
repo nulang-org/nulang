@@ -14,6 +14,7 @@
 //! unknown, raw bits when unboxed). The AOT runtime trampoline handles
 //! boxing/unboxing at function boundaries.
 
+use crate::jit::runtime::JIT_FAULT;
 use cranelift::codegen::ir::{BlockArg, FuncRef};
 use cranelift::prelude::*;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
@@ -805,9 +806,11 @@ fn compile_terminator_with_params(
                     .get(&current_block)
                     .map(|p| p.len())
                     .unwrap_or(0);
-                let cur = builder
-                    .current_block()
-                    .ok_or_else(|| AotCompileError::Internal("Resume outside a block".into()))?;
+                // The handler's own entry block: fault checks may have split the
+                // body, so the block being filled need not carry the params.
+                let cur = *block_map.get(&current_block).ok_or_else(|| {
+                    AotCompileError::Internal("Resume in an unknown block".into())
+                })?;
                 let hparams = builder.block_params(cur);
                 let mut args: Vec<BlockArg> = vec![BlockArg::from(v)];
                 args.extend(hparams[idx_pos..].iter().copied().map(BlockArg::from));
@@ -826,9 +829,11 @@ fn compile_terminator_with_params(
                 .get(&current_block)
                 .map(|p| p.len())
                 .unwrap_or(0);
-            let cur = builder
-                .current_block()
-                .ok_or_else(|| AotCompileError::Internal("Resume outside a block".into()))?;
+            // The handler's own entry block: fault checks may have split the
+            // body, so the block being filled need not carry the params.
+            let cur = *block_map
+                .get(&current_block)
+                .ok_or_else(|| AotCompileError::Internal("Resume in an unknown block".into()))?;
             let hparams = builder.block_params(cur);
             let mut idx_val = hparams[idx_pos];
             let mut resume_val = v;
@@ -1209,6 +1214,7 @@ pub fn compile_mir_function_body(
             "nulang_ftoi",
             "nulang_fneg",
             "nulang_ineg_nil0",
+            "nulang_fault_status",
         ];
         for name in unary_helpers {
             let mut h_sig = module.make_signature();
@@ -1900,6 +1906,7 @@ pub fn compile_boxing_wrapper(
     // Call unboxed variant.
     let call = builder.ins().call(callee_ref, &unboxed_args);
     let raw_result = builder.inst_results(call)[0];
+    emit_return_on_fault(&mut builder, raw_result);
 
     // Tag result and return.
     let tagged = emit_tag_int(&mut builder, raw_result);
@@ -2001,7 +2008,15 @@ pub fn compile_actor_entry_wrapper(
         types::I32,
         crate::native_abi::NativeActorStatus::Completed as i64,
     );
-    builder.ins().return_(&[completed]);
+    let faulted = builder.ins().iconst(
+        types::I32,
+        crate::native_abi::NativeActorStatus::Faulted as i64,
+    );
+    let is_fault = builder
+        .ins()
+        .icmp_imm(IntCC::Equal, result, JIT_FAULT as i64);
+    let status = builder.ins().select(is_fault, faulted, completed);
+    builder.ins().return_(&[status]);
 
     builder.switch_to_block(bad_abi);
     builder.set_cold_block(bad_abi);
@@ -2333,7 +2348,7 @@ fn compile_stmt(
                 "nulang_obj_set",
                 &[arr_val, idx_val, src_val],
             )?;
-            Ok(())
+            emit_fault_status_check(builder, helpers)
         }
         mir::Stmt::Emit { event, args } => {
             // `emit Event(args)` routes through `nulang_aot_emit_N`, which
@@ -2507,7 +2522,9 @@ fn compile_rvalue(
                     })
                     .collect::<AotResult<Vec<_>>>()?;
             let call = builder.ins().call(callee_ref, &arg_vals);
-            Ok(builder.inst_results(call)[0])
+            let result = builder.inst_results(call)[0];
+            emit_return_on_fault(builder, result);
+            Ok(result)
         }
 
         mir::RValue::Closure { func, captures } => {
@@ -3168,7 +3185,10 @@ fn compile_rvalue(
             call_args.push(behavior_val);
             call_args.extend(arg_vals);
             let helper = format!("nulang_aot_ask_{}", args.len());
-            call_helper(builder, helpers, &helper, &call_args)
+            let reply = call_helper(builder, helpers, &helper, &call_args)?;
+            // The asked behavior may itself be native and may have faulted.
+            emit_fault_status_check(builder, helpers)?;
+            Ok(reply)
         }
         mir::RValue::Resume(..) => Err(AotCompileError::Unsupported(
             "Resume: effect-continuation resume requires the bytecode backend (unavailable with --backend native)".into(),
@@ -3230,8 +3250,7 @@ fn compile_const(
 // ---------------------------------------------------------------------------
 
 /// Add/subtract/multiply unboxed ints. A result outside the 48-bit range calls
-/// the runtime helper to record the fault, which the AOT driver reports when
-/// the entry point returns; until then execution continues on the wrapped value.
+/// the runtime helper to record the fault and returns from the function.
 fn emit_checked_int(
     builder: &mut FunctionBuilder,
     helpers: &HashMap<&str, FuncRef>,
@@ -3266,8 +3285,13 @@ fn emit_checked_int(
     builder.seal_block(fault);
     let l = emit_tag_int(builder, lhs);
     let r = emit_tag_int(builder, rhs);
-    call_helper(builder, helpers, helper, &[l, r])?;
-    builder.ins().jump(ok, &[]);
+    let func_ref = helpers
+        .get(helper)
+        .copied()
+        .ok_or_else(|| AotCompileError::Internal(format!("helper {helper} not registered")))?;
+    builder.ins().call(func_ref, &[l, r]);
+    let marker = builder.ins().iconst(types::I64, JIT_FAULT as i64);
+    builder.ins().return_(&[marker]);
     builder.switch_to_block(ok);
     builder.seal_block(ok);
     Ok(normalized)
@@ -3675,6 +3699,36 @@ fn compile_unary(
     }
 }
 
+/// Return `JIT_FAULT` from the current function if `result` is that marker, so
+/// a fault unwinds through every native caller before anything else runs. The
+/// marker is neither a valid tagged value nor a sign-extended 48-bit int, so it
+/// is unambiguous in both the boxed and the unboxed calling convention.
+fn emit_return_on_fault(builder: &mut FunctionBuilder, result: Value) {
+    let faulted = builder
+        .ins()
+        .icmp_imm(IntCC::Equal, result, JIT_FAULT as i64);
+    let fault = builder.create_block();
+    let ok = builder.create_block();
+    builder.set_cold_block(fault);
+    builder.ins().brif(faulted, fault, &[], ok, &[]);
+    builder.switch_to_block(fault);
+    builder.seal_block(fault);
+    builder.ins().return_(&[result]);
+    builder.switch_to_block(ok);
+    builder.seal_block(ok);
+}
+
+/// Return from the current function if the preceding call recorded a fault it
+/// could not signal through its result.
+fn emit_fault_status_check(
+    builder: &mut FunctionBuilder,
+    helpers: &HashMap<&str, FuncRef>,
+) -> AotResult<()> {
+    let zero = builder.ins().iconst(types::I64, 0);
+    call_helper(builder, helpers, "nulang_fault_status", &[zero])?;
+    Ok(())
+}
+
 fn call_helper(
     builder: &mut FunctionBuilder,
     helpers: &HashMap<&str, FuncRef>,
@@ -3686,7 +3740,9 @@ fn call_helper(
         .copied()
         .ok_or_else(|| AotCompileError::Internal(format!("helper {} not registered", name)))?;
     let call = builder.ins().call(func_ref, args);
-    Ok(builder.inst_results(call)[0])
+    let result = builder.inst_results(call)[0];
+    emit_return_on_fault(builder, result);
+    Ok(result)
 }
 
 /// Call a void-returning runtime helper function by name.

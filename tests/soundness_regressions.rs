@@ -1,8 +1,7 @@
 //! Regressions for guarantees the type system and durable runtime advertise.
 //!
 //! Each program runs through the real `nulang` binary in its own directory, so
-//! durable state cannot leak between tests. The one `#[ignore]`d test records
-//! a remaining gap: `Int` is specified as 64-bit but encoded in 48.
+//! durable state cannot leak between tests.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -236,19 +235,25 @@ perform IO.print(pure())
 
 // --- 4. Integers -----------------------------------------------------------
 
+#[track_caller]
+fn assert_wide_int_rejected(source: &str) {
+    let out = run(source);
+    assert!(!out.ok, "program was accepted; stdout: {:?}", out.stdout);
+    assert!(out.stdout.is_empty(), "printed: {:?}", out.stdout);
+    assert!(out.stderr.contains("140737488355327"), "{}", out.stderr);
+}
+
+// The spec says `Int` is i64, but values are stored in 48 bits. Until that
+// changes, a value that does not fit must be rejected rather than truncated.
 #[test]
-#[ignore = "needs RFC: Int is specified as i64 but stored in 48 bits"]
-fn int_is_sixty_four_bits() {
-    let src = r#"
-let micros: Int = 1798756440000000
-perform IO.print(micros)
-perform IO.print(3000000000 * 100000)
-perform IO.print(9223372036854775807)
-"#;
-    assert_prints(
-        &run(src),
-        &["1798756440000000", "300000000000000", "9223372036854775807"],
-    );
+fn ints_wider_than_48_bits_are_rejected() {
+    for src in [
+        "perform IO.print(1798756440000000)",
+        "perform IO.print(9223372036854775807)",
+        "perform IO.print(3000000000 * 100000)",
+    ] {
+        assert_wide_int_rejected(src);
+    }
 }
 
 // --- 5. Types --------------------------------------------------------------
@@ -455,4 +460,33 @@ fn borrowing_an_iso_does_not_move_it() {
         "{}",
         out.stderr
     );
+}
+
+#[test]
+fn scalars_read_out_of_an_iso_can_be_copied() {
+    for src in [
+        "let r = &iso { n: 1 } in let n = r.n in let copy = n in perform IO.print(n + copy)",
+        "let r = &iso { n: 0 } in let n = r.n + 1 in let copy = n in perform IO.print(n + copy)",
+    ] {
+        assert_prints(&run(src), &["2"]);
+    }
+}
+
+#[test]
+fn native_faults_stop_the_program() {
+    let overflow = "fn f(x: Int) -> Int { x + 1 }\nfn main() { let y = f(140737488355327)";
+    let divide = "fn f(x: Int) -> Int { x / 0 }\nfn main() { let y = f(1)";
+    let store = "fn main() { let y = 1\n let a = [1]\n a[4] = 2";
+    let closure =
+        "fn call(g: (Int) -> Int) -> Int { g(1) }\nfn main() { let y = call(fn(x: Int) { x / 0 })";
+    for body in [overflow, divide, store, closure] {
+        let src = format!("{body}\n perform IO.print(7)\n y }}");
+        let out = Sandbox::new().run_with(&["--backend", "native"], &src);
+        assert!(!out.ok, "must fault: {src}");
+        assert!(
+            out.stdout.is_empty(),
+            "ran on after the fault: {src}\n{:?}",
+            out.stdout
+        );
+    }
 }

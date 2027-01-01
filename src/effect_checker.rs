@@ -1736,6 +1736,11 @@ pub struct CapabilityAnalyzer {
     /// Names bound to actor handles (`let a = spawn ..`, and rebinds of one).
     /// Handles are shareable addresses, so rebinding them is not a move.
     actor_handles: FxHashSet<String>,
+    /// Names bound to a value computed or projected from an `iso` (`r.n`,
+    /// `xs[0]`, `a + b`). Capability inference gives these the capability of
+    /// the whole, but they are usually scalars copied out of it, and this
+    /// analysis has no types to tell. Rebinding them is not treated as a move.
+    projections: FxHashSet<String>,
     /// For each module function, which parameters take unique ownership.
     owning_params: FxHashMap<String, Vec<bool>>,
 }
@@ -1774,6 +1779,16 @@ fn rebound_var(expr: &Expr) -> Option<(&str, Span)> {
     }
 }
 
+/// Whether `expr` reads a part of a value or computes a new one from it.
+fn is_projection(expr: &Expr) -> bool {
+    match peel_annotations(expr) {
+        Expr::FieldAccess { .. } | Expr::Index { .. } => true,
+        Expr::Binary { op, .. } => *op != BinOp::Assign,
+        Expr::Unary { op, .. } => matches!(op, UnOp::Neg | UnOp::Not),
+        _ => false,
+    }
+}
+
 impl CapabilityAnalyzer {
     /// Create a new capability analyzer.
     pub fn new() -> Self {
@@ -1782,6 +1797,7 @@ impl CapabilityAnalyzer {
             consumed_spans: Vec::new(),
             first_consumed: FxHashMap::default(),
             actor_handles: FxHashSet::default(),
+            projections: FxHashSet::default(),
             owning_params: FxHashMap::default(),
         }
     }
@@ -1878,7 +1894,10 @@ impl CapabilityAnalyzer {
     ) -> NuResult<()> {
         // Linear sources were already consumed by the reference itself.
         if let Some((name, span)) = rebound_var(expr) {
-            if ctx.lookup(name) == Capability::Iso && !self.actor_handles.contains(name) {
+            if ctx.lookup(name) == Capability::Iso
+                && !self.actor_handles.contains(name)
+                && !self.projections.contains(name)
+            {
                 self.consume_if_iso(name, span, consumed)?;
             }
         }
@@ -2055,7 +2074,17 @@ impl CapabilityAnalyzer {
                     Some((src, _)) => self.actor_handles.contains(src),
                     None => matches!(peel_annotations(value), Expr::Spawn { .. }),
                 };
+                let is_projection = match source {
+                    Some((src, _)) => self.projections.contains(src),
+                    None => is_projection(value),
+                };
                 self.move_if_iso(ctx, value, consumed)?;
+                let outer_projection = self.projections.contains(name);
+                if is_projection {
+                    self.projections.insert(name.clone());
+                } else {
+                    self.projections.remove(name);
+                }
                 if is_actor_handle {
                     self.actor_handles.insert(name.clone());
                 } else {
@@ -2068,6 +2097,11 @@ impl CapabilityAnalyzer {
                 // consumption is scope-local and never leaks out.
                 let outer_consumed = consumed.remove(name);
                 let result = self.infer_cap_tracked(&body_ctx, body, consumed);
+                if outer_projection {
+                    self.projections.insert(name.clone());
+                } else {
+                    self.projections.remove(name);
+                }
                 // A bare rebind (`let a = x` or `let a = consume x`) is
                 // transparent: evaluating `value` already discharged the
                 // source binding's own obligation (via `consume_linear` in

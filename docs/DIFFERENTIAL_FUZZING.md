@@ -214,8 +214,8 @@ checked 48-bit arithmetic is Frozen-tier surface — this is a Sev-1
 correctness gap, not a fuzzer artifact.
 
 **Resolved 2026-12-31: checked everywhere.** All backends share
-`src/checked_int.rs`. JIT regions return as soon as an operation faults. The
-native backend reports the first fault when the entry point returns. The smoke
+`src/checked_int.rs`. JIT regions and native
+functions return as soon as an operation faults. The smoke
 test now requires zero `known_overflow` divergences.
 
 #### Finding 2 (fixed in generator): float division by zero — interp nil vs AOT value

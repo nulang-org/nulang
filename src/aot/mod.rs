@@ -977,7 +977,7 @@ macro_rules! define_aot_perform {
                         "Unhandled effect: '{}.{}'",
                         effect, op
                     ));
-                    crate::vm::Value::nil().as_raw()
+                    crate::jit::runtime::JIT_FAULT
                 }
             }
         }
@@ -1114,6 +1114,7 @@ pub fn dispatch_aot_runtime_behavior(
     let saved_helpers = crate::jit::runtime::save_aot_helper_thread_state();
     let saved_module = AOT_MODULE_CTX.with(|cell| *cell.borrow());
     let saved_runtime = AOT_RUNTIME_CTX.with(|cell| cell.get());
+    let outer_error = crate::jit::runtime::aot_take_pending_error();
 
     // SAFETY: AotDispatchTarget.module points into Runtime::aot_module_storage,
     // whose boxed modules remain stable for the Runtime lifetime. The runtime
@@ -1131,6 +1132,18 @@ pub fn dispatch_aot_runtime_behavior(
     crate::jit::runtime::restore_aot_helper_thread_state(saved_helpers);
     AOT_RUNTIME_CTX.with(|cell| cell.set(saved_runtime));
     AOT_MODULE_CTX.with(|cell| *cell.borrow_mut() = saved_module);
+
+    // A fault ends this behavior only. Inside another native frame it belongs
+    // to that frame, which checks the slot next; from the scheduler there is
+    // no such frame, so report it here rather than leak it into a later run.
+    let error = crate::jit::runtime::aot_take_pending_error();
+    if saved_module.is_null() {
+        if let Some(error) = &error {
+            tracing::error!(actor_id, %error, "native actor behavior faulted");
+        }
+    } else if let Some(error) = outer_error.or(error) {
+        crate::jit::runtime::aot_set_pending_error(error);
+    }
     status
 }
 
