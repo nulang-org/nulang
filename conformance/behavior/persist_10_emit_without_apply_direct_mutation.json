@@ -1,1 +1,1 @@
-{ "exit_code": 0, "stdout": "11" }
+{"exit_code": 4, "stdout": "", "stderr": "can only change in an `apply` handler"}

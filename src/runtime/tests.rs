@@ -2284,7 +2284,12 @@ fn test_event_sourced_counter_replays_from_event_log() {
         models,
     );
 
+    // Compiled `emit` runs the inlined apply handler, then records the event.
     for i in 0..5 {
+        rt.actors
+            .get_mut(&actor_id)
+            .unwrap()
+            .set_state_field("counter", Value::int(i + 1));
         rt.emit_event(actor_id, "Incremented", &[Value::int(i)]);
     }
 

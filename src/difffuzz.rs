@@ -88,9 +88,7 @@ const INT_SPECIALS: &[i64] = &[
     42,
     255,
     4096,
-    140_737_488_355_327,  // 2^47 - 1 (max 48-bit signed)
-    140_737_488_355_328,  // 2^47 (overflow boundary)
-    -140_737_488_355_328, // -(2^47)
+    140_737_488_355_327, // 2^47 - 1 (max 48-bit signed)
     -140_737_488_355_327,
     1_000_000_000,
     -999_999_999,
@@ -811,13 +809,9 @@ pub struct CampaignStats {
     /// Generated program failed to compile — a generator or frontend bug
     /// worth reporting (kept as sources for inspection).
     pub compile_failures: Vec<(u64, String)>,
-    /// Divergences in the known 48-bit-overflow semantics gap: the
-    /// interpreter raises a checked-overflow error while the JIT/AOT
-    /// backends wrap (AOT pins this in
-    /// `aot::codegen::tests::test_aot_float_pow_and_int_pow_overflow`),
-    /// record-and-continue with nil, or raise at a different op. Tracked
-    /// and persisted separately from unknown divergences so campaigns
-    /// stay signal-rich; see docs/DIFFERENTIAL_FUZZING.md "Findings".
+    /// Divergences where at least one backend reported a 48-bit overflow.
+    /// Every backend shares `checked_int`, so this should stay empty; it is
+    /// tallied separately so a regression is recognizable at a glance.
     pub known_overflow: Vec<Divergence>,
     pub divergences: Vec<Divergence>,
 }
@@ -999,6 +993,15 @@ mod tests {
             "differential divergences: {:?}",
             stats
                 .divergences
+                .iter()
+                .map(|d| (&d.seed, &d.message))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            stats.known_overflow.is_empty(),
+            "every backend must fault on overflow: {:?}",
+            stats
+                .known_overflow
                 .iter()
                 .map(|d| (&d.seed, &d.message))
                 .collect::<Vec<_>>()

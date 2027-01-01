@@ -750,6 +750,7 @@ pub fn compile_bytecode_region(
             OpCode::ArrLoad => {
                 emit_arr_load(
                     &mut builder,
+                    helpers[&RuntimeHelper::IndexFault],
                     regs_ptr,
                     instr.op1 as usize,
                     instr.op2 as usize,
@@ -766,6 +767,12 @@ pub fn compile_bytecode_region(
                     instr.op3,
                     RuntimeHelper::ArrStore,
                 );
+                let unused = builder.ins().iconst(types::I64, 0);
+                let status = builder
+                    .ins()
+                    .call(helpers[&RuntimeHelper::FaultStatus], &[unused]);
+                let status = builder.inst_results(status)[0];
+                emit_return_on_fault(&mut builder, status);
             }
             OpCode::ArrLen => {
                 emit_reg_call3(
@@ -867,6 +874,7 @@ use crate::jit::typed_compiler::{emit_const, load_reg, store_reg};
 
 pub(crate) fn emit_arr_load(
     builder: &mut FunctionBuilder,
+    index_fault: FuncRef,
     regs_ptr: Value,
     arr_reg: usize,
     idx_reg: usize,
@@ -876,10 +884,9 @@ pub(crate) fn emit_arr_load(
     let arr_val = load_reg(builder, regs_ptr, arr_reg);
     let idx_val = load_reg(builder, regs_ptr, idx_reg);
 
-    // Interpreter parity (vm.rs `OpCode::ArrLoad`): the load yields nil
-    // unless the array register holds a non-null heap pointer to an
-    // Array-typed object AND the index is in bounds — never a raw
-    // dereference. The `#[repr(C)]` `OrcaHeader` sits immediately before
+    // Interpreter parity (vm.rs `OpCode::ArrLoad`): an index outside the array
+    // faults, and a register that does not hold an Array yields nil — never a
+    // raw dereference. The `#[repr(C)]` `OrcaHeader` sits immediately before
     // the payload pointer; field offsets come from `offset_of!` so they
     // track the struct layout.
     let header_size = builder
@@ -900,6 +907,8 @@ pub(crate) fn emit_arr_load(
     let bounds_blk = builder.create_block();
     let load_blk = builder.create_block();
     let nil_blk = builder.create_block();
+    let oob_blk = builder.create_block();
+    builder.set_cold_block(oob_blk);
     let merge_blk = builder.create_block();
 
     builder
@@ -941,7 +950,11 @@ pub(crate) fn emit_arr_load(
     let zero = builder.ins().iconst(types::I64, 0);
     let idx_raw = builder.ins().select(is_int, idx_sext, zero);
     let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, idx_raw, len);
-    builder.ins().brif(in_bounds, load_blk, &[], nil_blk, &[]);
+    builder.ins().brif(in_bounds, load_blk, &[], oob_blk, &[]);
+
+    builder.switch_to_block(oob_blk);
+    builder.ins().call(index_fault, &[idx_raw, len]);
+    builder.ins().return_(&[]);
 
     // In bounds: load the tagged Value at arr_ptr + idx * 8.
     builder.switch_to_block(load_blk);
@@ -951,7 +964,7 @@ pub(crate) fn emit_arr_load(
     store_reg(builder, regs_ptr, dst, result);
     builder.ins().jump(merge_blk, &[]);
 
-    // Any failed check produces nil, exactly like the interpreter.
+    // Not an array: nil, exactly like the interpreter.
     builder.switch_to_block(nil_blk);
     store_reg(builder, regs_ptr, dst, nil_bits);
     builder.ins().jump(merge_blk, &[]);
@@ -962,8 +975,50 @@ pub(crate) fn emit_arr_load(
     builder.seal_block(bounds_blk);
     builder.seal_block(load_blk);
     builder.seal_block(nil_blk);
+    builder.seal_block(oob_blk);
     builder.seal_block(merge_blk);
     builder.switch_to_block(merge_blk);
+}
+
+/// Helpers that return [`JIT_FAULT`](crate::jit::runtime::JIT_FAULT) when the
+/// operation has no representable result.
+fn can_fault(helper: RuntimeHelper) -> bool {
+    matches!(
+        helper,
+        RuntimeHelper::IAdd
+            | RuntimeHelper::ISub
+            | RuntimeHelper::IMul
+            | RuntimeHelper::IDiv
+            | RuntimeHelper::IMod
+            | RuntimeHelper::INeg
+            | RuntimeHelper::IInc
+            | RuntimeHelper::IDec
+            | RuntimeHelper::Pow
+    )
+}
+
+/// Leave the region immediately if `result` is the fault marker. The VM finds
+/// the recorded error on return, so nothing after the fault may execute.
+pub(crate) fn emit_return_on_fault(builder: &mut FunctionBuilder, result: Value) {
+    let faulted =
+        builder
+            .ins()
+            .icmp_imm(IntCC::Equal, result, crate::jit::runtime::JIT_FAULT as i64);
+    emit_return_if(builder, faulted);
+}
+
+/// Return from the region when `cond` is true; otherwise continue in a new
+/// block that becomes the current one.
+pub(crate) fn emit_return_if(builder: &mut FunctionBuilder, cond: Value) {
+    let fault = builder.create_block();
+    let ok = builder.create_block();
+    builder.set_cold_block(fault);
+    builder.ins().brif(cond, fault, &[], ok, &[]);
+    builder.switch_to_block(fault);
+    builder.seal_block(fault);
+    builder.ins().return_(&[]);
+    builder.switch_to_block(ok);
+    builder.seal_block(ok);
 }
 
 fn emit_binop(
@@ -982,6 +1037,9 @@ fn emit_binop(
         .expect("runtime helper not registered in helpers map");
     let call = builder.ins().call(func_ref, &[a, b]);
     let result = builder.inst_results(call)[0];
+    if can_fault(helper) {
+        emit_return_on_fault(builder, result);
+    }
     store_reg(builder, regs_ptr, dst, result);
 }
 
@@ -999,6 +1057,9 @@ fn emit_unary(
         .expect("runtime helper not registered in helpers map");
     let call = builder.ins().call(func_ref, &[a]);
     let result = builder.inst_results(call)[0];
+    if can_fault(helper) {
+        emit_return_on_fault(builder, result);
+    }
     store_reg(builder, regs_ptr, dst, result);
 }
 fn emit_self_unary(

@@ -21,6 +21,25 @@
 - **Cursor commits append to `cursors.log`** (one `fdatasync`, compacted into `cursors.json`), and wildcard subscriptions are matched through a token trie.
 - **Local appends are refused on replicated streams**, and a stream store can be opened by only one writer.
 
+### Soundness: faults, durable identity, effects and ownership — 2026-12-31
+**Programs that change behaviour**
+- **Integer operations without a representable result now fault on every backend** instead of wrapping or yielding `nil`: division or modulo by zero, overflow of the 48-bit encoding, and negative exponents. Out-of-range integer literals are compile errors. `Float.to_int` saturates and `String.to_int` returns 0 for out-of-range text.
+- **Array reads and writes outside the array fault** instead of yielding `nil` or being ignored.
+- **`emit` changes state only through `apply`.** It no longer adds 1 to every event-sourced field.
+- **Assigning an event-sourced field outside `apply` is a compile error.** The write was lost on restart. Use `state durable`, or `emit` an event.
+- **`spawn T {} as "name"` now determines durable identity.** The name was parsed and discarded, so state followed spawn order. State saved by earlier versions under a spawn-order id is not found under the new one.
+- **Calls through an untyped actor reference are checked** against the one actor that declares the behavior. An undeclared behavior is a compile error; it used to run behavior 0.
+- **Naming an effectful function as a value charges its effects**, so a `! {}` function can no longer launder them through a callback.
+- **`iso` values move** when rebound, assigned, stored in a record, tuple, array or variant, or passed to an owning parameter.
+
+**Also**
+- New warning `W0201` for durable actors spawned without a name; `--deny-warnings` makes it an error.
+- SIMD loop promotion is disabled. The vector compiler had no bounds or overflow checks.
+- **Hot loops over untyped string or float values keep their type.** The JIT assumed every `+`, `-` and `*` result was an `Int`, so `"ab" + "c"` doubled in a hot loop printed a number.
+- Tight integer loops are about 20–45% slower in the JIT because of the added checks.
+- The native backend no longer multiplies or adds floats as integers when its type metadata is wrong.
+- Conformance cases each run with their own durable store.
+
 ### Dependency audit clean — 2026-12-31
 - **`cargo audit` passes again**, from 45 vulnerabilities to none reported, and `.cargo/audit.toml` shrinks from nine ignored advisories to three. Most came from compatible lockfile updates (`wasmtime`, `tokio`, `serde_json`, `url`, `rustix`, `rustls-webpki`, `curve25519-dalek` and others).
 - **Local SQLite moves from libSQL's bundled engine (3.47.0) to rusqlite's (3.54.1)** for both `LibsqlStore` and the AI store, fixing RUSTSEC-2026-0459. The two engines cannot be linked together. Existing database files open unchanged.

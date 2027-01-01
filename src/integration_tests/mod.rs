@@ -3194,6 +3194,10 @@ match { a: 2, b: 9 } with {
         let source = r#"
             persistent actor EventCounter {
                 state event_sourced count: Int = 0
+                events
+                    | Incremented()
+                apply
+                    | Incremented() => self.count = self.count + 1
                 behavior inc() {
                     emit Incremented()
                 }
@@ -3228,29 +3232,6 @@ match { a: 2, b: 9 } with {
         assert_eq!(actor.event_log[0].0, "Incremented");
     }
 
-    /// PLAN.md bullet 8 (persistence recovery correctness): does recovery
-    /// of an `event_sourced` field with an `apply` handler reproduce the
-    /// value a never-crashed run would reach? It does not -- see
-    /// SPEC2.md §9.6's "Implementation status" note for full analysis.
-    /// This test pins the CURRENT (buggy) recovered value so a silent
-    /// regression or silent fix is caught either way, rather than
-    /// leaving the gap purely as a documentation claim.
-    ///
-    /// Baseline (no crash): `entity Counter` with
-    /// `apply | Incremented(by) => self.count = self.count + by`, sent
-    /// `increment(3)` then `increment(4)`, reaches count = 9 -- this
-    /// matches `persist_07_emit_accumulates_across_sends.nula`'s real
-    /// captured output (apply computes `count + by`, plus an
-    /// unconditional "+1" every `event_sourced` field gets per emit,
-    /// see `persist_08_emit_bumps_all_event_sourced.json`).
-    ///
-    /// With a crash-and-recover between the two sends, recovery ignores
-    /// the first event's `by = 3` entirely (it only counts "one event
-    /// happened": `recover_actor` reconstructs `event_sourced` fields as
-    /// a bare count of persisted `EventEntry` rows, never running the
-    /// `apply` handler against their `args`), landing on 1 instead of
-    /// the live value of 4. The second send then applies on top of that
-    /// wrong base, landing the whole run on 6 instead of 9.
     /// EventSourced fields with non-trivial `apply` handlers survive
     /// crash + recovery: `emit_event` persists the post-apply field value
     /// and `recover_actor` restores it (SPEC2 §9.6; was a bare event
@@ -3306,8 +3287,8 @@ match { a: 2, b: 9 } with {
             .and_then(|v| v.as_int())
             .unwrap();
         assert_eq!(
-            baseline_count, 9,
-            "sanity: must match persist_07 conformance case's real captured output"
+            baseline_count, 7,
+            "apply adds 3 then 4; emit itself must not change state"
         );
 
         // Same two messages, but with a crash+recover in between them.
@@ -3329,9 +3310,8 @@ match { a: 2, b: 9 } with {
                 .unwrap()
                 .get_state_field("count")
                 .and_then(|v| v.as_int()),
-            Some(4),
-            "live (pre-crash) value after one increment(3): apply's 0+3, \
-             plus the unconditional +1 bump"
+            Some(3),
+            "live (pre-crash) value after one increment(3)"
         );
 
         let rt2 = Rc::new(RefCell::new(Runtime::new()));
@@ -3346,7 +3326,7 @@ match { a: 2, b: 9 } with {
         assert_eq!(
             rt2.borrow().actors.get(&actor_id).unwrap()
                 .get_state_field("count").and_then(|v| v.as_int()),
-            Some(4),
+            Some(3),
             "recovered value: apply handler now runs before emit, snapshot captures post-apply value"
         );
 
@@ -3362,7 +3342,7 @@ match { a: 2, b: 9 } with {
             .and_then(|v| v.as_int())
             .unwrap();
         assert_eq!(
-            recovered_count, 9,
+            recovered_count, 7,
             "recovered and continued: reaches {baseline_count} like the never-crashed baseline"
         );
     }
@@ -9828,13 +9808,10 @@ match { a: 2, b: 9 } with {
                 Some(-0.32),
                 "wasm neg of computed float must match interpreter"
             );
-            // Int pow overflow wraps (wrapping_mul), not nil.
-            let val = run_source_to_value("1000000000 ** 1000000000").expect("run");
-            assert_eq!(
-                val.as_int(),
-                Some(0),
-                "wasm int pow overflow must wrap, not nil"
-            );
+            let err = run_source_to_value("1000000000 ** 1000000000")
+                .expect_err("int pow overflow faults")
+                .to_string();
+            assert!(err.contains("integer overflow"), "{err}");
         }
 
         #[test]
@@ -10173,6 +10150,7 @@ match { a: 2, b: 9 } with {
                     behavior_idx: 0,
                     init: vec![],
                     target_node: Some(node),
+                    stable_name: None,
                     capabilities: vec![],
                 },
             );
@@ -10349,14 +10327,15 @@ match { a: 2, b: 9 } with {
 
         #[test]
         fn test_wasm_run_array_oob() {
-            // Out-of-range and negative array indices must yield nil, not
-            // garbage. In-range access still works.
-            let v =
-                run_source_to_value(r#"fn f() -> Int { let a = [1, 2]; a[5] } f()"#).expect("run");
-            assert!(v.is_nil(), "a[5] must be nil, got {:?}", v.as_int());
-            let v =
-                run_source_to_value(r#"fn f() -> Int { let a = [1, 2]; a[-1] } f()"#).expect("run");
-            assert!(v.is_nil(), "a[-1] must be nil");
+            for src in [
+                "fn f() -> Int { let a = [1, 2]; a[5] } f()",
+                "fn f() -> Int { let a = [1, 2]; a[-1] } f()",
+            ] {
+                let err = run_source_to_value(src)
+                    .expect_err("must fault")
+                    .to_string();
+                assert!(err.contains("index out of bounds"), "{err}");
+            }
             let v = run_source_to_value(r#"fn f() -> Int { let a = [1, 2]; a[0] + a[1] } f()"#)
                 .expect("run");
             assert_eq!(v.as_int(), Some(3), "in-range access must still work");
@@ -10454,7 +10433,7 @@ match { a: 2, b: 9 } with {
 
         #[test]
         fn test_entity_with_events_compiles() {
-            let source = "entity Counter { state count: Int = 0 events | Incremented(by: Int) | Decremented(by: Int) behavior inc(by: Int) { self.count = self.count + by } }";
+            let source = "entity Counter { state count: Int = 0 events | Incremented(by: Int) | Decremented(by: Int) behavior inc(by: Int) { emit Incremented(by) } }";
             let result = run_source_new(source);
             assert!(
                 result.is_ok(),
@@ -10465,7 +10444,7 @@ match { a: 2, b: 9 } with {
 
         #[test]
         fn test_entity_with_apply_block_compiles() {
-            let source = "entity Counter { state count: Int = 0 events | Incremented(by: Int) apply | Incremented(by) => self.count = self.count + by behavior inc(by: Int) { self.count = self.count + by } }";
+            let source = "entity Counter { state count: Int = 0 events | Incremented(by: Int) apply | Incremented(by) => self.count = self.count + by behavior inc(by: Int) { emit Incremented(by) } }";
             let result = run_source_new(source);
             assert!(
                 result.is_ok(),
@@ -11332,15 +11311,9 @@ match { a: 2, b: 9 } with {
     }
 
     #[test]
-    fn test_pow_neg_exp_returns_nil() {
-        let result = run_source("2 ** -1");
-        assert!(result.is_ok(), "should compile: {:?}", result.err());
-        let (value, _ty) = result.unwrap();
-        assert!(
-            value.is_nil(),
-            "negative exponent should return nil, got {:?}",
-            value
-        );
+    fn test_pow_neg_exp_faults() {
+        let err = run_source("2 ** -1").expect_err("no Int result");
+        assert!(err.to_string().contains("negative exponent"), "{err}");
     }
 
     // ---------------------------------------------------------------

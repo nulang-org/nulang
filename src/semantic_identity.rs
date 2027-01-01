@@ -1112,6 +1112,7 @@ impl Encoder {
                 behavior_idx,
                 init,
                 target_node,
+                stable_name,
                 capabilities,
             } => {
                 self.byte(29);
@@ -1125,6 +1126,11 @@ impl Encoder {
                 self.len(capabilities.len());
                 for capability in capabilities {
                     self.string(capability);
+                }
+                // Appended only when present, so unnamed spawns keep their
+                // existing semantic identity.
+                if let Some(name) = stable_name {
+                    self.string(name);
                 }
             }
             RValue::Send {

@@ -7,8 +7,10 @@
 //! previous permissive behavior until an explicit protocol type is available.
 
 use crate::ast::{self, AstModule, Behavior, Decl, Expr, Literal, Param, Pattern};
-use crate::types::{NuError, NuResult, PrimitiveType, Span, Type};
-use rustc_hash::FxHashMap;
+use crate::types::{NuError, NuResult, NuWarning, PrimitiveType, Span, Type};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 #[derive(Debug, Clone)]
 struct BehaviorSig {
@@ -25,12 +27,17 @@ struct ActorProtocol {
     // the dynamic compatibility fallback until qualified/structural protocol
     // identities land.
     ambiguous: bool,
+    // State outlives the process, so the actor needs a stable identity.
+    persistent: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 struct Env {
     actors: FxHashMap<String, String>,
     current_actor: Option<String>,
+    // Fields of the enclosing durable actor that only `apply` may change.
+    event_sourced: Rc<FxHashSet<String>>,
+    warnings: Rc<RefCell<Vec<NuWarning>>>,
 }
 
 /// Clone a parsed module and enrich statically resolvable actor calls with type
@@ -45,6 +52,17 @@ pub fn annotate_module(module: &AstModule) -> NuResult<AstModule> {
     Ok(annotated)
 }
 
+/// Report durable actors spawned without `as "name"`. Their state is keyed by
+/// spawn order, so adding or reordering spawns attaches it to a different actor.
+pub fn unnamed_durable_spawns(module: &AstModule) -> Vec<NuWarning> {
+    let mut protocols = FxHashMap::default();
+    collect_protocols(&module.decls, &mut protocols);
+    let mut env = Env::default();
+    // Errors are reported by the type checker, which runs the same pass.
+    let _ = annotate_decls(&mut module.decls.clone(), &mut env, &protocols);
+    env.warnings.take()
+}
+
 fn collect_protocols(decls: &[Decl], out: &mut FxHashMap<String, ActorProtocol>) {
     for decl in decls {
         match decl {
@@ -52,9 +70,12 @@ fn collect_protocols(decls: &[Decl], out: &mut FxHashMap<String, ActorProtocol>)
                 name,
                 state_fields,
                 behaviors,
+                persistent,
                 ..
             } => {
-                insert_protocol(out, name, protocol_from_behaviors(behaviors, state_fields));
+                let mut protocol = protocol_from_behaviors(behaviors, state_fields);
+                protocol.persistent = *persistent;
+                insert_protocol(out, name, protocol);
             }
             Decl::StateMachine {
                 name,
@@ -314,10 +335,20 @@ fn annotate_decl(
             behaviors,
             init,
             initializer,
+            persistent,
             ..
         } => {
             let mut actor_env = env.clone();
             actor_env.current_actor = Some(name.clone());
+            if *persistent {
+                actor_env.event_sourced = Rc::new(
+                    state_fields
+                        .iter()
+                        .filter(|(_, model, _, _)| matches!(model, ast::StateModel::EventSourced))
+                        .map(|(field, _, _, _)| field.clone())
+                        .collect(),
+                );
+            }
             for (_, _, _, default) in state_fields {
                 annotate_expr(default, &actor_env, protocols)?;
             }
@@ -411,6 +442,22 @@ fn actor_name_for_expr(expr: &Expr, env: &Env) -> Option<String> {
     }
 }
 
+/// The only actor in the module that declares `behavior`, if there is exactly
+/// one. MIR lowering dispatches a call through an untyped reference to that
+/// behavior, so its signature is the one the arguments must satisfy.
+fn sole_actor_declaring(
+    behavior: &str,
+    protocols: &FxHashMap<String, ActorProtocol>,
+) -> Option<String> {
+    let mut owners = protocols
+        .iter()
+        .filter(|(_, protocol)| protocol.ambiguous || protocol.behaviors.contains_key(behavior));
+    match (owners.next(), owners.next()) {
+        (Some((name, protocol)), None) if !protocol.ambiguous => Some(name.clone()),
+        _ => None,
+    }
+}
+
 fn validate_call(
     actor: &Expr,
     behavior: &str,
@@ -419,7 +466,9 @@ fn validate_call(
     protocols: &FxHashMap<String, ActorProtocol>,
     span: Span,
 ) -> NuResult<Option<Type>> {
-    let Some(actor_name) = actor_name_for_expr(actor, env) else {
+    let Some(actor_name) =
+        actor_name_for_expr(actor, env).or_else(|| sole_actor_declaring(behavior, protocols))
+    else {
         return Ok(None);
     };
     let Some(protocol) = protocols.get(&actor_name) else {
@@ -508,6 +557,28 @@ fn qualify_known_behavior(
     if protocol.behaviors.contains_key(behavior.as_str()) {
         *behavior = format!("{}.{}", actor_name, behavior);
     }
+}
+
+/// Event-sourced state is rebuilt from the journal, so a write that does not go
+/// through `emit`/`apply` would be lost on the next restart.
+fn reject_event_sourced_write(target: &Expr, span: Span, env: &Env) -> NuResult<()> {
+    let Expr::FieldAccess { expr, field, .. } = target else {
+        return Ok(());
+    };
+    if !matches!(expr.as_ref(), Expr::SelfRef(_)) || !env.event_sourced.contains(field) {
+        return Ok(());
+    }
+    Err(NuError::TypeError {
+        msg: format!(
+            "event-sourced field '{field}' can only change in an `apply` handler; this write \
+             would be lost on restart. Either `emit` an event whose `apply` updates it, or \
+             declare it `state durable {field}`"
+        ),
+        span,
+        expected_type: None,
+        found_type: None,
+        similar_names: None,
+    })
 }
 
 fn annotate_expr(
@@ -608,7 +679,16 @@ fn annotate_expr(
             annotate_expr(arr, env, protocols)?;
             annotate_expr(idx, env, protocols)
         }
-        Expr::Binary { left, right, .. } => {
+        Expr::Binary {
+            op,
+            left,
+            right,
+            span,
+        } => {
+            // The parser represents `target = value` as a binary operator.
+            if *op == ast::BinOp::Assign {
+                reject_event_sourced_write(left, *span, env)?;
+            }
             annotate_expr(left, env, protocols)?;
             annotate_expr(right, env, protocols)
         }
@@ -630,7 +710,12 @@ fn annotate_expr(
             sealed_env.actors.retain(|name, _| names.contains(name));
             annotate_expr(body, &sealed_env, protocols)
         }
-        Expr::Assign { target, value, .. } => {
+        Expr::Assign {
+            target,
+            value,
+            span,
+        } => {
+            reject_event_sourced_write(target, *span, env)?;
             annotate_expr(target, env, protocols)?;
             annotate_expr(value, env, protocols)
         }
@@ -639,8 +724,19 @@ fn annotate_expr(
             init,
             positional_args,
             target_node,
+            register_as,
+            span,
             ..
         } => {
+            if let (Expr::Var(name, _), None, None) =
+                (actor_type.as_ref(), &register_as, &target_node)
+            {
+                if protocols.get(name).is_some_and(|p| p.persistent) {
+                    env.warnings
+                        .borrow_mut()
+                        .push(NuWarning::unnamed_durable_spawn(name, *span));
+                }
+            }
             annotate_expr(actor_type, env, protocols)?;
             for (_, value) in init {
                 annotate_expr(value, env, protocols)?;

@@ -1240,9 +1240,16 @@ impl MirCodegen {
                 behavior_idx,
                 init,
                 target_node,
+                stable_name,
                 capabilities,
             } => {
                 if let Some(node) = target_node {
+                    if stable_name.is_some() {
+                        return Err(compile_err(
+                            "spawn@node with a stable identity (`as \"name\"`) is unsupported until the distributed spawn protocol carries it",
+                            Span::default(),
+                        ));
+                    }
                     if !capabilities.is_empty() {
                         return Err(compile_err(
                             "spawn@node authority grants are unsupported until the distributed spawn protocol carries typed authority",
@@ -1292,6 +1299,9 @@ impl MirCodegen {
                         (*behavior_idx & 0xFF) as u8,
                         dst,
                     ));
+                    if let Some(name) = stable_name {
+                        self.module.spawn_stable_names.push((pc, name.clone()));
+                    }
                     if !authority_manifest.is_empty() {
                         self.module
                             .spawn_capability_grants
@@ -1802,15 +1812,13 @@ fn fold_binary_consts(bop: crate::ast::BinOp, a: &Constant, b: &Constant) -> Opt
     use Constant::{Bool, Float, Int, Nil, String as CString};
 
     Some(match (bop, a, b) {
-        // -- Int arithmetic (i64 wrapping; the constant pool truncates to
-        //    the same 48-bit payload the VM's Value::int produces) --
-        (BinOp::Add, Int(x), Int(y)) => RValue::Const(Int(x.wrapping_add(*y))),
-        (BinOp::Sub, Int(x), Int(y)) => RValue::Const(Int(x.wrapping_sub(*y))),
-        (BinOp::Mul, Int(x), Int(y)) => RValue::Const(Int(x.wrapping_mul(*y))),
-        (BinOp::Div, Int(_), Int(0)) => RValue::Const(Nil),
-        (BinOp::Div, Int(x), Int(y)) => RValue::Const(Int(x.wrapping_div(*y))),
-        (BinOp::Mod, Int(_), Int(0)) => RValue::Const(Nil),
-        (BinOp::Mod, Int(x), Int(y)) => RValue::Const(Int(x.wrapping_rem(*y))),
+        // -- Int arithmetic. An operation that would fault is left unfolded
+        //    so it faults if, and only if, it is actually executed. --
+        (BinOp::Add, Int(x), Int(y)) => RValue::Const(Int(crate::checked_int::add(*x, *y).ok()?)),
+        (BinOp::Sub, Int(x), Int(y)) => RValue::Const(Int(crate::checked_int::sub(*x, *y).ok()?)),
+        (BinOp::Mul, Int(x), Int(y)) => RValue::Const(Int(crate::checked_int::mul(*x, *y).ok()?)),
+        (BinOp::Div, Int(x), Int(y)) => RValue::Const(Int(crate::checked_int::div(*x, *y).ok()?)),
+        (BinOp::Mod, Int(x), Int(y)) => RValue::Const(Int(crate::checked_int::rem(*x, *y).ok()?)),
         // -- Float arithmetic (standard f64 ops; div/mod by 0.0 → nil,
         //    matching step_idiv/step_imod's `bf != 0.0` check) --
         (BinOp::Add, Float(x), Float(y)) => RValue::Const(Float(x + y)),

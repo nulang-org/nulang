@@ -242,6 +242,25 @@ fn compose_subst(s2: &Substitution, s1: &Substitution) -> Substitution {
 // Unification (Most General Unifier)
 // ---------------------------------------------------------------------------
 
+/// Reject integer literals the value encoding cannot hold; they would otherwise
+/// be silently truncated.
+fn check_int_literal(lit: &Literal, span: Span) -> NuResult<()> {
+    match lit {
+        Literal::Int(n) if !crate::value_layout::int48_in_range(*n) => Err(NuError::TypeError {
+            msg: format!(
+                "integer literal {n} is outside the supported Int range [{}, {}]",
+                crate::value_layout::INT48_MIN,
+                crate::value_layout::INT48_MAX
+            ),
+            span,
+            expected_type: None,
+            found_type: None,
+            similar_names: None,
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// Check if two effect rows are compatible (can be unified).
 /// For closed rows, they must have exactly the same effects.
 /// For open rows, we check that the fixed effects are compatible.
@@ -2253,7 +2272,8 @@ impl TypeChecker {
     // -----------------------------------------------------------------------
 
     /// Infer the type of a literal.
-    fn infer_literal(&mut self, lit: &Literal, _span: Span) -> NuResult<(Substitution, Type)> {
+    fn infer_literal(&mut self, lit: &Literal, span: Span) -> NuResult<(Substitution, Type)> {
+        check_int_literal(lit, span)?;
         let ty = match lit {
             Literal::Int(_) => Type::int(),
             Literal::Float(_) => Type::float(),

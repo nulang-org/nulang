@@ -266,37 +266,31 @@ impl CoreVM {
                 let a = value_layout::as_int_raw(self.frames[frame_idx].regs[op1 as usize]);
                 let b = value_layout::as_int_raw(self.frames[frame_idx].regs[op2 as usize]);
                 self.frames[frame_idx].regs[op3 as usize] =
-                    value_layout::tag_int(a.wrapping_add(b));
+                    value_layout::tag_int(crate::checked_int::add(a, b)?);
             }
             OpCode::ISub => {
                 let a = value_layout::as_int_raw(self.frames[frame_idx].regs[op1 as usize]);
                 let b = value_layout::as_int_raw(self.frames[frame_idx].regs[op2 as usize]);
                 self.frames[frame_idx].regs[op3 as usize] =
-                    value_layout::tag_int(a.wrapping_sub(b));
+                    value_layout::tag_int(crate::checked_int::sub(a, b)?);
             }
             OpCode::IMul => {
                 let a = value_layout::as_int_raw(self.frames[frame_idx].regs[op1 as usize]);
                 let b = value_layout::as_int_raw(self.frames[frame_idx].regs[op2 as usize]);
                 self.frames[frame_idx].regs[op3 as usize] =
-                    value_layout::tag_int(a.wrapping_mul(b));
+                    value_layout::tag_int(crate::checked_int::mul(a, b)?);
             }
             OpCode::IDiv => {
                 let a = value_layout::as_int_raw(self.frames[frame_idx].regs[op1 as usize]);
                 let b = value_layout::as_int_raw(self.frames[frame_idx].regs[op2 as usize]);
-                self.frames[frame_idx].regs[op3 as usize] = if b == 0 {
-                    value_layout::TAG_NIL
-                } else {
-                    value_layout::tag_int(a / b)
-                };
+                self.frames[frame_idx].regs[op3 as usize] =
+                    value_layout::tag_int(crate::checked_int::div(a, b)?);
             }
             OpCode::IMod => {
                 let a = value_layout::as_int_raw(self.frames[frame_idx].regs[op1 as usize]);
                 let b = value_layout::as_int_raw(self.frames[frame_idx].regs[op2 as usize]);
-                self.frames[frame_idx].regs[op3 as usize] = if b == 0 {
-                    value_layout::TAG_NIL
-                } else {
-                    value_layout::tag_int(a % b)
-                };
+                self.frames[frame_idx].regs[op3 as usize] =
+                    value_layout::tag_int(crate::checked_int::rem(a, b)?);
             }
             OpCode::INeg => {
                 let a = value_layout::as_int_raw(self.frames[frame_idx].regs[op1 as usize]);
@@ -310,11 +304,13 @@ impl CoreVM {
             }
             OpCode::IInc => {
                 let a = value_layout::as_int_raw(self.frames[frame_idx].regs[op1 as usize]);
-                self.frames[frame_idx].regs[op1 as usize] = value_layout::tag_int(a + 1);
+                self.frames[frame_idx].regs[op1 as usize] =
+                    value_layout::tag_int(crate::checked_int::add(a, 1)?);
             }
             OpCode::IDec => {
                 let a = value_layout::as_int_raw(self.frames[frame_idx].regs[op1 as usize]);
-                self.frames[frame_idx].regs[op1 as usize] = value_layout::tag_int(a - 1);
+                self.frames[frame_idx].regs[op1 as usize] =
+                    value_layout::tag_int(crate::checked_int::sub(a, 1)?);
             }
             OpCode::Shl => {
                 let a = value_layout::as_int_raw(self.frames[frame_idx].regs[op1 as usize]);

@@ -855,7 +855,11 @@ impl JitSession {
         use crate::jit::simd_analyzer::analyze_region;
         use crate::jit::simd_compiler::is_simd_supported;
 
-        if !is_simd_supported() {
+        // The vector compiler neither bounds-checks its arrays nor detects
+        // integer overflow, both of which must fault. Regions stay on the typed
+        // scalar tier until it does.
+        const VECTOR_TIER_CHECKS_FAULTS: bool = false;
+        if !VECTOR_TIER_CHECKS_FAULTS || !is_simd_supported() {
             return None;
         }
 

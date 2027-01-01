@@ -718,6 +718,11 @@ pub struct CodeModule {
     /// installs the set on the new actor for runtime enforcement.
     #[serde(default)]
     pub spawn_capability_grants: Vec<(usize, Vec<String>)>,
+    /// Stable identities from `spawn Foo {} as "name"`, keyed by the `Spawn`
+    /// instruction offset. The runtime derives the actor id from
+    /// `(actor type, name)` so durable state follows the name, not spawn order.
+    #[serde(default)]
+    pub spawn_stable_names: Vec<(usize, String)>,
     #[serde(default)]
     pub remote_spawn_init_fields: Vec<(usize, Vec<String>)>,
     /// Sorted (bytecode pc -> 1-indexed source line) for the DAP server's
@@ -753,6 +758,7 @@ impl CodeModule {
             entry_point: None,
             spawn_init_overrides: Vec::new(),
             spawn_capability_grants: Vec::new(),
+            spawn_stable_names: Vec::new(),
             remote_spawn_init_fields: Vec::new(),
             handler_tables: Vec::new(),
             actor_metadata: Vec::new(),

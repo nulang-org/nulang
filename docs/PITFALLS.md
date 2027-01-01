@@ -366,6 +366,46 @@ let pos = filter(fn(r) { r.x > 0 }, [{x: 1}, {x: -1}, {x: 2}])  // [{x:1}, {x:2}
 
 ---
 
+### 18. Event-sourced state changes only through `emit`
+
+`entity` state is `event_sourced` by default, and recovery rebuilds it from
+events. Assigning it directly is a compile error, because the write would be
+lost on restart.
+
+```nula
+// ❌
+entity Account {
+    state balance: Int = 0
+    behavior deposit(n: Int) { self.balance = self.balance + n }
+}
+
+// ✅ record an event …
+entity Account {
+    state balance: Int = 0
+    events
+        | Deposited(n: Int)
+    apply
+        | Deposited(n) => self.balance = self.balance + n
+    behavior deposit(n: Int) { emit Deposited(n) }
+}
+
+// ✅ … or use snapshot-based durable state
+entity Account {
+    state durable balance: Int = 0
+    behavior deposit(n: Int) { self.balance = self.balance + n }
+}
+```
+
+---
+
+### 19. Integer errors and bad indexes stop the program
+
+`10 / 0`, integer overflow, and `a[99]` on a short array raise a runtime fault
+instead of producing `nil`. Check the divisor or index first when it may be
+invalid. `Int` currently holds 48 bits, so microsecond timestamps do not fit.
+
+---
+
 ## Quick Idioms
 | Idiom | Snippet |
 |-------|---------|

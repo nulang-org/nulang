@@ -1,5 +1,5 @@
 organization Org {
-    state x: Int = 0
+    state durable x: Int = 0
     behavior set(v: Int) { self.x = v }
     behavior get() { self.x }
 }

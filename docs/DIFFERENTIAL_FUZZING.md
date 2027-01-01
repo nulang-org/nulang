@@ -211,9 +211,12 @@ divergence whose oracle message contains `exceeds the 48-bit range` into
 `fuzz/differential/crashers/known-overflow/`; the top-level crashers
 directory remains reserved for untriaged classes. Per PLAN.md Phase 1,
 checked 48-bit arithmetic is Frozen-tier surface — this is a Sev-1
-correctness gap, not a fuzzer artifact. It needs a deliberate semantic
-decision (checked-everywhere vs wrap-everywhere) plus a JIT/AOT
-implementation pass; it is not fixable as a small generator-side change.
+correctness gap, not a fuzzer artifact.
+
+**Resolved 2026-12-31: checked everywhere.** All backends share
+`src/checked_int.rs`. JIT regions and native
+functions return as soon as an operation faults. The smoke
+test now requires zero `known_overflow` divergences.
 
 #### Finding 2 (fixed in generator): float division by zero — interp nil vs AOT value
 

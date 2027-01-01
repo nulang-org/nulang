@@ -107,6 +107,7 @@ by `render_warning`/`format_warning` (src/diagnostic.rs) with a
 |---------|-------------------------------------------|--------------------------|
 | `W0101` | Deprecated `catch` expression (all forms) | `match` on `Ok`/`Error`, `?` under `T ! E` (RFC 0015) |
 | `W0102` | Deprecated `fail` expression              | `return Error(...)` under `T ! E` (RFC 0015) |
+| `W0201` | Durable actor spawned without a stable name; its state is matched by spawn order | `spawn T { .. } as "name"`, or `Grain("T", key)` for computed names |
 
 See `docs/MIGRATION_RFC_0015.md` for the `catch`/`fail` migration guide.
 

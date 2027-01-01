@@ -188,10 +188,10 @@ actor Counter {
 }
 
 fn main() {
-    // In a distributed runtime, pass the peer's node id (from its startup
-    // line). Without distribution this spawns locally, so the same file
-    // works for single-node development and tests.
-    let node_b = 4936869174725254492
+    // In a distributed runtime, this is the peer's node id; see the note
+    // below on which ids fit in an Int. Without distribution this spawns
+    // locally, so the same file works for single-node development and tests.
+    let node_b = 42
     let c = spawn@node_b Counter { count = 0 }
     send c inc()
     send c inc()
@@ -200,7 +200,7 @@ fn main() {
 ```
 
 :::note
-Node ids are random `u64`s, but `spawn@` takes the id as a Nulang `Int` (i64) — ids above `i64::MAX` cannot be written as integer literals. Passing the id in from outside the program (an argument, environment, or config value produced by your embedder) avoids the lottery.
+Node ids are `u64`s, but `spawn@` takes the id as a Nulang `Int`, which currently holds 48 bits (`-140737488355328` to `140737488355327`). Most ids printed by `nulang node`, including the one shown above, do not fit: written as a literal they are a compile error. Until `Int` is widened, `spawn@` can only target nodes whose id is in range.
 :::
 
 Today the CLI piece of this story is intentionally narrow: `nulang node` runs an **empty** network-enabled runtime (membership, gossip, CRDT sync, remote-spawn hosting), and embedding the `Runtime` in Rust is how spawnable behaviors and program logic get onto a node. A CLI flag for loading a module into a node, and bytecode-level remote spawn, are the known gaps.

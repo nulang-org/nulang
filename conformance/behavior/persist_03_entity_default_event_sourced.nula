@@ -1,6 +1,10 @@
 entity BankAccount {
     state balance: Int = 0
-    behavior deposit(amount: Int) { self.balance = self.balance + amount }
+    events
+        | Deposited(amount: Int)
+    apply
+        | Deposited(amount) => self.balance = self.balance + amount
+    behavior deposit(amount: Int) { emit Deposited(amount) }
     behavior get_balance() { self.balance }
 }
 fn main() {

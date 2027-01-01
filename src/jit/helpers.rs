@@ -180,6 +180,9 @@ define_helpers! {
     SafePoint => nulang_jit_safepoint_check, Unary,
     SetYield => nulang_jit_set_yield_pc, Unary,
     SetBranchExit => nulang_jit_set_branch_exit_pc, Unary,
+    // Fault reporting for operations with no representable result.
+    IndexFault => nulang_index_fault, Bin,
+    FaultStatus => nulang_fault_status, Unary,
     // Re-entrant direct call of a provably non-suspending callee from a
     // compiled region (see `nulang_jit_direct_call`).
     DirectCall => nulang_jit_direct_call, DirectCall,

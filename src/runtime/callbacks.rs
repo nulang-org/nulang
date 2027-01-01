@@ -72,8 +72,20 @@ pub(crate) fn spawn_with_site_authority(
         }
     };
 
-    match super::spawn::spawn_from_module_with_authority(rt, module, behavior_idx, init, &requested)
-    {
+    let stable_name = module
+        .spawn_stable_names
+        .iter()
+        .find(|(pc, _)| *pc == spawn_pc)
+        .map(|(_, name)| name.as_str());
+
+    match super::spawn::spawn_from_module_with_authority(
+        rt,
+        module,
+        behavior_idx,
+        init,
+        &requested,
+        stable_name,
+    ) {
         Ok(value) => value,
         Err(error) => {
             tracing::warn!(
@@ -873,7 +885,9 @@ impl crate::vm::ActorVmCallbacks for RuntimeVmCallbacks {
         }
         if effect_name == "Float" && op_name == Some("to_int") {
             let x = regs.first().and_then(|v| v.as_float()).unwrap_or(0.0);
-            return Some(crate::vm::Value::int(x as i64));
+            return Some(crate::vm::Value::int(crate::value_layout::float_to_int48(
+                x,
+            )));
         }
         if effect_name == "Float" && op_name == Some("to_string") {
             let x = regs.first().and_then(|v| v.as_float()).unwrap_or(0.0);
@@ -885,8 +899,7 @@ impl crate::vm::ActorVmCallbacks for RuntimeVmCallbacks {
                 constants,
                 *regs.first().unwrap_or(&crate::vm::Value::nil()),
             );
-            let n: i64 = s.parse().unwrap_or(0);
-            return Some(crate::vm::Value::int(n));
+            return Some(crate::vm::Value::int(crate::value_layout::parse_int48(&s)));
         }
         if effect_name == "String" && op_name == Some("to_float") {
             let s = crate::vm::resolve_value_string(
@@ -1689,7 +1702,9 @@ impl crate::vm::ActorVmCallbacks for BytecodeRuntimeCallbacks {
             }
             if effect_name == "Float" && op_name == Some("to_int") {
                 let x = regs.first().and_then(|v| v.as_float()).unwrap_or(0.0);
-                return Some(crate::vm::Value::int(x as i64));
+                return Some(crate::vm::Value::int(crate::value_layout::float_to_int48(
+                    x,
+                )));
             }
             if effect_name == "Float" && op_name == Some("to_string") {
                 let x = regs.first().and_then(|v| v.as_float()).unwrap_or(0.0);
@@ -1704,8 +1719,7 @@ impl crate::vm::ActorVmCallbacks for BytecodeRuntimeCallbacks {
                     constants,
                     *regs.first().unwrap_or(&crate::vm::Value::nil()),
                 );
-                let n: i64 = s.parse().unwrap_or(0);
-                return Some(crate::vm::Value::int(n));
+                return Some(crate::vm::Value::int(crate::value_layout::parse_int48(&s)));
             }
             if effect_name == "String" && op_name == Some("to_float") {
                 let s = crate::vm::resolve_value_string(

@@ -316,6 +316,8 @@ pub enum RValue {
         behavior_idx: usize,
         init: Vec<(String, RValue)>,
         target_node: Option<LocalId>,
+        /// Stable identity from `spawn Foo {} as "name"`.
+        stable_name: Option<String>,
         /// Spawn-time capability grant tokens (e.g. `Net::TcpOut(h:p)`).
         capabilities: Vec<String>,
     },
@@ -679,6 +681,7 @@ mod tests {
             behavior_idx: 0,
             init: vec![],
             target_node: None,
+            stable_name: None,
             capabilities: vec![],
         };
         let _ = RValue::Send {

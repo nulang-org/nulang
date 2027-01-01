@@ -348,6 +348,7 @@ fn try_spawn_from_module(
     behavior_idx: usize,
     init: Vec<(String, Value)>,
     initial_authority: Option<&AuthorityManifest>,
+    stable_name: Option<&str>,
 ) -> std::io::Result<Value> {
     rt.register_module_grains(module);
     let meta = module
@@ -369,6 +370,25 @@ fn try_spawn_from_module(
         None => ActorRole::Plain,
     };
 
+    // `spawn Foo {} as "name"`: the id is a pure function of (type, name), so
+    // the same entity finds its own durable state in every process.
+    let id = match (stable_name, meta) {
+        (Some(name), Some(meta)) => {
+            let id = super::grain::grain_actor_id(&super::grain::GrainId::new(&meta.name, name));
+            if let Some(live) = rt.actors.get(&id) {
+                if live.name == meta.name {
+                    return Ok(Value::actor_ref(id));
+                }
+                return Err(std::io::Error::other(format!(
+                    "stable identity '{}/{name}' collides with a live actor of type '{}'",
+                    meta.name, live.name
+                )));
+            }
+            id
+        }
+        _ => fresh_actor_id(),
+    };
+
     let id = if let Some(meta) = meta {
         let state_models: HashMap<String, StateModel> = meta
             .state_models
@@ -376,8 +396,9 @@ fn try_spawn_from_module(
             .map(|(name, model)| (name.clone(), map_ast_state_model(*model)))
             .collect();
         let defaults = meta.state_defaults.clone();
-        try_spawn_actor_with_models_for_schema(
+        try_spawn_actor_with_id(
             rt,
+            id,
             Box::new(move || {
                 let mut fields: Vec<(String, Value)> = defaults
                     .iter()
@@ -397,13 +418,15 @@ fn try_spawn_from_module(
             Some((module, meta.name.as_str())),
         )?
     } else {
-        try_spawn_actor_with_models(
+        try_spawn_actor_with_id(
             rt,
+            id,
             Box::new(move || init),
             HashMap::new(),
             false,
             None,
             initial_authority,
+            None,
         )?
     };
     if !rt.actors.contains_key(&id) {
@@ -514,7 +537,7 @@ pub(crate) fn spawn_from_module(
     behavior_idx: usize,
     init: Vec<(String, Value)>,
 ) -> Value {
-    match try_spawn_from_module(rt, module, behavior_idx, init, None) {
+    match try_spawn_from_module(rt, module, behavior_idx, init, None, None) {
         Ok(value) => value,
         Err(error) => {
             tracing::warn!(
@@ -544,6 +567,7 @@ pub(crate) fn spawn_from_module_with_authority(
     behavior_idx: usize,
     init: Vec<(String, Value)>,
     requested: &AuthorityManifest,
+    stable_name: Option<&str>,
 ) -> Result<Value, RuntimeAuthorityError> {
     if let Some(parent_id) = rt.current_actor {
         if let Some(parent) = rt.actors.get(&parent_id) {
@@ -555,12 +579,12 @@ pub(crate) fn spawn_from_module_with_authority(
         }
     }
 
-    try_spawn_from_module(rt, module, behavior_idx, init, Some(requested)).map_err(|error| {
-        RuntimeAuthorityError::Persistence {
+    try_spawn_from_module(rt, module, behavior_idx, init, Some(requested), stable_name).map_err(
+        |error| RuntimeAuthorityError::Persistence {
             operation: "initial workflow commit".to_string(),
             message: error.to_string(),
-        }
-    })
+        },
+    )
 }
 
 /// Populate a workflow actor's behavior table with placeholder entries for
@@ -818,8 +842,8 @@ mod authority_tests {
         let module = CodeModule::new("root-authority");
         let requested = secret_manifest("STRIPE_KEY");
 
-        let value =
-            spawn_from_module_with_authority(&mut rt, &module, 0, vec![], &requested).unwrap();
+        let value = spawn_from_module_with_authority(&mut rt, &module, 0, vec![], &requested, None)
+            .unwrap();
         let actor_id = value.as_actor_id().unwrap();
         let actor = rt.actors.get(&actor_id).unwrap();
 
@@ -843,8 +867,9 @@ mod authority_tests {
         rt.current_actor = Some(parent_id);
 
         let module = CodeModule::new("delegated-authority");
-        let value = spawn_from_module_with_authority(&mut rt, &module, 0, vec![], &parent_manifest)
-            .unwrap();
+        let value =
+            spawn_from_module_with_authority(&mut rt, &module, 0, vec![], &parent_manifest, None)
+                .unwrap();
         let child_id = value.as_actor_id().unwrap();
 
         assert_eq!(
@@ -866,7 +891,8 @@ mod authority_tests {
         let requested = secret_manifest("STRIPE_KEY");
         let module = CodeModule::new("denied-authority");
 
-        let result = spawn_from_module_with_authority(&mut rt, &module, 0, vec![], &requested);
+        let result =
+            spawn_from_module_with_authority(&mut rt, &module, 0, vec![], &requested, None);
 
         assert_eq!(
             result,
@@ -891,7 +917,8 @@ mod authority_tests {
         let requested = AuthorityManifest::new();
         let module = CodeModule::new("malformed-parent-authority");
 
-        let result = spawn_from_module_with_authority(&mut rt, &module, 0, vec![], &requested);
+        let result =
+            spawn_from_module_with_authority(&mut rt, &module, 0, vec![], &requested, None);
 
         assert!(matches!(
             result,

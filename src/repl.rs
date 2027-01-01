@@ -598,6 +598,9 @@ impl Repl {
 
         // Capability analysis
         let mut cap_analyzer = CapabilityAnalyzer::new();
+        cap_analyzer.register_functions(&crate::effect_checker::flatten_decls(
+            &combined_module.decls,
+        ));
         let cap_ctx = CapContext::new();
         if let Some(ref expr) = main_expr {
             let _cap = cap_analyzer.infer_cap(&cap_ctx, expr)?;
