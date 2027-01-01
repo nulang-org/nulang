@@ -3,6 +3,13 @@
 - **Durable actors can now persist through NuDB with `nudb:<dir>`.** The new experimental `NuDbStore` stores snapshots, journals, workflow events and event-sourced entries in one WAL-backed NuDB tablet; every store write is WAL-appended and fsynced before it becomes visible, and `clear` deletes an actor's records in a single atomic WAL record. This is the first runtime caller of `src/database/`.
 - **NuDB tablets gain an ordered `scan_prefix_latest` read** used for per-actor journal and event reads.
 - **Limits:** atomic durable transitions (`commit_transition`) remain fail-closed `Unsupported` for this backend; the in-memory MVCC tablet retains every version (checkpoints bound WAL size, not memory); one process must own the store directory at a time.
+### Node identity bound to the TLS certificate — 2026-12-31
+- **Outbound mutual-TLS connections now verify that the peer's certificate proves the node id it claims.** The check ran before the TLS handshake, when no certificate was available yet, and was silently skipped, so any holder of a certificate from the cluster CA could impersonate another node to a peer that dialed it. A TLS peer whose certificate cannot be checked is now refused.
+- **Packets that name their sender are dropped unless they name the connection's authenticated peer.** This covers heartbeats, goodbyes, actor messages, links, monitors and `Down` notices. Previously one member could revive or remove another, or report its actors dead.
+- **`nulang node` no longer falls back to plaintext when TLS files are missing or unreadable,** and all of `--tls-cert`, `--tls-key` and `--tls-ca` are required together. `TcpTransport::bind` rejects unusable TLS material.
+- **Breaking:** under TLS, `--seed` must be `<NODE_ID>@<ADDR>`; a bare address could never match a certificate-derived id. Nodes print their id at startup. Embedders use the new `Runtime::join_cluster_with_id`.
+- Plaintext clusters remain unauthenticated.
+
 ### Fabric stream fail-closed recovery, limits and trimming — 2026-12-31
 - **Recovery no longer discards acknowledged records.** A log that ends before its committed sequence or a consumer cursor, or that has a damaged record length, now fails with `InvalidData` and is left untouched; previously it was truncated and its sequences reused.
 - **A failed fsync blocks the stream until the store is reopened**, instead of trusting pages the disk may never have received.
