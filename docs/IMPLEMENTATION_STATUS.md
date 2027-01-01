@@ -147,7 +147,8 @@ Each connection:
    insecure plaintext development mode);
 3. exchanges a frozen 16-byte NUL0 handshake:
    `[magic "NUL0"][wire_version u32][node_id u64]`;
-4. exchanges length-prefixed NUL0 frames.
+4. under mutual TLS, closes unless the peer's certificate proves that `node_id`;
+5. exchanges length-prefixed NUL0 frames.
 
 Each packet frame contains a 4-byte length followed by the 13-byte
 NUL0/type/sequence envelope and a type-specific payload.

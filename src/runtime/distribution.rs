@@ -177,6 +177,17 @@ pub(crate) fn join_cluster(rt: &mut Runtime, seed_addr: std::net::SocketAddr) {
     }
 }
 
+/// Join a cluster through a seed whose node id is known.
+pub(crate) fn join_cluster_with_id(
+    rt: &mut Runtime,
+    seed_id: NodeId,
+    seed_addr: std::net::SocketAddr,
+) {
+    if let Some(cluster) = &mut rt.distributed.cluster {
+        cluster.join_cluster_with_id(seed_id, seed_addr);
+    }
+}
+
 /// Register a behavior that can be spawned remotely.
 pub(crate) fn register_spawnable_behavior(
     rt: &mut Runtime,
