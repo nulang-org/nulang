@@ -164,7 +164,7 @@ rustls-native-certs = { version = "0.8", optional = true }
 # RocksDB persistence backend (feature `rocksdb`).
 rocksdb = { version = "0.21", optional = true, default-features = false }
 # PostgreSQL persistence backend (feature `postgres`). Sync wrapper over tokio-postgres.
-postgres = { version = "0.19", optional = true }
+postgres = { version = "0.19", optional = true, features = ["with-serde_json-1"] }
 # Native library loading (optional, see [features])
 libloading = { version = "0.8", optional = true }
 # Dynamic C function calls with runtime-described signatures (optional, see [features])
