@@ -827,6 +827,9 @@ impl crate::vm::ActorVmCallbacks for RuntimeVmCallbacks {
         if effect_name == "Array" && op_name == Some("add_scaled_floats") {
             return Some(crate::float_array::add_scaled(self, regs));
         }
+        if effect_name == "Array" && op_name == Some("matmul_add") {
+            return Some(crate::float_array::matmul_add(self, regs));
+        }
         if effect_name == "Array" && op_name == Some("new") {
             return Some(crate::vm::new_filled_array(self, regs));
         }
@@ -1761,6 +1764,9 @@ impl crate::vm::ActorVmCallbacks for BytecodeRuntimeCallbacks {
         }
         if effect_name == "Array" && op_name == Some("add_scaled_floats") {
             return Some(crate::float_array::add_scaled(self, regs));
+        }
+        if effect_name == "Array" && op_name == Some("matmul_add") {
+            return Some(crate::float_array::matmul_add(self, regs));
         }
         if effect_name == "Array" && op_name == Some("new") {
             return Some(crate::vm::new_filled_array(self, regs));

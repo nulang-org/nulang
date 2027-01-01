@@ -1394,9 +1394,16 @@ pub fn compile_mir_function_body(
                 .map_err(|e| AotCompileError::Cranelift(e.to_string()))?;
             h.insert(name, module.declare_func_in_func(function, builder.func));
         }
-        for (name, arity) in [("nulang_aot_byte_at", 2), ("nulang_aot_find_either_byte", 4)] {
+        for (name, arity) in [
+            ("nulang_aot_byte_at", 2),
+            ("nulang_aot_find_either_byte", 4),
+            ("nulang_aot_wide_float_update", 6),
+            ("nulang_aot_int_text", 1),
+            ("nulang_aot_builder_push", 2),
+        ] {
             let mut sig = module.make_signature();
-            sig.params.extend((0..arity).map(|_| AbiParam::new(types::I64)));
+            sig.params
+                .extend((0..arity).map(|_| AbiParam::new(types::I64)));
             sig.returns.push(AbiParam::new(types::I64));
             let function = module
                 .declare_function(name, Linkage::Import, &sig)
@@ -2116,11 +2123,99 @@ pub fn compile_actor_entry_wrapper(
 // ---------------------------------------------------------------------------
 
 /// Lower an AXPY range to native f64 lanes and one scalar remainder.
+fn compile_string_byte(
+    builder: &mut FunctionBuilder,
+    helpers: &HashMap<&str, FuncRef>,
+    text: Value,
+    index: Value,
+) -> AotResult<Value> {
+    use crate::runtime::heap::{ActorHeap, OrcaHeader, TypeTag};
+    use crate::value_layout::{PAYLOAD_MASK, TAG_INT, TAG_MASK, TAG_PTR};
+
+    let inspect = builder.create_block();
+    let read = builder.create_block();
+    let fallback = builder.create_block();
+    let done = builder.create_block();
+    builder.append_block_param(done, types::I64);
+    let text_tag = builder.ins().band_imm(text, TAG_MASK as i64);
+    let heap = builder
+        .ins()
+        .icmp_imm(IntCC::Equal, text_tag, TAG_PTR as i64);
+    let ptr = builder.ins().band_imm(text, PAYLOAD_MASK as i64);
+    let nonnull = builder.ins().icmp_imm(IntCC::NotEqual, ptr, 0);
+    let index_tag = builder.ins().band_imm(index, TAG_MASK as i64);
+    let is_int = builder
+        .ins()
+        .icmp_imm(IntCC::Equal, index_tag, TAG_INT as i64);
+    let can_inspect = builder.ins().band(heap, nonnull);
+    let can_inspect = builder.ins().band(can_inspect, is_int);
+    builder.ins().brif(can_inspect, inspect, &[], fallback, &[]);
+
+    builder.switch_to_block(inspect);
+    let header = builder
+        .ins()
+        .iadd_imm(ptr, -(ActorHeap::HEADER_SIZE as i64));
+    let kind = builder.ins().load(
+        types::I8,
+        MemFlags::new(),
+        header,
+        std::mem::offset_of!(OrcaHeader, type_tag) as i32,
+    );
+    let string = builder
+        .ins()
+        .icmp_imm(IntCC::Equal, kind, TypeTag::String as i64);
+    let size = builder.ins().load(
+        types::I64,
+        MemFlags::new(),
+        header,
+        std::mem::offset_of!(OrcaHeader, payload_size) as i32,
+    );
+    // Negative Int payloads become large unsigned offsets. The terminator
+    // occupies the last byte in payload_size.
+    let offset = builder.ins().band_imm(index, PAYLOAD_MASK as i64);
+    let next = builder.ins().iadd_imm(offset, 1);
+    let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, next, size);
+    let readable = builder.ins().band(string, in_bounds);
+    let missing = builder
+        .ins()
+        .iconst(types::I64, (TAG_INT | PAYLOAD_MASK) as i64);
+    builder
+        .ins()
+        .brif(readable, read, &[], done, &[missing.into()]);
+
+    builder.switch_to_block(read);
+    let address = builder.ins().iadd(ptr, offset);
+    let byte = builder.ins().load(types::I8, MemFlags::new(), address, 0);
+    let byte = builder.ins().uextend(types::I64, byte);
+    let boxed = builder.ins().bor_imm(byte, TAG_INT as i64);
+    builder.ins().jump(done, &[boxed.into()]);
+
+    builder.switch_to_block(fallback);
+    let boxed = call_helper(builder, helpers, "nulang_aot_byte_at", &[text, index])?;
+    builder.ins().jump(done, &[boxed.into()]);
+    for block in [inspect, read, fallback, done] {
+        builder.seal_block(block);
+    }
+    builder.switch_to_block(done);
+    Ok(builder.block_params(done)[0])
+}
+
 fn compile_float_update(
     builder: &mut FunctionBuilder,
     helpers: &HashMap<&str, FuncRef>,
     args: &[Value],
 ) -> AotResult<Value> {
+    let wide = call_helper(builder, helpers, "nulang_aot_wide_float_update", args)?;
+    let fallback = builder.create_block();
+    let done = builder.create_block();
+    builder.append_block_param(done, types::I64);
+    let completed = builder.ins().icmp_imm(IntCC::NotEqual, wide, 0);
+    builder
+        .ins()
+        .brif(completed, done, &[wide.into()], fallback, &[]);
+    builder.switch_to_block(fallback);
+    builder.seal_block(fallback);
+
     let slot =
         builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
     let out = builder.ins().stack_addr(types::I64, slot, 0);
@@ -2138,9 +2233,7 @@ fn compile_float_update(
     let vector_body = builder.create_block();
     let remainder = builder.create_block();
     let tail = builder.create_block();
-    let done = builder.create_block();
     builder.append_block_param(vector_head, types::I64);
-    builder.append_block_param(done, types::I64);
     let failed = builder.ins().iconst(types::I64, TAG_BOOL_I64);
     builder
         .ins()
@@ -2446,6 +2539,7 @@ fn compile_stmt(
                 op,
                 type_meta,
                 float_typed,
+                !unboxed_pairs,
                 helpers,
                 call_targets,
                 closure_targets,
@@ -2574,6 +2668,7 @@ fn compile_rvalue(
     rv: &mir::RValue,
     type_meta: &TypeMetadata,
     float_typed: &[bool],
+    inline_scalar_math: bool,
     helpers: &HashMap<&str, FuncRef>,
     call_targets: &HashMap<usize, FuncRef>,
     closure_targets: &mut HashMap<u32, usize>,
@@ -2598,7 +2693,8 @@ fn compile_rvalue(
                 .ok_or_else(|| AotCompileError::Internal(format!("uninitialized local {}", id.0)))
         }
         mir::RValue::Binary(op, lhs, rhs) => compile_binary(
-            builder, *op, *lhs, *rhs, type_meta, float_typed, helpers, local_vals, mode,
+            builder, *op, *lhs, *rhs, type_meta, float_typed, inline_scalar_math, helpers, local_vals,
+            mode,
         ),
 
         mir::RValue::Unary(op, operand) => {
@@ -2776,12 +2872,29 @@ fn compile_rvalue(
             if effect == "Array" && op == "add_scaled_floats" && arg_vals.len() == 6 {
                 return compile_float_update(builder, helpers, &arg_vals);
             }
-            let byte_helper = match (effect.as_str(), op.as_str(), arg_vals.len()) {
-                ("String", "byte_at", 2) => Some("nulang_aot_byte_at"),
+            if let (true, "Int", "to_float", [raw]) = (
+                inline_scalar_math, effect.as_str(), op.as_str(), arg_vals.as_slice(),
+            ) {
+                let tag = builder.ins().band_imm(*raw, crate::value_layout::TAG_MASK as i64);
+                let known = builder.ins().icmp_imm(IntCC::Equal, tag, crate::value_layout::TAG_INT as i64);
+                let integer = emit_sext48(builder, *raw);
+                let zero = builder.ins().iconst(types::I64, 0);
+                let integer = builder.ins().select(known, integer, zero);
+                let float = builder.ins().fcvt_from_sint(types::F64, integer);
+                return Ok(builder.ins().bitcast(types::I64, MemFlags::new(), float));
+            }
+            if let ("String", "byte_at", [text, index]) =
+                (effect.as_str(), op.as_str(), arg_vals.as_slice())
+            {
+                return compile_string_byte(builder, helpers, *text, *index);
+            }
+            let direct_helper = match (effect.as_str(), op.as_str(), arg_vals.len()) {
                 ("String", "find_either_byte", 4) => Some("nulang_aot_find_either_byte"),
+                ("Int", "to_string", 1) if inline_scalar_math => Some("nulang_aot_int_text"),
+                ("StrBuilder", "push", 2) => Some("nulang_aot_builder_push"),
                 _ => None,
             };
-            if let Some(helper) = byte_helper {
+            if let Some(helper) = direct_helper {
                 return call_helper(builder, helpers, helper, &arg_vals);
             }
             let helper_name = match arg_vals.len() {
@@ -3226,6 +3339,7 @@ fn compile_rvalue(
                     val_rv,
                     type_meta,
                     &[],
+                    inline_scalar_math,
                     helpers,
                     call_targets,
                     closure_targets,
@@ -3412,6 +3526,7 @@ fn compile_binary(
     rhs: mir::LocalId,
     type_meta: &TypeMetadata,
     float_typed: &[bool],
+    inline_scalar_math: bool,
     helpers: &HashMap<&str, FuncRef>,
     local_vals: &HashMap<u32, Value>,
     mode: CompileMode,
@@ -3431,23 +3546,41 @@ fn compile_binary(
     let uses_float = float_typed[lhs.0 as usize]
         || float_typed[rhs.0 as usize]
         || type_meta.both_known(lhs_reg_usize, rhs_reg_usize, KnownType::Float);
-    if uses_float {
-        let helper = match op {
-            BinOp::Add => Some("nulang_fadd_nil0"),
-            BinOp::Sub => Some("nulang_fsub_nil0"),
-            BinOp::Mul => Some("nulang_fmul_nil0"),
-            _ => None,
-        };
-        if let Some(helper) = helper {
-            if mode == CompileMode::Unboxed {
-                return Err(AotCompileError::Internal(
-                    "statically-float arithmetic reached unboxed AOT codegen".into(),
-                ));
-            }
-            // The shared bytecode float analysis can recover float types
-            // for temporaries whose declared types default to Int.
+    if uses_float && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {
+        if mode == CompileMode::Unboxed {
+            return Err(AotCompileError::Internal(
+                "statically-float arithmetic reached unboxed AOT codegen".into(),
+            ));
+        }
+        if !inline_scalar_math {
+            // Keep scalar setup out of the register-intensive vector body.
+            let helper = match op {
+                BinOp::Add => "nulang_fadd_nil0",
+                BinOp::Sub => "nulang_fsub_nil0",
+                BinOp::Mul => "nulang_fmul_nil0",
+                BinOp::Div => "nulang_fdiv",
+                _ => unreachable!(),
+            };
             return call_helper(builder, helpers, helper, &[lhs_val, rhs_val]);
         }
+        let lhs = super::float_pair::unbox_float_or(builder, lhs_val, 0.0);
+        let fallback = if op == BinOp::Div { 1.0 } else { 0.0 };
+        let rhs = super::float_pair::unbox_float_or(builder, rhs_val, fallback);
+        let float = match op {
+            BinOp::Add => builder.ins().fadd(lhs, rhs),
+            BinOp::Sub => builder.ins().fsub(lhs, rhs),
+            BinOp::Mul => builder.ins().fmul(lhs, rhs),
+            BinOp::Div => builder.ins().fdiv(lhs, rhs),
+            _ => unreachable!(),
+        };
+        let bits = builder.ins().bitcast(types::I64, MemFlags::new(), float);
+        if op == BinOp::Div {
+            let zero = builder.ins().f64const(0.0);
+            let is_zero = builder.ins().fcmp(FloatCC::Equal, rhs, zero);
+            let nil = builder.ins().iconst(types::I64, TAG_NIL_I64);
+            return Ok(builder.ins().select(is_zero, nil, bits));
+        }
+        return Ok(bits);
     }
 
     // `TypeMetadata` is conservative for locals produced by control-flow

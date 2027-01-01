@@ -127,7 +127,7 @@ pub(super) fn mark_known_masks(func: &mir::Function, types: &mut TypeMetadata) {
 
 /// Match Value::as_float's zero fallback without calling out of native code.
 /// The only NaN that can be a boxed Float is the canonical representation.
-fn unbox_float(builder: &mut FunctionBuilder, bits: Value) -> Value {
+pub(super) fn unbox_float_or(builder: &mut FunctionBuilder, bits: Value, fallback: f64) -> Value {
     let magnitude = builder.ins().band_imm(bits, i64::MAX);
     let finite_or_inf = builder.ins().icmp_imm(
         IntCC::UnsignedLessThanOrEqual,
@@ -138,8 +138,8 @@ fn unbox_float(builder: &mut FunctionBuilder, bits: Value) -> Value {
         .ins()
         .icmp_imm(IntCC::Equal, bits, CANONICAL_NAN_BITS as i64);
     let is_float = builder.ins().bor(finite_or_inf, canonical_nan);
-    let zero = builder.ins().iconst(types::I64, 0);
-    let value = builder.ins().select(is_float, bits, zero);
+    let fallback = builder.ins().iconst(types::I64, fallback.to_bits() as i64);
+    let value = builder.ins().select(is_float, bits, fallback);
     builder.ins().bitcast(types::F64, MemFlags::new(), value)
 }
 
@@ -151,8 +151,8 @@ pub(super) fn emit(
 ) -> Value {
     match operation {
         Operation::Pack => {
-            let a = unbox_float(builder, a);
-            let b = unbox_float(builder, b);
+            let a = unbox_float_or(builder, a, 0.0);
+            let b = unbox_float_or(builder, b, 0.0);
             let pair = builder.ins().splat(types::F64X2, a);
             builder.ins().insertlane(pair, b, 1)
         }

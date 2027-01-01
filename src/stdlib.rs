@@ -291,6 +291,14 @@ impl StdLib {
                     description: "Add a scaled float range to an owned destination. Invalid bounds, non-float elements, and partially overlapping ranges return false without writing.",
                 },
                 BuiltinOp {
+                    name: "Array.matmul_add",
+                    effect: "Array",
+                    op: "matmul_add",
+                    signature: "matmul_add(dst: [Float], left: [Float], right: [Float], rows: Int, inner: Int, cols: Int) -> Bool",
+                    implemented_in: ImplSite::RuntimeHost,
+                    description: "Accumulate a row-major matrix product into an owned destination. Invalid shapes, non-float values, or destination overlap return false without writing.",
+                },
+                BuiltinOp {
                     name: "Array.set",
                     effect: "Array",
                     op: "set",

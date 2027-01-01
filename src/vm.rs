@@ -562,7 +562,7 @@ pub(crate) fn strbuilder_op(
         }
         "push" | "append" => {
             let b = regs.first()?.as_ptr()?;
-            let s = resolve_value_string(constants, *regs.get(1)?);
+            let s = resolve_value_string_cow(constants, *regs.get(1)?);
             let len = unsafe { *(b as *const u64) } as usize;
             let cap = unsafe { *((b as *const u64).add(1)) } as usize;
             let needed = len + s.len();
@@ -1481,6 +1481,7 @@ impl ActorVmCallbacks for StandaloneVmCallbacks {
                 Some("add_scaled_floats") => {
                     return Some(crate::float_array::add_scaled(self, regs))
                 }
+                Some("matmul_add") => return Some(crate::float_array::matmul_add(self, regs)),
                 Some("new") => return Some(new_filled_array(self, regs)),
                 Some("set") => {
                     let arr_ptr = regs

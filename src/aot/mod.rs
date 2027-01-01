@@ -1983,7 +1983,64 @@ fn register_runtime_helpers(builder: &mut JITBuilder) {
         prepare_float_update as *const u8,
     );
     builder.symbol("nulang_aot_byte_at", aot_byte_at as *const u8);
-    builder.symbol("nulang_aot_find_either_byte", aot_find_either_byte as *const u8);
+    builder.symbol(
+        "nulang_aot_find_either_byte",
+        aot_find_either_byte as *const u8,
+    );
+    builder.symbol(
+        "nulang_aot_wide_float_update",
+        nulang_aot_wide_float_update as *const u8,
+    );
+    builder.symbol("nulang_aot_int_text", nulang_aot_int_text as *const u8);
+    builder.symbol(
+        "nulang_aot_builder_push",
+        nulang_aot_builder_push as *const u8,
+    );
+}
+
+#[no_mangle]
+unsafe extern "C" fn nulang_aot_wide_float_update(
+    dst: u64,
+    dst_start: u64,
+    src: u64,
+    src_start: u64,
+    scale: u64,
+    len: u64,
+) -> u64 {
+    let args = [dst, dst_start, src, src_start, scale, len]
+        .map(|raw| unsafe { crate::vm::Value::from_bits(raw) });
+    unsafe { crate::jit::runtime::try_with_callbacks(|cb| crate::float_array::try_wide(cb, &args)) }
+        .flatten()
+        .map_or(0, |value| value.as_raw())
+}
+
+#[no_mangle]
+unsafe extern "C" fn nulang_aot_int_text(raw: u64) -> u64 {
+    let value = unsafe { crate::vm::Value::from_bits(raw) }
+        .as_int()
+        .unwrap_or(0);
+    unsafe { crate::jit::runtime::try_with_callbacks(|cb| cb.alloc_string(&value.to_string())) }
+        .unwrap_or_else(|| {
+            crate::jit::runtime::aot_set_pending_error("Unhandled effect: 'Int.to_string'".into());
+            crate::vm::Value::nil()
+        })
+        .as_raw()
+}
+
+#[no_mangle]
+unsafe extern "C" fn nulang_aot_builder_push(builder: u64, text: u64) -> u64 {
+    let args = [builder, text].map(|raw| unsafe { crate::vm::Value::from_bits(raw) });
+    unsafe {
+        crate::jit::runtime::try_with_callbacks(|cb| {
+            crate::vm::strbuilder_op(cb, aot_module_constants(), "push", &args)
+        })
+    }
+    .flatten()
+    .unwrap_or_else(|| {
+        crate::jit::runtime::aot_set_pending_error("Unhandled effect: 'StrBuilder.push'".into());
+        crate::vm::Value::nil()
+    })
+    .as_raw()
 }
 
 unsafe extern "C" fn aot_byte_at(text: u64, index: u64) -> u64 {
