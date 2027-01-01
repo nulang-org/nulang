@@ -825,8 +825,11 @@ fn compile_terminator_with_params(
                     .get(&current_block)
                     .map(|p| p.len())
                     .unwrap_or(0);
-                let cur = builder
-                    .current_block()
+                // The handler body's own CLIF block holds the threaded
+                // params; the builder may be in a later block of the body
+                // (inline fast paths split blocks).
+                let cur = *block_map
+                    .get(&current_block)
                     .ok_or_else(|| AotCompileError::Internal("Resume outside a block".into()))?;
                 let hparams = builder.block_params(cur);
                 let mut args: Vec<BlockArg> = vec![BlockArg::from(v)];
@@ -846,8 +849,8 @@ fn compile_terminator_with_params(
                 .get(&current_block)
                 .map(|p| p.len())
                 .unwrap_or(0);
-            let cur = builder
-                .current_block()
+            let cur = *block_map
+                .get(&current_block)
                 .ok_or_else(|| AotCompileError::Internal("Resume outside a block".into()))?;
             let hparams = builder.block_params(cur);
             let mut idx_val = hparams[idx_pos];
@@ -2490,12 +2493,7 @@ fn compile_stmt(
             let src_val = *local_vals
                 .get(&src_reg)
                 .ok_or_else(|| AotCompileError::Internal("ArrayStore src uninitialized".into()))?;
-            call_void_helper(
-                builder,
-                helpers,
-                "nulang_obj_set",
-                &[arr_val, idx_val, src_val],
-            )?;
+            emit_fast_obj_set(builder, helpers, arr_val, idx_val, src_val)?;
             Ok(())
         }
         mir::Stmt::Emit { event, args } => {
@@ -2886,7 +2884,7 @@ fn compile_rvalue(
             let idx_val = *local_vals
                 .get(&idx_reg)
                 .ok_or_else(|| AotCompileError::Internal("ArrayLoad idx uninitialized".into()))?;
-            call_helper(builder, helpers, "nulang_obj_get", &[arr_val, idx_val])
+            emit_fast_obj_get(builder, helpers, arr_val, idx_val)
         }
 
         // ---- ArrayLen ----
@@ -3481,7 +3479,15 @@ fn compile_binary(
                     // e.g. a nil division-by-zero: `0.1 + (1.0/0.0)` → 0.1. The
                     // inline `bitcast + fadd` would misread a nil tag as float
                     // bits, so route through the nil-coercing helper.
-                    call_helper(builder, helpers, "nulang_fadd_nil0", &[lhs_val, rhs_val])
+                    emit_fast_arith(
+                        builder,
+                        helpers,
+                        FastArith::Add,
+                        lhs_val,
+                        rhs_val,
+                        "nulang_fadd_nil0",
+                        false,
+                    )
                 }
             } else if float_typed[lhs.0 as usize] || float_typed[rhs.0 as usize] {
                 // Statically a float op (bytecode emits FAdd), but a runtime
@@ -3494,12 +3500,28 @@ fn compile_binary(
                         "statically-float Add reached unboxed AOT codegen".into(),
                     ));
                 }
-                call_helper(builder, helpers, "nulang_fadd_nil0", &[lhs_val, rhs_val])
+                emit_fast_arith(
+                    builder,
+                    helpers,
+                    FastArith::Add,
+                    lhs_val,
+                    rhs_val,
+                    "nulang_fadd_nil0",
+                    false,
+                )
             } else {
                 // Fall back to runtime helper. Only float when BOTH are float
                 // (matching the interpreter's IAdd); a lone float is coerced
                 // to an int, exactly as the bytecode IAdd would.
-                call_helper(builder, helpers, "nulang_iadd", &[lhs_val, rhs_val])
+                emit_fast_arith(
+                    builder,
+                    helpers,
+                    FastArith::Add,
+                    lhs_val,
+                    rhs_val,
+                    "nulang_iadd",
+                    true,
+                )
             }
         }
         BinOp::Sub => {
@@ -3516,7 +3538,15 @@ fn compile_binary(
                 if mode == CompileMode::Unboxed {
                     Ok(builder.ins().isub(lhs_val, rhs_val))
                 } else {
-                    call_helper(builder, helpers, "nulang_fsub_nil0", &[lhs_val, rhs_val])
+                    emit_fast_arith(
+                        builder,
+                        helpers,
+                        FastArith::Sub,
+                        lhs_val,
+                        rhs_val,
+                        "nulang_fsub_nil0",
+                        false,
+                    )
                 }
             } else if float_typed[lhs.0 as usize] || float_typed[rhs.0 as usize] {
                 if mode == CompileMode::Unboxed {
@@ -3524,9 +3554,25 @@ fn compile_binary(
                         "statically-float Sub reached unboxed AOT codegen".into(),
                     ));
                 }
-                call_helper(builder, helpers, "nulang_fsub_nil0", &[lhs_val, rhs_val])
+                emit_fast_arith(
+                    builder,
+                    helpers,
+                    FastArith::Sub,
+                    lhs_val,
+                    rhs_val,
+                    "nulang_fsub_nil0",
+                    false,
+                )
             } else {
-                call_helper(builder, helpers, "nulang_isub", &[lhs_val, rhs_val])
+                emit_fast_arith(
+                    builder,
+                    helpers,
+                    FastArith::Sub,
+                    lhs_val,
+                    rhs_val,
+                    "nulang_isub",
+                    true,
+                )
             }
         }
         BinOp::Mul => {
@@ -3543,7 +3589,15 @@ fn compile_binary(
                 if mode == CompileMode::Unboxed {
                     Ok(builder.ins().imul(lhs_val, rhs_val))
                 } else {
-                    call_helper(builder, helpers, "nulang_fmul_nil0", &[lhs_val, rhs_val])
+                    emit_fast_arith(
+                        builder,
+                        helpers,
+                        FastArith::Mul,
+                        lhs_val,
+                        rhs_val,
+                        "nulang_fmul_nil0",
+                        false,
+                    )
                 }
             } else if float_typed[lhs.0 as usize] || float_typed[rhs.0 as usize] {
                 if mode == CompileMode::Unboxed {
@@ -3551,9 +3605,25 @@ fn compile_binary(
                         "statically-float Mul reached unboxed AOT codegen".into(),
                     ));
                 }
-                call_helper(builder, helpers, "nulang_fmul_nil0", &[lhs_val, rhs_val])
+                emit_fast_arith(
+                    builder,
+                    helpers,
+                    FastArith::Mul,
+                    lhs_val,
+                    rhs_val,
+                    "nulang_fmul_nil0",
+                    false,
+                )
             } else {
-                call_helper(builder, helpers, "nulang_imul", &[lhs_val, rhs_val])
+                emit_fast_arith(
+                    builder,
+                    helpers,
+                    FastArith::Mul,
+                    lhs_val,
+                    rhs_val,
+                    "nulang_imul",
+                    true,
+                )
             }
         }
         BinOp::Div => {
@@ -3794,6 +3864,200 @@ fn compile_unary(
         UnOp::Deref => Err(AotCompileError::Unsupported("UnOp::Deref".into())),
         UnOp::Ref(_) => Err(AotCompileError::Unsupported("UnOp::Ref".into())),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Inline fast paths for dynamically-typed values
+// ---------------------------------------------------------------------------
+//
+// Values whose type the compiler cannot see (array elements, field loads)
+// used to go through a runtime helper for every `+`, `-`, `*`, array load
+// and array store. These emit the common cases inline and keep the helper
+// as the slow path, so results are bit-identical to the helper's.
+
+const AOT_TAG_MASK: i64 = crate::value_layout::TAG_MASK as i64;
+const AOT_TAG_INT: i64 = crate::value_layout::TAG_INT as i64;
+const AOT_TAG_PTR: i64 = crate::value_layout::TAG_PTR as i64;
+const AOT_EXPONENT_MASK: i64 = 0x7FF0_0000_0000_0000u64 as i64;
+const AOT_HEADER_SIZE: i64 = crate::runtime::heap::ActorHeap::HEADER_SIZE as i64;
+const AOT_HEADER_SIZE_FIELD: i64 =
+    std::mem::offset_of!(crate::runtime::heap::OrcaHeader, size) as i64;
+
+#[derive(Clone, Copy, PartialEq)]
+enum FastArith {
+    Add,
+    Sub,
+    Mul,
+}
+
+/// `(v & TAG_MASK) == tag`, as a CLIF i8 condition.
+fn emit_has_tag(builder: &mut FunctionBuilder, v: Value, tag: i64) -> Value {
+    let masked = builder.ins().band_imm(v, AOT_TAG_MASK);
+    builder.ins().icmp_imm(IntCC::Equal, masked, tag)
+}
+
+/// A finite IEEE double (exponent not all ones). Such a value is never a
+/// NaN-boxed tag, and adding, subtracting or multiplying two of them never
+/// produces a NaN, so the result needs no canonicalisation.
+fn emit_is_finite_float(builder: &mut FunctionBuilder, v: Value) -> Value {
+    let exp = builder.ins().band_imm(v, AOT_EXPONENT_MASK);
+    builder
+        .ins()
+        .icmp_imm(IntCC::NotEqual, exp, AOT_EXPONENT_MASK)
+}
+
+/// `+`, `-` or `*` on two NaN-boxed values: inline Int and finite-float
+/// cases, otherwise `slow_helper`. With `int_path` false (statically float
+/// ops, whose helper coerces nil to 0.0) only the float case is inlined.
+fn emit_fast_arith(
+    builder: &mut FunctionBuilder,
+    helpers: &HashMap<&str, FuncRef>,
+    op: FastArith,
+    lhs: Value,
+    rhs: Value,
+    slow_helper: &str,
+    int_path: bool,
+) -> AotResult<Value> {
+    let join = builder.create_block();
+    builder.append_block_param(join, types::I64);
+    let float_check = builder.create_block();
+    let float_blk = builder.create_block();
+    let slow = builder.create_block();
+
+    if int_path {
+        let int_blk = builder.create_block();
+        let li = emit_has_tag(builder, lhs, AOT_TAG_INT);
+        let ri = emit_has_tag(builder, rhs, AOT_TAG_INT);
+        let both = builder.ins().band(li, ri);
+        builder.ins().brif(both, int_blk, &[], float_check, &[]);
+        builder.switch_to_block(int_blk);
+        let l = emit_sext48(builder, lhs);
+        let r = emit_sext48(builder, rhs);
+        let raw = match op {
+            FastArith::Add => builder.ins().iadd(l, r),
+            FastArith::Sub => builder.ins().isub(l, r),
+            FastArith::Mul => builder.ins().imul(l, r),
+        };
+        let tagged = emit_tag_int(builder, raw);
+        builder.ins().jump(join, &[BlockArg::from(tagged)]);
+    } else {
+        builder.ins().jump(float_check, &[]);
+    }
+
+    builder.switch_to_block(float_check);
+    let lf = emit_is_finite_float(builder, lhs);
+    let rf = emit_is_finite_float(builder, rhs);
+    let both_f = builder.ins().band(lf, rf);
+    builder.ins().brif(both_f, float_blk, &[], slow, &[]);
+
+    builder.switch_to_block(float_blk);
+    let lff = builder.ins().bitcast(types::F64, MemFlags::new(), lhs);
+    let rff = builder.ins().bitcast(types::F64, MemFlags::new(), rhs);
+    let fr = match op {
+        FastArith::Add => builder.ins().fadd(lff, rff),
+        FastArith::Sub => builder.ins().fsub(lff, rff),
+        FastArith::Mul => builder.ins().fmul(lff, rff),
+    };
+    let bits = builder.ins().bitcast(types::I64, MemFlags::new(), fr);
+    builder.ins().jump(join, &[BlockArg::from(bits)]);
+
+    builder.switch_to_block(slow);
+    let v = call_helper(builder, helpers, slow_helper, &[lhs, rhs])?;
+    builder.ins().jump(join, &[BlockArg::from(v)]);
+
+    builder.switch_to_block(join);
+    Ok(builder.block_params(join)[0])
+}
+
+/// Address of slot `idx` of heap object `obj` when `obj` is a heap pointer
+/// and the slot is in bounds (the same test `nulang_obj_get` makes).
+/// Returns (in_bounds condition, slot address); the address is only valid
+/// where the condition holds. Emits a branch to `not_ptr` for non-pointers.
+fn emit_slot_addr(
+    builder: &mut FunctionBuilder,
+    obj: Value,
+    idx: Value,
+    not_ptr: cranelift::prelude::Block,
+) -> (Value, Value) {
+    let is_ptr_blk = builder.create_block();
+    let is_ptr = emit_has_tag(builder, obj, AOT_TAG_PTR);
+    builder.ins().brif(is_ptr, is_ptr_blk, &[], not_ptr, &[]);
+    builder.switch_to_block(is_ptr_blk);
+    let ptr = builder
+        .ins()
+        .band_imm(obj, crate::cranelift_utils::PAYLOAD_MASK_I64);
+    let size = builder.ins().load(
+        types::I64,
+        MemFlags::trusted(),
+        ptr,
+        (AOT_HEADER_SIZE_FIELD - AOT_HEADER_SIZE) as i32,
+    );
+    let i = builder
+        .ins()
+        .band_imm(idx, crate::cranelift_utils::PAYLOAD_MASK_I64);
+    let off = builder.ins().ishl_imm(i, 3);
+    let end = builder.ins().iadd_imm(off, AOT_HEADER_SIZE);
+    // slot i is in bounds iff HEADER + 8*i < size  (i < 2^48, so no overflow)
+    let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, end, size);
+    let addr = builder.ins().iadd(ptr, off);
+    (in_bounds, addr)
+}
+
+/// Inline array element load: an in-bounds slot of a heap object is read
+/// directly; anything else goes through `nulang_obj_get`.
+fn emit_fast_obj_get(
+    builder: &mut FunctionBuilder,
+    helpers: &HashMap<&str, FuncRef>,
+    obj: Value,
+    idx: Value,
+) -> AotResult<Value> {
+    let join = builder.create_block();
+    builder.append_block_param(join, types::I64);
+    let slow = builder.create_block();
+    let load_blk = builder.create_block();
+    let (in_bounds, addr) = emit_slot_addr(builder, obj, idx, slow);
+    builder.ins().brif(in_bounds, load_blk, &[], slow, &[]);
+    builder.switch_to_block(load_blk);
+    let v = builder.ins().load(types::I64, MemFlags::trusted(), addr, 0);
+    builder.ins().jump(join, &[BlockArg::from(v)]);
+    builder.switch_to_block(slow);
+    let sv = call_helper(builder, helpers, "nulang_obj_get", &[obj, idx])?;
+    builder.ins().jump(join, &[BlockArg::from(sv)]);
+    builder.switch_to_block(join);
+    Ok(builder.block_params(join)[0])
+}
+
+/// Inline array element store: when neither the new nor the old value is a
+/// heap pointer there is no reference count to adjust, so the slot is
+/// written directly; anything else goes through `nulang_obj_set`.
+fn emit_fast_obj_set(
+    builder: &mut FunctionBuilder,
+    helpers: &HashMap<&str, FuncRef>,
+    obj: Value,
+    idx: Value,
+    val: Value,
+) -> AotResult<()> {
+    let done = builder.create_block();
+    let slow = builder.create_block();
+    let check_old = builder.create_block();
+    let store_blk = builder.create_block();
+    let (in_bounds, addr) = emit_slot_addr(builder, obj, idx, slow);
+    let new_is_ptr = emit_has_tag(builder, val, AOT_TAG_PTR);
+    let new_not_ptr = builder.ins().bxor_imm(new_is_ptr, 1);
+    let ok = builder.ins().band(in_bounds, new_not_ptr);
+    builder.ins().brif(ok, check_old, &[], slow, &[]);
+    builder.switch_to_block(check_old);
+    let old = builder.ins().load(types::I64, MemFlags::trusted(), addr, 0);
+    let old_is_ptr = emit_has_tag(builder, old, AOT_TAG_PTR);
+    builder.ins().brif(old_is_ptr, slow, &[], store_blk, &[]);
+    builder.switch_to_block(store_blk);
+    builder.ins().store(MemFlags::trusted(), val, addr, 0);
+    builder.ins().jump(done, &[]);
+    builder.switch_to_block(slow);
+    call_void_helper(builder, helpers, "nulang_obj_set", &[obj, idx, val])?;
+    builder.ins().jump(done, &[]);
+    builder.switch_to_block(done);
+    Ok(())
 }
 
 fn call_helper(

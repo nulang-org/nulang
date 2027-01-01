@@ -21,6 +21,10 @@
 - **Cursor commits append to `cursors.log`** (one `fdatasync`, compacted into `cursors.json`), and wildcard subscriptions are matched through a token trie.
 - **Local appends are refused on replicated streams**, and a stream store can be opened by only one writer.
 
+### Native backend inlines arithmetic and array access on dynamic values — 2026-12-31
+- **`--backend native` no longer calls a runtime helper for every `+`, `-`, `*`, array load and array store on values of unknown type** (array elements, field loads). Int and finite-float operands, in-bounds loads, and stores that replace a non-pointer with a non-pointer are emitted inline; everything else still goes through the helper, so results are unchanged.
+- **LangBench ports, native, same cloud VM:** nbody 37.6 s to 21.4 s, matmul 2.24 s to about 1.5 s, sieve 1.88 s to about 1.5 s.
+
 ### Native backend compiles loops with if/else — 2026-12-31
 - **`--backend native` no longer fails Cranelift verification on loops whose body branches.** Merge blocks now carry every live-in local that is assigned anywhere, and each block starts from its immediate dominator's values instead of a map shared across sibling blocks.
 - **Fix three native wrong-result bugs:** builtin `perform` in an all-Int function received raw ints (`Int.to_string(3)` printed `0`); unboxed callers passed raw ints to boxed callees; float arithmetic on array elements was typed Int and added as integers.
