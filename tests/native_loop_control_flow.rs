@@ -10,7 +10,7 @@
 //! elements was typed Int, so float products were added as integers.
 //!
 //! The LangBench ports in that folder (sieve, nbody, matmul, fft,
-//! raytrace, sha256, binary_trees) run here at reduced sizes; at full size
+//! raytrace, sha256, blake3, binary_trees) run here at reduced sizes; at full size
 //! each prints the exact `RESULT=` line in hbench's
 //! `benchmarks/expected.json`.
 //!
@@ -250,6 +250,19 @@ fn langbench_sha256_port_runs_natively() {
         "run_sha256(1000, 3)",
     );
     assert_parity_int(&src, 0x54be_bf60);
+}
+
+#[test]
+fn langbench_blake3_port_runs_natively() {
+    // 8 KiB = 8 chunks, so the chaining-value stack merges down to a root.
+    // gcc -O2 of bench.c shrunk the same way prints a digest starting
+    // 13133f9b, whose first little-endian word is 0x9b3f1313.
+    let src = shrink(
+        include_str!("fixtures/langbench/blake3.nula"),
+        "run_blake3(1048576, 128)",
+        "run_blake3(8192, 1)",
+    );
+    assert_parity_int(&src, 0x9b3f_1313);
 }
 
 #[test]
