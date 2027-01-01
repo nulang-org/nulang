@@ -2053,7 +2053,7 @@ fn rewrite_stmt_aliases(
             }
         }
         Stmt::StateSet { src, .. } => changed |= rewrite_alias_id(src, aliases),
-        Stmt::EnterHandle { .. } | Stmt::PopHandler => {}
+        Stmt::EnterHandle { .. } | Stmt::PopHandler | Stmt::ParallelMarker { .. } => {}
     }
     changed
 }
@@ -2443,7 +2443,7 @@ fn stmt_reads(stmt: &mir::Stmt, out: &mut HashSet<mir::LocalId>) {
         Stmt::StateSet { src, .. } => {
             out.insert(*src);
         }
-        Stmt::EnterHandle { .. } | Stmt::PopHandler => {}
+        Stmt::EnterHandle { .. } | Stmt::PopHandler | Stmt::ParallelMarker { .. } => {}
     }
 }
 
@@ -4343,6 +4343,9 @@ mod optimize_tests {
         );
         b.terminate(mir::Terminator::Return(None));
         assert!(plan_consuming_send_args(&b.build()).args_by_stmt.is_empty());
+    }
+
+    #[test]
     fn test_scalar_copy_propagation_removes_temp_move() {
         let mut b = mir::FunctionBuilder::new("copy_prop", Some(crate::types::Type::int()));
         let x = b.add_param("x", crate::types::Type::int());
