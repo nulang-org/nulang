@@ -45,7 +45,8 @@ pub use distributed_context::{
     DistributedContext, FabricAdvertisement, FabricAdvertisementSnapshot, FabricPublishReport,
 };
 pub use fabric_stream::{
-    FabricStreamConfig, FabricStreamInfo, FabricStreamRecord, FileFabricStreamStore,
+    FabricStreamConfig, FabricStreamInfo, FabricStreamLimits, FabricStreamRecord,
+    FabricStreamTrimReport, FileFabricStreamStore,
 };
 pub use fabric_stream_cluster::{
     FabricStreamCatchUpReport, FabricStreamPlacement, FabricStreamRecoveryReport,
@@ -67,6 +68,8 @@ pub mod crdt_reg;
 mod distribution;
 mod exit;
 mod http_server;
+#[cfg(feature = "sqlite")]
+mod libsql_tls;
 #[cfg(feature = "ai-runtime")]
 mod llm;
 mod metrics;
@@ -76,6 +79,8 @@ mod registry;
 pub mod resp;
 pub mod resp_cache;
 mod spawn;
+#[cfg(feature = "sqlite")]
+mod sql_conn;
 #[cfg(feature = "native-codegen")]
 pub(crate) use spawn::spawn_from_module_with_authority;
 mod timer;
@@ -85,6 +90,9 @@ pub use trace::TraceContext;
 
 #[cfg(test)]
 mod cluster_dst;
+
+#[cfg(test)]
+mod cluster_dst_trace_tests;
 
 #[cfg(test)]
 mod cluster_sim;
@@ -7340,8 +7348,20 @@ impl Runtime {
         distribution::enable_distribution_with_transport(self, transport)
     }
 
+    /// Join a cluster through a plaintext seed node.
+    ///
+    /// Assumes the seed's id is derived from `seed_addr`. A mutual-TLS seed's
+    /// id comes from its certificate, so use [`Self::join_cluster_with_id`].
     pub fn join_cluster(&mut self, seed_addr: std::net::SocketAddr) {
         distribution::join_cluster(self, seed_addr)
+    }
+
+    /// Join a cluster through a seed node whose id is known.
+    ///
+    /// Under mutual TLS the connection is refused unless the seed's
+    /// certificate proves `seed_id`.
+    pub fn join_cluster_with_id(&mut self, seed_id: NodeId, seed_addr: std::net::SocketAddr) {
+        distribution::join_cluster_with_id(self, seed_id, seed_addr)
     }
 
     /// Register a behavior that remote nodes are allowed to spawn on this

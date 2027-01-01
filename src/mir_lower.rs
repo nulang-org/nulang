@@ -144,7 +144,34 @@ pub fn lower_module(hir: &hir::Module) -> NuResult<mir::Module> {
                             .unwrap_or(false);
                         let direct = nil_legal_op(op, declared_unit);
                         let via_load = matches!(op, mir::RValue::Load(src) if (src.0 as usize) < nil_legal.len() && nil_legal[src.0 as usize]);
-                        if direct || via_load {
+                        // Arithmetic on an operand whose runtime type is not
+                        // known: `hir_lower::binary_type` defaults such a
+                        // result to Int (it cannot see through array or
+                        // field loads), but the runtime helper computes a
+                        // float when both operands are floats. Claiming Int
+                        // made the AOT backend add the float bits of
+                        // `bs[0] * bs[0]` as integers (n-body energy
+                        // printed 0). The result is as unknown as its
+                        // operands.
+                        let unknown_operand = |l: &mir::LocalId| {
+                            let i = l.0 as usize;
+                            i < nil_legal.len()
+                                && (nil_legal[i]
+                                    || func.type_metadata.get_type(local_base + i)
+                                        == crate::type_metadata::KnownType::Unknown)
+                        };
+                        let via_arith = match op {
+                            mir::RValue::Binary(
+                                crate::ast::BinOp::Add
+                                | crate::ast::BinOp::Sub
+                                | crate::ast::BinOp::Mul,
+                                l,
+                                r,
+                            ) => unknown_operand(l) || unknown_operand(r),
+                            mir::RValue::Unary(crate::ast::UnOp::Neg, x) => unknown_operand(x),
+                            _ => false,
+                        };
+                        if direct || via_load || via_arith {
                             nil_legal[li] = true;
                             changed = true;
                         }

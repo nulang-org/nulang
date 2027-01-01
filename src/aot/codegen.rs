@@ -675,6 +675,15 @@ fn compute_liveins(
         }
         block_defs.insert(block.id, defs);
     }
+    // Every local with a definition other than the function entry: assigned
+    // by any statement, or bound as an effect-handler body param.
+    let mut assigned_anywhere: HashSet<u32> = HashSet::new();
+    for defs in block_defs.values() {
+        assigned_anywhere.extend(defs.iter().copied());
+    }
+    for params in handler_body_params.values() {
+        assigned_anywhere.extend(params.iter().map(|p| local_base + p.0));
+    }
 
     // Live-in sets (proper gen/kill liveness) for phi placement.
     let full_succs = compute_successors(func);
@@ -708,12 +717,23 @@ fn compute_liveins(
         //     value), so they must be merged as a block param. Without this, a
         //     value assigned in one branch and read after the join is referenced
         //     from a non-dominating block → CLIF verifier error.
+        //
+        // (3) Locals live into the merge that are assigned ANYWHERE in the
+        //     function (or arrive as an effect-handler param). A direct
+        //     predecessor need not define the value itself: in a loop whose
+        //     body is an if/else, the variable is assigned inside one arm and
+        //     reaches the loop header through the arm's join block, which
+        //     defines nothing. Checking only direct predecessors missed that
+        //     back-edge merge, so the header kept reading the pre-loop value
+        //     and the arm's value was used from a non-dominating block
+        //     (CLIF verifier error). A local whose only definition dominates
+        //     the merge gets a redundant but harmless param.
         if let Some(li) = live_ins.get(&block.id) {
             for &v in li {
                 let defined_in_pred = pids
                     .iter()
                     .any(|pid| block_defs.get(pid).map(|d| d.contains(&v)).unwrap_or(false));
-                if defined_in_pred {
+                if defined_in_pred || assigned_anywhere.contains(&v) {
                     merged.insert(v);
                 }
             }
@@ -758,7 +778,7 @@ fn compile_terminator_with_params(
             let clif_block = *block_map
                 .get(target)
                 .ok_or_else(|| AotCompileError::Internal("jump to unknown block".into()))?;
-            let args = block_param_args(block_params, target, local_vals);
+            let args = block_param_args(builder, block_params, target, local_vals);
             builder.ins().jump(clif_block, &args);
             Ok(())
         }
@@ -774,10 +794,17 @@ fn compile_terminator_with_params(
                 .get(else_)
                 .ok_or_else(|| AotCompileError::Internal("branch else unknown".into()))?;
 
-            let false_val = builder.ins().iconst(types::I64, TAG_BOOL_I64);
-            let is_true = builder.ins().icmp(IntCC::NotEqual, cond_val, false_val);
-            let then_args = block_param_args(block_params, then_, local_vals);
-            let else_args = block_param_args(block_params, else_, local_vals);
+            // A condition produced by `emit_tag_bool` is `select(c, true, false)`:
+            // branch on `c` directly instead of re-comparing the tagged bool.
+            let is_true = match tagged_bool_condition(builder, cond_val) {
+                Some(c) => c,
+                None => {
+                    let false_val = builder.ins().iconst(types::I64, TAG_BOOL_I64);
+                    builder.ins().icmp(IntCC::NotEqual, cond_val, false_val)
+                }
+            };
+            let then_args = block_param_args(builder, block_params, then_, local_vals);
+            let else_args = block_param_args(builder, block_params, else_, local_vals);
             builder
                 .ins()
                 .brif(is_true, then_block, &then_args, else_block, &else_args);
@@ -805,8 +832,11 @@ fn compile_terminator_with_params(
                     .get(&current_block)
                     .map(|p| p.len())
                     .unwrap_or(0);
-                let cur = builder
-                    .current_block()
+                // The handler body's own CLIF block holds the threaded
+                // params; the builder may be in a later block of the body
+                // (inline fast paths split blocks).
+                let cur = *block_map
+                    .get(&current_block)
                     .ok_or_else(|| AotCompileError::Internal("Resume outside a block".into()))?;
                 let hparams = builder.block_params(cur);
                 let mut args: Vec<BlockArg> = vec![BlockArg::from(v)];
@@ -826,8 +856,8 @@ fn compile_terminator_with_params(
                 .get(&current_block)
                 .map(|p| p.len())
                 .unwrap_or(0);
-            let cur = builder
-                .current_block()
+            let cur = *block_map
+                .get(&current_block)
                 .ok_or_else(|| AotCompileError::Internal("Resume outside a block".into()))?;
             let hparams = builder.block_params(cur);
             let mut idx_val = hparams[idx_pos];
@@ -871,7 +901,42 @@ fn compile_terminator_with_params(
 
 /// Build the argument list for a jump/branch to `target`: one Value per
 /// block parameter, taken from the current `local_vals`.
+/// If `v` is `select(c, TAG_BOOL|1, TAG_BOOL|0)` (what `emit_tag_bool`
+/// emits), return `c`, the condition it was built from.
+fn tagged_bool_condition(builder: &FunctionBuilder, v: Value) -> Option<Value> {
+    use cranelift::codegen::ir::{InstructionData, Opcode, ValueDef};
+    let dfg = &builder.func.dfg;
+    let ValueDef::Result(inst, 0) = dfg.value_def(v) else {
+        return None;
+    };
+    let InstructionData::Ternary {
+        opcode: Opcode::Select,
+        args,
+    } = dfg.insts[inst]
+    else {
+        return None;
+    };
+    let iconst_of = |x: Value| -> Option<i64> {
+        let ValueDef::Result(i, 0) = dfg.value_def(x) else {
+            return None;
+        };
+        match dfg.insts[i] {
+            InstructionData::UnaryImm {
+                opcode: Opcode::Iconst,
+                imm,
+            } => Some(imm.bits()),
+            _ => None,
+        }
+    };
+    if iconst_of(args[1]) == Some(TAG_BOOL_I64 | 1) && iconst_of(args[2]) == Some(TAG_BOOL_I64) {
+        Some(args[0])
+    } else {
+        None
+    }
+}
+
 fn block_param_args(
+    builder: &mut FunctionBuilder,
     block_params: &HashMap<mir::BlockId, Vec<u32>>,
     target: &mir::BlockId,
     local_vals: &HashMap<u32, Value>,
@@ -880,13 +945,71 @@ fn block_param_args(
         params
             .iter()
             .map(|reg| {
-                let val = *local_vals.get(reg).expect("block param local missing");
+                // Merge params are placed conservatively (every live-in local
+                // that is assigned somewhere). On a path where the local has
+                // not been defined yet the value is never read, so pass nil
+                // rather than aborting compilation.
+                let val = match local_vals.get(reg) {
+                    Some(v) => *v,
+                    None => builder.ins().iconst(types::I64, TAG_NIL_I64),
+                };
                 BlockArg::from(val)
             })
             .collect()
     } else {
         vec![]
     }
+}
+
+/// Immediate dominators over the full control-flow graph (normal edges plus
+/// effect-handler edges), using the Cooper-Harvey-Kennedy iterative
+/// algorithm. `rpo` must be a reverse post-order starting at the entry.
+/// Unreachable blocks are absent from the result.
+fn compute_idoms(
+    rpo: &[mir::BlockId],
+    preds: &HashMap<mir::BlockId, Vec<mir::BlockId>>,
+) -> HashMap<mir::BlockId, mir::BlockId> {
+    let mut idom: HashMap<mir::BlockId, mir::BlockId> = HashMap::new();
+    let Some(&entry) = rpo.first() else {
+        return idom;
+    };
+    let pos: HashMap<mir::BlockId, usize> = rpo.iter().enumerate().map(|(i, b)| (*b, i)).collect();
+    idom.insert(entry, entry);
+    let intersect =
+        |idom: &HashMap<mir::BlockId, mir::BlockId>, mut a: mir::BlockId, mut b: mir::BlockId| {
+            while a != b {
+                while pos[&a] > pos[&b] {
+                    a = idom[&a];
+                }
+                while pos[&b] > pos[&a] {
+                    b = idom[&b];
+                }
+            }
+            a
+        };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &rpo[1..] {
+            let mut new_idom: Option<mir::BlockId> = None;
+            for &p in preds.get(&b).map(|v| v.as_slice()).unwrap_or(&[]) {
+                if !pos.contains_key(&p) || !idom.contains_key(&p) {
+                    continue;
+                }
+                new_idom = Some(match new_idom {
+                    None => p,
+                    Some(cur) => intersect(&idom, p, cur),
+                });
+            }
+            if let Some(n) = new_idom {
+                if idom.get(&b) != Some(&n) {
+                    idom.insert(b, n);
+                    changed = true;
+                }
+            }
+        }
+    }
+    idom
 }
 // ---------------------------------------------------------------------------
 // Main entry point: compile a MIR function to a native function pointer
@@ -899,6 +1022,72 @@ pub enum CompileMode {
     Boxed,
     /// Raw i64 for Int types — faster, but requires type knowledge at call sites.
     Unboxed,
+}
+
+/// Direct call targets of a function: `Call(Index(n))` and calls through a
+/// local bound to a statically-known uncaptured closure of function `n`.
+pub fn direct_call_targets(func: &mir::Function) -> Vec<usize> {
+    let mut closure_locals: HashMap<u32, usize> = HashMap::new();
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            if let mir::Stmt::Assign {
+                dst,
+                op: mir::RValue::Closure { func: f, captures },
+            } = stmt
+            {
+                if captures.is_empty() {
+                    closure_locals.insert(dst.0, *f);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            if let mir::Stmt::Assign {
+                op: mir::RValue::Call { func: f, .. },
+                ..
+            } = stmt
+            {
+                match f {
+                    mir::FuncRef::Index(n) => out.push(*n),
+                    mir::FuncRef::Local(id) => {
+                        if let Some(&n) = closure_locals.get(&id.0) {
+                            out.push(n);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Module-level unboxed eligibility: `is_all_int` for each function, then
+/// iterated so that a function stays unboxed only if every function it calls
+/// directly is unboxed too. An unboxed caller passes raw Ints and reads a raw
+/// result, so it must call the callee's unboxed variant; a boxed callee would
+/// misread the raw arguments (e.g. a raw 3 decoded as a subnormal float) and
+/// return a tagged value the caller treats as a raw Int.
+pub fn unboxed_eligibility(functions: &[mir::Function]) -> Vec<bool> {
+    let mut ok: Vec<bool> = functions.iter().map(is_all_int).collect();
+    let targets: Vec<Vec<usize>> = functions.iter().map(direct_call_targets).collect();
+    loop {
+        let mut changed = false;
+        for i in 0..functions.len() {
+            if ok[i]
+                && targets[i]
+                    .iter()
+                    .any(|&t| !ok.get(t).copied().unwrap_or(false))
+            {
+                ok[i] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            return ok;
+        }
+    }
 }
 
 /// Check whether a function is eligible for unboxed compilation:
@@ -929,13 +1118,17 @@ pub fn is_all_int(func: &mir::Function) -> bool {
         }
     }
     // PerformAsync routes boxed argument values to the runtime's async-effect
-    // dispatcher; an unboxed (raw) Int argument would be misread there.
+    // dispatcher; an unboxed (raw) Int argument would be misread there. The
+    // same holds for builtin `perform` (IO, Int, String, ...), which calls
+    // `nulang_aot_perform_N` with NaN-tagged arguments and returns a tagged
+    // value: a raw Int 3 passed to `Int.to_string` was read as a subnormal
+    // float and printed "0".
     for block in &func.blocks {
         for stmt in &block.stmts {
             if matches!(
                 stmt,
                 mir::Stmt::Assign {
-                    op: mir::RValue::PerformAsync { .. },
+                    op: mir::RValue::PerformAsync { .. } | mir::RValue::Perform { .. },
                     ..
                 }
             ) {
@@ -1130,6 +1323,8 @@ pub fn compile_mir_function_body(
     // arithmetic must still match the interpreter's statically-float `F*`
     // opcode semantics (nil operand → 0.0), so select helpers from this too.
     let float_typed = crate::mir_codegen::float_locals(mir_func);
+    let float_hint = float_hints(mir_func);
+    let desc_locals = array_descriptor_locals(mir_func, mir::FunctionBuilder::LOCAL_BASE);
     aot.cap_metadata = CapabilityMetadata::from_mir_function(mir_func);
 
     // Analyze block predecessors.
@@ -1780,11 +1975,43 @@ pub fn compile_mir_function_body(
             Vec<(cranelift::prelude::Block, u32)>,
         > = HashMap::new();
 
+        // Each block starts from the local->value environment at the END of
+        // its immediate dominator (plus its own block params). A single map
+        // shared across blocks in RPO leaks values from sibling blocks (e.g.
+        // the `then` arm's assignment into the `else` arm or the join),
+        // which do not dominate the reader and fail CLIF verification.
+        let idoms = compute_idoms(&block_order, &preds);
+        let mut env_at_end: HashMap<mir::BlockId, HashMap<u32, Value>> = HashMap::new();
+        // Array descriptors follow the same dominator-scoped environment.
+        let mut desc: HashMap<u32, (Value, Value)> = HashMap::new();
+        let mut desc_at_end: HashMap<mir::BlockId, HashMap<u32, (Value, Value)>> = HashMap::new();
+
         // Compile blocks in topological order.
         for &bid in &block_order {
             let block = &mir_func.blocks[bid.0 as usize];
             let clif_block = block_map[&bid];
             builder.switch_to_block(clif_block);
+            if block.id != mir_func.entry {
+                if let Some(env) = idoms.get(&bid).and_then(|d| env_at_end.get(d)) {
+                    local_vals = env.clone();
+                }
+                desc = idoms
+                    .get(&bid)
+                    .and_then(|d| desc_at_end.get(d))
+                    .cloned()
+                    .unwrap_or_default();
+            } else {
+                desc.clear();
+                for p in mir_func.params.iter().chain(mir_func.captures.iter()) {
+                    let reg = local_base + p.0;
+                    if desc_locals.contains(&reg) {
+                        if let Some(&v) = local_vals.get(&reg) {
+                            let d = emit_array_descriptor(&mut builder, v);
+                            desc.insert(reg, d);
+                        }
+                    }
+                }
+            }
 
             // Read block parameters into local_vals for non-entry blocks.
             if block.id != mir_func.entry {
@@ -1801,11 +2028,16 @@ pub fn compile_mir_function_body(
             // continuations so they can read earlier perform results.
             let mut cont_thread: Vec<u32> = Vec::new();
             for (stmt_idx, stmt) in block.stmts.iter().enumerate() {
+                let aopt = ArrayOpt {
+                    desc: &desc,
+                    float_hint: &float_hint,
+                };
                 compile_stmt(
                     &mut builder,
                     stmt,
                     &type_meta,
                     &float_typed,
+                    &aopt,
                     &h,
                     &call_targets,
                     &mut closure_targets,
@@ -1826,6 +2058,15 @@ pub fn compile_mir_function_body(
                     stmt_idx,
                     bid,
                 )?;
+                if let mir::Stmt::Assign { dst, .. } = stmt {
+                    let reg = local_base + dst.0;
+                    if desc_locals.contains(&reg) {
+                        if let Some(&v) = local_vals.get(&reg) {
+                            let d = emit_array_descriptor(&mut builder, v);
+                            desc.insert(reg, d);
+                        }
+                    }
+                }
             }
             compile_terminator_with_params(
                 &mut builder,
@@ -1837,6 +2078,8 @@ pub fn compile_mir_function_body(
                 block.id,
                 &handler_continuations,
             )?;
+            env_at_end.insert(bid, local_vals.clone());
+            desc_at_end.insert(bid, desc.clone());
         }
 
         builder.seal_all_blocks();
@@ -2046,6 +2289,7 @@ fn compile_stmt(
     stmt: &mir::Stmt,
     type_meta: &TypeMetadata,
     float_typed: &[bool],
+    aopt: &ArrayOpt,
     helpers: &HashMap<&str, FuncRef>,
     call_targets: &HashMap<usize, FuncRef>,
     closure_targets: &mut HashMap<u32, usize>,
@@ -2274,6 +2518,7 @@ fn compile_stmt(
                 op,
                 type_meta,
                 float_typed,
+                aopt,
                 helpers,
                 call_targets,
                 closure_targets,
@@ -2327,12 +2572,8 @@ fn compile_stmt(
             let src_val = *local_vals
                 .get(&src_reg)
                 .ok_or_else(|| AotCompileError::Internal("ArrayStore src uninitialized".into()))?;
-            call_void_helper(
-                builder,
-                helpers,
-                "nulang_obj_set",
-                &[arr_val, idx_val, src_val],
-            )?;
+            let desc = aopt.desc.get(&arr_reg).copied();
+            emit_fast_obj_set(builder, helpers, arr_val, idx_val, src_val, desc)?;
             Ok(())
         }
         mir::Stmt::Emit { event, args } => {
@@ -2402,6 +2643,7 @@ fn compile_rvalue(
     rv: &mir::RValue,
     type_meta: &TypeMetadata,
     float_typed: &[bool],
+    aopt: &ArrayOpt,
     helpers: &HashMap<&str, FuncRef>,
     call_targets: &HashMap<usize, FuncRef>,
     closure_targets: &mut HashMap<u32, usize>,
@@ -2426,7 +2668,7 @@ fn compile_rvalue(
                 .ok_or_else(|| AotCompileError::Internal(format!("uninitialized local {}", id.0)))
         }
         mir::RValue::Binary(op, lhs, rhs) => compile_binary(
-            builder, *op, *lhs, *rhs, type_meta, float_typed, helpers, local_vals, mode,
+            builder, *op, *lhs, *rhs, type_meta, float_typed, aopt, helpers, local_vals, mode,
         ),
 
         mir::RValue::Unary(op, operand) => {
@@ -2723,7 +2965,8 @@ fn compile_rvalue(
             let idx_val = *local_vals
                 .get(&idx_reg)
                 .ok_or_else(|| AotCompileError::Internal("ArrayLoad idx uninitialized".into()))?;
-            call_helper(builder, helpers, "nulang_obj_get", &[arr_val, idx_val])
+            let desc = aopt.desc.get(&arr_reg).copied();
+            emit_fast_obj_get(builder, helpers, arr_val, idx_val, desc)
         }
 
         // ---- ArrayLen ----
@@ -3043,6 +3286,7 @@ fn compile_rvalue(
                     val_rv,
                     type_meta,
                     &[],
+                    aopt,
                     helpers,
                     call_targets,
                     closure_targets,
@@ -3229,6 +3473,7 @@ fn compile_binary(
     rhs: mir::LocalId,
     type_meta: &TypeMetadata,
     float_typed: &[bool],
+    aopt: &ArrayOpt,
     helpers: &HashMap<&str, FuncRef>,
     local_vals: &HashMap<u32, Value>,
     mode: CompileMode,
@@ -3318,7 +3563,15 @@ fn compile_binary(
                     // e.g. a nil division-by-zero: `0.1 + (1.0/0.0)` → 0.1. The
                     // inline `bitcast + fadd` would misread a nil tag as float
                     // bits, so route through the nil-coercing helper.
-                    call_helper(builder, helpers, "nulang_fadd_nil0", &[lhs_val, rhs_val])
+                    emit_fast_arith(
+                        builder,
+                        helpers,
+                        FastArith::Add,
+                        lhs_val,
+                        rhs_val,
+                        "nulang_fadd_nil0",
+                        false,
+                    )
                 }
             } else if float_typed[lhs.0 as usize] || float_typed[rhs.0 as usize] {
                 // Statically a float op (bytecode emits FAdd), but a runtime
@@ -3331,12 +3584,28 @@ fn compile_binary(
                         "statically-float Add reached unboxed AOT codegen".into(),
                     ));
                 }
-                call_helper(builder, helpers, "nulang_fadd_nil0", &[lhs_val, rhs_val])
+                emit_fast_arith(
+                    builder,
+                    helpers,
+                    FastArith::Add,
+                    lhs_val,
+                    rhs_val,
+                    "nulang_fadd_nil0",
+                    false,
+                )
             } else {
                 // Fall back to runtime helper. Only float when BOTH are float
                 // (matching the interpreter's IAdd); a lone float is coerced
                 // to an int, exactly as the bytecode IAdd would.
-                call_helper(builder, helpers, "nulang_iadd", &[lhs_val, rhs_val])
+                emit_fast_arith(
+                    builder,
+                    helpers,
+                    FastArith::Add,
+                    lhs_val,
+                    rhs_val,
+                    "nulang_iadd",
+                    !float_hinted(aopt, lhs, rhs),
+                )
             }
         }
         BinOp::Sub => {
@@ -3353,7 +3622,15 @@ fn compile_binary(
                 if mode == CompileMode::Unboxed {
                     Ok(builder.ins().isub(lhs_val, rhs_val))
                 } else {
-                    call_helper(builder, helpers, "nulang_fsub_nil0", &[lhs_val, rhs_val])
+                    emit_fast_arith(
+                        builder,
+                        helpers,
+                        FastArith::Sub,
+                        lhs_val,
+                        rhs_val,
+                        "nulang_fsub_nil0",
+                        false,
+                    )
                 }
             } else if float_typed[lhs.0 as usize] || float_typed[rhs.0 as usize] {
                 if mode == CompileMode::Unboxed {
@@ -3361,9 +3638,25 @@ fn compile_binary(
                         "statically-float Sub reached unboxed AOT codegen".into(),
                     ));
                 }
-                call_helper(builder, helpers, "nulang_fsub_nil0", &[lhs_val, rhs_val])
+                emit_fast_arith(
+                    builder,
+                    helpers,
+                    FastArith::Sub,
+                    lhs_val,
+                    rhs_val,
+                    "nulang_fsub_nil0",
+                    false,
+                )
             } else {
-                call_helper(builder, helpers, "nulang_isub", &[lhs_val, rhs_val])
+                emit_fast_arith(
+                    builder,
+                    helpers,
+                    FastArith::Sub,
+                    lhs_val,
+                    rhs_val,
+                    "nulang_isub",
+                    !float_hinted(aopt, lhs, rhs),
+                )
             }
         }
         BinOp::Mul => {
@@ -3380,7 +3673,15 @@ fn compile_binary(
                 if mode == CompileMode::Unboxed {
                     Ok(builder.ins().imul(lhs_val, rhs_val))
                 } else {
-                    call_helper(builder, helpers, "nulang_fmul_nil0", &[lhs_val, rhs_val])
+                    emit_fast_arith(
+                        builder,
+                        helpers,
+                        FastArith::Mul,
+                        lhs_val,
+                        rhs_val,
+                        "nulang_fmul_nil0",
+                        false,
+                    )
                 }
             } else if float_typed[lhs.0 as usize] || float_typed[rhs.0 as usize] {
                 if mode == CompileMode::Unboxed {
@@ -3388,9 +3689,25 @@ fn compile_binary(
                         "statically-float Mul reached unboxed AOT codegen".into(),
                     ));
                 }
-                call_helper(builder, helpers, "nulang_fmul_nil0", &[lhs_val, rhs_val])
+                emit_fast_arith(
+                    builder,
+                    helpers,
+                    FastArith::Mul,
+                    lhs_val,
+                    rhs_val,
+                    "nulang_fmul_nil0",
+                    false,
+                )
             } else {
-                call_helper(builder, helpers, "nulang_imul", &[lhs_val, rhs_val])
+                emit_fast_arith(
+                    builder,
+                    helpers,
+                    FastArith::Mul,
+                    lhs_val,
+                    rhs_val,
+                    "nulang_imul",
+                    !float_hinted(aopt, lhs, rhs),
+                )
             }
         }
         BinOp::Div => {
@@ -3631,6 +3948,362 @@ fn compile_unary(
         UnOp::Deref => Err(AotCompileError::Unsupported("UnOp::Deref".into())),
         UnOp::Ref(_) => Err(AotCompileError::Unsupported("UnOp::Ref".into())),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Inline fast paths for dynamically-typed values
+// ---------------------------------------------------------------------------
+//
+// Values whose type the compiler cannot see (array elements, field loads)
+// used to go through a runtime helper for every `+`, `-`, `*`, array load
+// and array store. These emit the common cases inline and keep the helper
+// as the slow path, so results are bit-identical to the helper's.
+
+const AOT_TAG_MASK: i64 = crate::value_layout::TAG_MASK as i64;
+const AOT_TAG_INT: i64 = crate::value_layout::TAG_INT as i64;
+const AOT_TAG_PTR: i64 = crate::value_layout::TAG_PTR as i64;
+const AOT_EXPONENT_MASK: i64 = 0x7FF0_0000_0000_0000u64 as i64;
+const AOT_HEADER_SIZE: i64 = crate::runtime::heap::ActorHeap::HEADER_SIZE as i64;
+const AOT_HEADER_SIZE_FIELD: i64 =
+    std::mem::offset_of!(crate::runtime::heap::OrcaHeader, size) as i64;
+
+#[derive(Clone, Copy, PartialEq)]
+enum FastArith {
+    Add,
+    Sub,
+    Mul,
+}
+
+/// `(v & TAG_MASK) == tag`, as a CLIF i8 condition.
+fn emit_has_tag(builder: &mut FunctionBuilder, v: Value, tag: i64) -> Value {
+    let masked = builder.ins().band_imm(v, AOT_TAG_MASK);
+    builder.ins().icmp_imm(IntCC::Equal, masked, tag)
+}
+
+/// A finite IEEE double (exponent not all ones). Such a value is never a
+/// NaN-boxed tag, and adding, subtracting or multiplying two of them never
+/// produces a NaN, so the result needs no canonicalisation.
+fn emit_is_finite_float(builder: &mut FunctionBuilder, v: Value) -> Value {
+    let exp = builder.ins().band_imm(v, AOT_EXPONENT_MASK);
+    builder
+        .ins()
+        .icmp_imm(IntCC::NotEqual, exp, AOT_EXPONENT_MASK)
+}
+
+/// `+`, `-` or `*` on two NaN-boxed values: inline Int and finite-float
+/// cases, otherwise `slow_helper`. With `int_path` false (statically float
+/// ops, whose helper coerces nil to 0.0) only the float case is inlined.
+fn emit_fast_arith(
+    builder: &mut FunctionBuilder,
+    helpers: &HashMap<&str, FuncRef>,
+    op: FastArith,
+    lhs: Value,
+    rhs: Value,
+    slow_helper: &str,
+    int_path: bool,
+) -> AotResult<Value> {
+    let join = builder.create_block();
+    builder.append_block_param(join, types::I64);
+    let float_check = builder.create_block();
+    let float_blk = builder.create_block();
+    let slow = builder.create_block();
+
+    if int_path {
+        let int_blk = builder.create_block();
+        let li = emit_has_tag(builder, lhs, AOT_TAG_INT);
+        let ri = emit_has_tag(builder, rhs, AOT_TAG_INT);
+        let both = builder.ins().band(li, ri);
+        builder.ins().brif(both, int_blk, &[], float_check, &[]);
+        builder.switch_to_block(int_blk);
+        let l = emit_sext48(builder, lhs);
+        let r = emit_sext48(builder, rhs);
+        let raw = match op {
+            FastArith::Add => builder.ins().iadd(l, r),
+            FastArith::Sub => builder.ins().isub(l, r),
+            FastArith::Mul => builder.ins().imul(l, r),
+        };
+        let tagged = emit_tag_int(builder, raw);
+        builder.ins().jump(join, &[BlockArg::from(tagged)]);
+    } else {
+        builder.ins().jump(float_check, &[]);
+    }
+
+    builder.switch_to_block(float_check);
+    let lf = emit_is_finite_float(builder, lhs);
+    let rf = emit_is_finite_float(builder, rhs);
+    let both_f = builder.ins().band(lf, rf);
+    builder.ins().brif(both_f, float_blk, &[], slow, &[]);
+
+    builder.switch_to_block(float_blk);
+    let lff = builder.ins().bitcast(types::F64, MemFlags::new(), lhs);
+    let rff = builder.ins().bitcast(types::F64, MemFlags::new(), rhs);
+    let fr = match op {
+        FastArith::Add => builder.ins().fadd(lff, rff),
+        FastArith::Sub => builder.ins().fsub(lff, rff),
+        FastArith::Mul => builder.ins().fmul(lff, rff),
+    };
+    let bits = builder.ins().bitcast(types::I64, MemFlags::new(), fr);
+    builder.ins().jump(join, &[BlockArg::from(bits)]);
+
+    builder.switch_to_block(slow);
+    let v = call_helper(builder, helpers, slow_helper, &[lhs, rhs])?;
+    builder.ins().jump(join, &[BlockArg::from(v)]);
+
+    builder.switch_to_block(join);
+    Ok(builder.block_params(join)[0])
+}
+
+/// Facts that let array accesses skip per-access work, passed down to the
+/// statement compiler.
+///
+/// `desc` maps an array local's register to its *descriptor*: the heap
+/// payload address and the object's total size (header + slots), read once
+/// where the local is defined. The size is 0 when the value is not a heap
+/// pointer, so every bounds test then fails and the access takes the helper
+/// path, exactly as before. Reading the header once is sound because an
+/// object's `size` is written only at construction and heap objects never
+/// move. The map holds only descriptors whose definition dominates the
+/// current statement (it is threaded per block like `local_vals`).
+///
+/// `float_hint` marks locals that are likely floats (loaded from a `[Float]`
+/// array, or float arithmetic on such values). Arithmetic on a hinted operand
+/// tests for floats first and sends everything else to the runtime helper;
+/// the hint only changes which path is tried first, never the result.
+struct ArrayOpt<'a> {
+    desc: &'a HashMap<u32, (Value, Value)>,
+    float_hint: &'a [bool],
+}
+
+/// Registers of array locals worth a descriptor: locals used as the array of
+/// an `ArrayLoad`/`ArrayStore` that have exactly one definition (a parameter
+/// or capture never assigned, or a single `Assign`). Functions with effect
+/// handlers are left out, since resuming handlers split blocks into
+/// continuations that the per-block descriptor environment does not follow.
+fn array_descriptor_locals(func: &mir::Function, local_base: u32) -> HashSet<u32> {
+    if !func.handler_tables.is_empty() {
+        return HashSet::new();
+    }
+    let mut used: HashSet<u32> = HashSet::new();
+    let mut defs: HashMap<u32, usize> = HashMap::new();
+    for p in func.params.iter().chain(func.captures.iter()) {
+        *defs.entry(p.0).or_default() += 1;
+    }
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            match stmt {
+                mir::Stmt::Assign { dst, op } => {
+                    *defs.entry(dst.0).or_default() += 1;
+                    if let mir::RValue::ArrayLoad { arr, .. } = op {
+                        used.insert(arr.0);
+                    }
+                }
+                mir::Stmt::ArrayStore { arr, .. } => {
+                    used.insert(arr.0);
+                }
+                _ => {}
+            }
+        }
+    }
+    used.into_iter()
+        .filter(|l| defs.get(l).copied() == Some(1))
+        .map(|l| local_base + l)
+        .collect()
+}
+
+/// Which locals are likely floats: elements of a `[Float]` array (by the
+/// array local's declared type), and `+ - *` or negation of such values,
+/// carried through plain copies.
+fn float_hints(func: &mir::Function) -> Vec<bool> {
+    let float_array = |l: mir::LocalId| {
+        matches!(
+            func.locals.get(l.0 as usize).map(|x| &x.ty),
+            Some(crate::types::Type::Array(inner))
+                if **inner == crate::types::Type::Primitive(crate::types::PrimitiveType::Float)
+        )
+    };
+    let mut hint = vec![false; func.locals.len()];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &func.blocks {
+            for stmt in &block.stmts {
+                let mir::Stmt::Assign { dst, op } = stmt else {
+                    continue;
+                };
+                let h = |l: &mir::LocalId| hint.get(l.0 as usize).copied().unwrap_or(false);
+                let result = match op {
+                    mir::RValue::ArrayLoad { arr, .. } => float_array(*arr),
+                    mir::RValue::Load(src) => h(src),
+                    mir::RValue::Unary(crate::ast::UnOp::Neg, src) => h(src),
+                    mir::RValue::Binary(
+                        crate::ast::BinOp::Add | crate::ast::BinOp::Sub | crate::ast::BinOp::Mul,
+                        l,
+                        r,
+                    ) => h(l) || h(r),
+                    _ => false,
+                };
+                if result && !hint[dst.0 as usize] {
+                    hint[dst.0 as usize] = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+    hint
+}
+
+/// Read an array value's descriptor (payload address, object size); the size
+/// is 0 when the value is not a heap pointer.
+fn emit_array_descriptor(builder: &mut FunctionBuilder, arr: Value) -> (Value, Value) {
+    let is_ptr = emit_has_tag(builder, arr, AOT_TAG_PTR);
+    let load_blk = builder.create_block();
+    let join = builder.create_block();
+    builder.append_block_param(join, types::I64);
+    let zero = builder.ins().iconst(types::I64, 0);
+    builder
+        .ins()
+        .brif(is_ptr, load_blk, &[], join, &[BlockArg::from(zero)]);
+    builder.switch_to_block(load_blk);
+    let base = builder
+        .ins()
+        .band_imm(arr, crate::cranelift_utils::PAYLOAD_MASK_I64);
+    let size = builder.ins().load(
+        types::I64,
+        MemFlags::trusted(),
+        base,
+        (AOT_HEADER_SIZE_FIELD - AOT_HEADER_SIZE) as i32,
+    );
+    builder.ins().jump(join, &[BlockArg::from(size)]);
+    builder.switch_to_block(join);
+    let size = builder.block_params(join)[0];
+    // Computed outside the branch so it dominates every later use; only
+    // dereferenced where the size test (which fails for size 0) holds.
+    let base = builder
+        .ins()
+        .band_imm(arr, crate::cranelift_utils::PAYLOAD_MASK_I64);
+    (base, size)
+}
+
+/// Whether either operand is hinted as a likely float, so the inline integer
+/// path is skipped (integers still reach the same helper).
+fn float_hinted(aopt: &ArrayOpt, lhs: mir::LocalId, rhs: mir::LocalId) -> bool {
+    let h = |l: mir::LocalId| aopt.float_hint.get(l.0 as usize).copied().unwrap_or(false);
+    h(lhs) || h(rhs)
+}
+
+/// Bounds test and slot address from a precomputed descriptor.
+fn emit_slot_addr_desc(
+    builder: &mut FunctionBuilder,
+    (base, size): (Value, Value),
+    idx: Value,
+) -> (Value, Value) {
+    let i = builder
+        .ins()
+        .band_imm(idx, crate::cranelift_utils::PAYLOAD_MASK_I64);
+    let off = builder.ins().ishl_imm(i, 3);
+    let end = builder.ins().iadd_imm(off, AOT_HEADER_SIZE);
+    let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, end, size);
+    let addr = builder.ins().iadd(base, off);
+    (in_bounds, addr)
+}
+
+/// Address of slot `idx` of heap object `obj` when `obj` is a heap pointer
+/// and the slot is in bounds (the same test `nulang_obj_get` makes).
+/// Returns (in_bounds condition, slot address); the address is only valid
+/// where the condition holds. Emits a branch to `not_ptr` for non-pointers.
+fn emit_slot_addr(
+    builder: &mut FunctionBuilder,
+    obj: Value,
+    idx: Value,
+    not_ptr: cranelift::prelude::Block,
+) -> (Value, Value) {
+    let is_ptr_blk = builder.create_block();
+    let is_ptr = emit_has_tag(builder, obj, AOT_TAG_PTR);
+    builder.ins().brif(is_ptr, is_ptr_blk, &[], not_ptr, &[]);
+    builder.switch_to_block(is_ptr_blk);
+    let ptr = builder
+        .ins()
+        .band_imm(obj, crate::cranelift_utils::PAYLOAD_MASK_I64);
+    let size = builder.ins().load(
+        types::I64,
+        MemFlags::trusted(),
+        ptr,
+        (AOT_HEADER_SIZE_FIELD - AOT_HEADER_SIZE) as i32,
+    );
+    let i = builder
+        .ins()
+        .band_imm(idx, crate::cranelift_utils::PAYLOAD_MASK_I64);
+    let off = builder.ins().ishl_imm(i, 3);
+    let end = builder.ins().iadd_imm(off, AOT_HEADER_SIZE);
+    // slot i is in bounds iff HEADER + 8*i < size  (i < 2^48, so no overflow)
+    let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, end, size);
+    let addr = builder.ins().iadd(ptr, off);
+    (in_bounds, addr)
+}
+
+/// Inline array element load: an in-bounds slot of a heap object is read
+/// directly; anything else goes through `nulang_obj_get`.
+fn emit_fast_obj_get(
+    builder: &mut FunctionBuilder,
+    helpers: &HashMap<&str, FuncRef>,
+    obj: Value,
+    idx: Value,
+    desc: Option<(Value, Value)>,
+) -> AotResult<Value> {
+    let join = builder.create_block();
+    builder.append_block_param(join, types::I64);
+    let slow = builder.create_block();
+    let load_blk = builder.create_block();
+    let (in_bounds, addr) = match desc {
+        Some(d) => emit_slot_addr_desc(builder, d, idx),
+        None => emit_slot_addr(builder, obj, idx, slow),
+    };
+    builder.ins().brif(in_bounds, load_blk, &[], slow, &[]);
+    builder.switch_to_block(load_blk);
+    let v = builder.ins().load(types::I64, MemFlags::trusted(), addr, 0);
+    builder.ins().jump(join, &[BlockArg::from(v)]);
+    builder.switch_to_block(slow);
+    let sv = call_helper(builder, helpers, "nulang_obj_get", &[obj, idx])?;
+    builder.ins().jump(join, &[BlockArg::from(sv)]);
+    builder.switch_to_block(join);
+    Ok(builder.block_params(join)[0])
+}
+
+/// Inline array element store: when neither the new nor the old value is a
+/// heap pointer there is no reference count to adjust, so the slot is
+/// written directly; anything else goes through `nulang_obj_set`.
+fn emit_fast_obj_set(
+    builder: &mut FunctionBuilder,
+    helpers: &HashMap<&str, FuncRef>,
+    obj: Value,
+    idx: Value,
+    val: Value,
+    desc: Option<(Value, Value)>,
+) -> AotResult<()> {
+    let done = builder.create_block();
+    let slow = builder.create_block();
+    let check_old = builder.create_block();
+    let store_blk = builder.create_block();
+    let (in_bounds, addr) = match desc {
+        Some(d) => emit_slot_addr_desc(builder, d, idx),
+        None => emit_slot_addr(builder, obj, idx, slow),
+    };
+    let new_is_ptr = emit_has_tag(builder, val, AOT_TAG_PTR);
+    let new_not_ptr = builder.ins().bxor_imm(new_is_ptr, 1);
+    let ok = builder.ins().band(in_bounds, new_not_ptr);
+    builder.ins().brif(ok, check_old, &[], slow, &[]);
+    builder.switch_to_block(check_old);
+    let old = builder.ins().load(types::I64, MemFlags::trusted(), addr, 0);
+    let old_is_ptr = emit_has_tag(builder, old, AOT_TAG_PTR);
+    builder.ins().brif(old_is_ptr, slow, &[], store_blk, &[]);
+    builder.switch_to_block(store_blk);
+    builder.ins().store(MemFlags::trusted(), val, addr, 0);
+    builder.ins().jump(done, &[]);
+    builder.switch_to_block(slow);
+    call_void_helper(builder, helpers, "nulang_obj_set", &[obj, idx, val])?;
+    builder.ins().jump(done, &[]);
+    builder.switch_to_block(done);
+    Ok(())
 }
 
 fn call_helper(

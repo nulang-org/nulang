@@ -4,6 +4,22 @@ Fabric Streams are the durable-log layer above Fabric's ephemeral topic routing.
 This first implementation deliberately establishes the local storage contract
 before adding partition replication or broker-compatibility semantics.
 
+## Cursor durability
+
+A cursor commit appends one checksummed record to `cursors.log` and calls
+`fdatasync`. At 64 KiB the log is folded into `cursors.json`. Recovery drops an
+unacknowledged partial tail and fails on earlier corruption. A release without
+the log reads only `cursors.json`, so downgrading can redeliver records
+committed since the last compaction.
+
+## Writer safety
+
+Opening a store takes an exclusive lock on `<root>/.lock`; a second writer gets
+`WouldBlock` until the first store is dropped. `append` and `append_batch`
+return `PermissionDenied` once a stream has a replication policy, because a
+local-only write would bypass quorum and epoch fencing. Use
+`fabric_stream_replicated_append` for replicated streams.
+
 ## Implemented storage contract
 
 `FileFabricStreamStore` provides an append-only segmented log rooted at a caller
@@ -13,7 +29,8 @@ Each stream has:
 
 - `meta.json` — format version and segment-size configuration.
 - `<base-sequence>.seg` — ordered immutable-history segments.
-- `cursors.json` — atomically replaced consumer cursor state.
+- `cursors.log` and `cursors.json` — consumer cursor log and its compacted snapshot.
+- `log_start.json` — oldest retained sequence, present once the stream has been trimmed.
 
 Records are assigned monotonically increasing 64-bit sequence numbers starting
 at 1. A record frame contains:
@@ -35,6 +52,20 @@ A successful append writes the complete frame, flushes it, and calls
 Metadata and cursor updates use write-to-temp + `sync_all` + atomic rename.
 The containing directory is synchronized after replacement.
 
+`fabric_stream_append_batch` writes several records with one `sync_data` per
+segment touched and returns the first sequence. Success means every record is
+durable. The batch is not atomic: a crash can leave a prefix of it in the log.
+
+New stream directories and new segment files are followed by a directory sync,
+so an acknowledged record cannot lose its file on power loss.
+
+### Reads
+
+Recovery and appends maintain a sparse in-memory offset index (one entry per 64
+records), so a read seeks to its start instead of decoding the log from the
+beginning. Checksums are verified on the records returned; recovery verifies the
+whole log. The store assumes it is the only writer of its directory.
+
 ### Crash recovery
 
 Opening a store is cheap; an individual stream is recovered lazily on first
@@ -46,8 +77,29 @@ access. Recovery scans segments in base-sequence order and verifies:
 - per-record checksum integrity.
 
 An incomplete final frame is treated as a torn tail and truncated to the last
-complete record. Sequence gaps or checksum mismatches fail closed rather than
-silently discarding committed history.
+complete record. A final segment shorter than its header (a crash during
+rotation) holds no records and is removed. The final segment is then synced, so
+a record that a killed process wrote but never synced is durable before it is
+readable.
+
+Everything else fails closed with `InvalidData` and leaves the files untouched:
+
+- a sequence gap or checksum mismatch,
+- a damaged record length, recognised by an intact next record further on,
+- a log that ends before the quorum-committed sequence or the furthest consumer
+  cursor. Those records were acknowledged, so the stream must be restored from
+  a replica or a backup.
+
+A standalone stream has no record of which appends it acknowledged beyond its
+consumer cursors. Losing complete records from the end of such a log is
+therefore not detectable, nor is a damaged length in its very last record.
+
+### Failed fsync
+
+After a failed `fsync` the kernel may drop the unwritten pages while still
+serving them from cache, so a retry can report success for data that is not on
+disk. The affected stream refuses every operation until the store is reopened.
+Check the device first. Other streams in the store are unaffected.
 
 ### Segment rotation
 
@@ -55,10 +107,50 @@ silently discarding committed history.
 before appending a frame that would exceed the configured size, except that one
 record larger than the target is allowed to occupy its own segment.
 
+### Limits and backpressure
+
+`fabric_stream_set_limits` sets limits for every stream in the open store. They
+are not persisted; set them each time the store is opened.
+
+| Limit | Default | When reached |
+| --- | --- | --- |
+| `max_stream_bytes` | none | `QuotaExceeded` |
+| `max_pending_replications` | 1024 | `WouldBlock` |
+
+Both are checked before a sequence is reserved, and nothing is ever evicted to
+make room. Only the node that originates a write applies them: a follower
+accepts what its leader already accepted, so size follower disks for the
+leader's quota. `max_stream_bytes` counts segment files, not metadata.
+
+A payload whose replica envelope would exceed 8 MiB is also refused before it
+is stored. The envelope is JSON, so the limit is about 2 MiB for arbitrary
+bytes.
+
+### Trimming
+
+`fabric_stream_trim_through(stream, sequence)` deletes whole segments whose
+records are all at or below `sequence`. It never passes the slowest consumer
+cursor and always keeps the current segment. `first_sequence` in
+`fabric_stream_info` reports the oldest retained record.
+
+A consumer holds records back only once it has committed a cursor. Remove one
+that is gone for good with `fabric_stream_remove_consumer`; if it returns, it
+starts from the oldest retained record.
+
+Trimming is explicit; there is no automatic retention. Replicated streams return
+`Unsupported`, because catch-up and failover still need the whole log. **A
+replicated stream with a quota therefore stops accepting writes for good once it
+is full, unless the quota is raised.** A release without trimming refuses to
+open a trimmed stream.
+
 ### Consumer cursors and replay
 
 A cursor is the last fully processed stream sequence for a named consumer.
 Cursor commits are monotonic and cannot advance beyond the current stream tail.
+On a replicated stream both reads and commits stop at the quorum-committed
+sequence, because later records can still be lost or replaced in a failover. A
+cursor that an earlier release committed past that point makes `read_consumer`
+fail with `InvalidData` until the committed sequence reaches it.
 
 `read_consumer(stream, consumer, limit)` replays from `cursor + 1`.
 
@@ -84,11 +176,15 @@ Available APIs:
 - `fabric_stream_open`
 - `fabric_stream_create`
 - `fabric_stream_append`
+- `fabric_stream_append_batch`
 - `fabric_stream_read`
 - `fabric_stream_read_consumer`
 - `fabric_stream_commit_cursor`
 - `fabric_stream_cursor`
 - `fabric_stream_info`
+- `fabric_stream_set_limits`
+- `fabric_stream_trim_through`
+- `fabric_stream_remove_consumer`
 
 ## Explicitly not implemented yet
 
@@ -98,7 +194,7 @@ must add:
 1. partition ownership and replica placement,
 2. replicated append / quorum policy,
 3. ACK/NACK and timed redelivery,
-4. retention by age/bytes/sequence,
+4. automatic retention by age/bytes, and any trimming of replicated streams,
 5. dead-letter streams,
 6. producer deduplication/idempotency keys,
 7. consumer groups and partition assignment,

@@ -1,9 +1,96 @@
 # Nulang Changelog
+### Node identity bound to the TLS certificate — 2026-12-31
+- **Outbound mutual-TLS connections now verify that the peer's certificate proves the node id it claims.** The check ran before the TLS handshake, when no certificate was available yet, and was silently skipped, so any holder of a certificate from the cluster CA could impersonate another node to a peer that dialed it. A TLS peer whose certificate cannot be checked is now refused.
+- **Packets that name their sender are dropped unless they name the connection's authenticated peer.** This covers heartbeats, goodbyes, actor messages, links, monitors and `Down` notices. Previously one member could revive or remove another, or report its actors dead.
+- **`nulang node` no longer falls back to plaintext when TLS files are missing or unreadable,** and all of `--tls-cert`, `--tls-key` and `--tls-ca` are required together. `TcpTransport::bind` rejects unusable TLS material.
+- **Breaking:** under TLS, `--seed` must be `<NODE_ID>@<ADDR>`; a bare address could never match a certificate-derived id. Nodes print their id at startup. Embedders use the new `Runtime::join_cluster_with_id`.
+- Plaintext clusters remain unauthenticated.
 
+### Fabric stream fail-closed recovery, limits and trimming — 2026-12-31
+- **Recovery no longer discards acknowledged records.** A log that ends before its committed sequence or a consumer cursor, or that has a damaged record length, now fails with `InvalidData` and is left untouched; previously it was truncated and its sequences reused.
+- **A failed fsync blocks the stream until the store is reopened**, instead of trusting pages the disk may never have received.
+- **Payloads too large to replicate are refused before they are stored.** Previously the leader kept a record that could never reach quorum, blocking every later commit.
+- **Consumers of a replicated stream read and commit only up to the quorum-committed sequence.** This changes behavior for callers that relied on reading the uncommitted tail.
+- **Add `FabricStreamLimits`**: an optional byte quota (`QuotaExceeded`), and a default cap of 1,024 records awaiting quorum (`WouldBlock`). **Add `trim_through` and `remove_consumer`** for standalone streams; replicated streams cannot be trimmed yet. `FabricStreamInfo` gains `stored_bytes` and `first_sequence`.
+- See `docs/FABRIC_STREAMS.md`. This does not qualify Fabric for production.
+
+### Fabric stream and subject-routing performance and crash safety — 2026-12-25
+- **Add `append_batch` / `fabric_stream_append_batch`** (one `fdatasync` per segment touched; not atomic).
+- **Stream reads seek through a sparse offset index, and publishes look up literal subjects by key** instead of scanning the whole log and every subscription. Queue-group cursors are now bounded at 65,536 topic/group pairs.
+- **Sync the directory after creating a stream or segment, and discard a final segment with a partial header on recovery.** Remove duplicate fsyncs after atomic metadata writes. See `docs/FABRIC_PERFORMANCE.md`.
+- **Cursor commits append to `cursors.log`** (one `fdatasync`, compacted into `cursors.json`), and wildcard subscriptions are matched through a token trie.
+- **Local appends are refused on replicated streams**, and a stream store can be opened by only one writer.
+
+### Native array access reads the array header once — 2027-01-01
+- **An array local with a single definition (a parameter, or one `let`) has its heap check and size read once, where it is defined,** instead of on every `xs[i]` load and store. Each access is then one bounds compare; out-of-bounds indexes and non-array values still go through the runtime helper, so results are unchanged.
+- **Arithmetic on elements of a `[Float]` array tries the float path first**, skipping the integer check. Ints and nil still reach the same helper.
+- **LangBench ports, native, side by side on the same cloud VM:** nbody 23.8 s to 19.7 s, matmul 1.61 s to 1.34 s, sieve within noise. No language change.
+
+### Leaner native integer and branch code — 2027-01-01
+- **Sign-extending a tagged Int takes two instructions (`ishl`/`sshr`) instead of five**, in both the JIT and the native backend. Results are identical for every input.
+- **Native `if`/`while` conditions branch on the comparison itself** instead of building a tagged Bool and comparing it again.
+- **About 15% faster on the LangBench ports natively** (sieve, nbody, matmul), measured side by side against the previous build on the same cloud VM.
+
+### Native backend inlines arithmetic and array access on dynamic values — 2026-12-31
+- **`--backend native` no longer calls a runtime helper for every `+`, `-`, `*`, array load and array store on values of unknown type** (array elements, field loads). Int and finite-float operands, in-bounds loads, and stores that replace a non-pointer with a non-pointer are emitted inline; everything else still goes through the helper, so results are unchanged.
+- **LangBench ports, native, same cloud VM:** nbody 37.6 s to 21.4 s, matmul 2.24 s to about 1.5 s, sieve 1.88 s to about 1.5 s.
+
+### Native backend compiles loops with if/else — 2026-12-31
+- **`--backend native` no longer fails Cranelift verification on loops whose body branches.** Merge blocks now carry every live-in local that is assigned anywhere, and each block starts from its immediate dominator's values instead of a map shared across sibling blocks.
+- **Fix three native wrong-result bugs:** builtin `perform` in an all-Int function received raw ints (`Int.to_string(3)` printed `0`); unboxed callers passed raw ints to boxed callees; float arithmetic on array elements was typed Int and added as integers.
+- **Nine bytecode-vs-native parity regressions** in `tests/native_loop_control_flow.rs`, including reduced runs of the LangBench sieve, n-body and matmul ports.
+
+### Dependency audit clean — 2026-12-31
+- **`cargo audit` passes again**, from 45 vulnerabilities to none reported, and `.cargo/audit.toml` shrinks from nine ignored advisories to three. Most came from compatible lockfile updates (`wasmtime`, `tokio`, `serde_json`, `url`, `rustix`, `rustls-webpki`, `curve25519-dalek` and others).
+- **Local SQLite moves from libSQL's bundled engine (3.47.0) to rusqlite's (3.54.1)** for both `LibsqlStore` and the AI store, fixing RUSTSEC-2026-0459. The two engines cannot be linked together. Existing database files open unchanged.
+- **Remote Turso connections use Nulang's rustls 0.23** through a small connector, replacing libSQL's end-of-life rustls 0.22. `http`, `https` and `libsql` URLs, system root certificates and HTTP/1.1 work as before.
+- **`DB.query` changes on local databases:** SQL with more than one statement is now an error (the extra statements used to be ignored silently), and libSQL-only SQL such as vector functions is no longer available. Remote databases are unaffected.
+
+### Per-priority scheduler runnable backlog diagnostics — 2026-11-20
+- **Expose approximate queued High, Normal, and Low runnable task counts** in the existing scheduler metrics snapshot, including global injector and worker-local queues, without adding counters to scheduling hot paths.
+- **Regression tests cover mixed priority queues, dequeues, and metrics-counter reset.** Queue depths are sampled non-atomically for diagnostics only; they are not admission, fairness, or backpressure guarantees.
+
+### NUL0 TCP partial-frame recovery across read timeouts — 2026-11-10
+- **Preserve bytes already consumed from NUL0 frame prefixes and payloads when socket reads return `WouldBlock`, `TimedOut`, or `Interrupted`.** Retry from the unconsumed offset rather than restarting `read_exact` with a fresh buffer, preventing frame misalignment and lost actor packets.
+- **Cover fragmented reads, shutdown and premature EOF with deterministic regressions.** Existing maximum-frame-size limits and transport failure semantics are retained. The intermittent five-node post-heal delivery problem still requires separate qualification; this change does not establish that it is fully resolved.
+- **2026-11-20 bounded-frame follow-up:** Once the first prefix byte arrives, enforce a 30-second no-progress timeout and a 60-second base total assembly budget plus payload-size allowance at 64 KiB/s, shared across prefix and payload. A healthy idle connection before the first byte is not expired by the frame deadline. New regressions exercise stalls, trickle traffic, and cross-segment deadline continuity; the five-node recovery issue remains separately gated.
+
+### Optional Syntyr styling preset for Web scaffolds — 2026-11-15
+- **The existing `nula new --template web` now supports opt-in `--style syntyr`.** Generated apps include pinned, self-hosted Syntyr 0.3.0-alpha.4 core and semantic styles, MIT attribution, scoped Studio styling, a responsive Todo UI, and no mandatory npm/CDN/JavaScript dependency. The default web template remains unstyled.
+- **Generated Todo forms support standard no-JavaScript POST submissions.** Hidden action fields distinguish add, toggle and delete operations; web starter type annotations incompatible with route-contract parsing have been removed. The original preset branch verified both styled and unstyled builds locally.
+- **Pin the stylesheet hashes and carry the license into static builds.** Add executable CLI scaffold/build coverage for both variants without a Cargo executable on PATH. The standalone CLI locates itself before attempting Cargo metadata, avoiding an unnecessary Rust toolchain dependency.
+
+### Native float division/modulo nil parity — 2026-10-19
+- **Native JIT/AOT `FDiv` and `FMod` helpers now implement bytecode VM coercion for tagged inputs.** Tagged numerator values become `0.0`; tagged divisor values become `1.0`; true floating-point zero divisors still produce `nil`.
+- **Two focused regressions pin chained division, modulo, nil operands and signed zero.** This does not fix unrelated loop JIT parity, effects error categorization or direct-call error formatting; exact-head differential tests and CI remain required before promotion.
+
+### Fabric on-demand mailbox scoring — 2026-10-18
+- **Fabric publish admission now reads mailbox pressure only for matching local subscribers**, instead of allocating and populating an all-actor mailbox snapshot on every publish.
+- **Ported the regression and exact-base matched-fixture A/B harness** from #1708 onto current main. Historical unmatched-publish microbenchmarks were favorable; new-head CI and measurements remain the promotion gate.
+
+### Bounded Nulang Web development-server connections — 2026-10-16
+- **The experimental Web development listener caps active connections at 64**, including SSE, and returns `503` with `Retry-After: 1` when full.
+- **Worker capacity is returned by a scoped RAII lease** after normal completion, panic, or thread-spawn failure. One shared `Arc` route table replaces per-connection clones of compiled route modules.
+- **Existing deterministic capacity and concurrent-admission regressions are preserved** from draft #1774; current-main static containment and bounded HTTP framing remain intact. Exact-head CI and real TCP saturation validation are required before promotion.
+
+### Web static-root containment — 2026-10-15
+- **Experimental Web static file serving refuses parent traversal and symlinks escaping configured roots.** Canonical candidate paths must remain inside their canonicalized static or output root, and normal in-root files remain serveable.
+- **A filesystem regression verifies parent and symlink escape rejection.** This is a clean current-main successor to draft #1676; it does not change SSE or claim protection from malicious concurrent mutation of a trusted static root.
+
+### Experimental Web HTML host hardening — 2026-10-15
+- **`Web.html` now validates dynamic element and attribute names and URL-bearing attributes before rendering.** Unsafe markup and scriptable URL schemes fail closed; quoted attribute delimiters are escaped while already escaped `Html` text is preserved.
+- **Six focused regression tests cover normal markup, attribute breakouts, event attributes, high-risk elements, obfuscated URLs, and safe relative/HTTP links.** `Web.raw` remains a trusted-only escape hatch; dynamic script/style/SVG and inline style/event attributes are intentionally rejected pending a future typed context-aware API.
+
+### Rustls and Wasmtime security updates — 2026-10-15
+- **Pinned supported TLS and WASM runtime dependencies to patched versions.** Updated rustls 0.23.45 to 0.23.46 and Wasmtime 48.0.5 to 48.0.6 (including compatible Cranelift and runtime lockfile packages) to address October 2026 RustSec advisories.
+- **Documented the remaining legacy rustls 0.22 advisories in the Cargo audit policy.** The affected version is transitive through libsql's hyper-rustls 0.25 path; explicit advisory exceptions are restricted to the documented IDs until the upstream dependency chain is upgraded.
+
+### WASM dynamic string-add parity — 2026-09-25
+- **WASM `Binary(Add)` now preserves the VM's runtime string fallback.** When either operand is a tagged string, `host_add` delegates to the existing string-concatenation helper instead of coercing both operands through integer arithmetic.
+- **A differential-fuzz regression is pinned.** Array-loaded strings such as `let a = ["x", "y"]; a[0] + 2` now produce `"x2"` on WASM just as they do on the bytecode reference.
 ### Public CLI release portability — 2026-10-11
 - **Public release archives use the `release-cli` feature profile without a Python shared-library ABI dependency.** The ordinary full/default source build retains opt-in Python interoperability; release packaging checks the resulting Linux and macOS binary for Python dependencies.
 - **Release PRs rehearse the full non-publishing four-platform build matrix before tags are created.** The Linux ARM64 cross build explicitly installs target libc development headers and preflights a target-compiler C header probe, avoiding an observed `ring` compile failure when `--no-install-recommends` omits the ARM64 sysroot. Actual cross-build and clean-host portability remain release gates.
-
 ### Runtime soundness and checked negation — native/AOT backend parity — 2026-10-10
 - **AOT no longer claims raw-Int/Float registers for values that can be nil
   at runtime.** Nightly differential fuzz caught interpreter/AOT divergences
@@ -233,6 +320,8 @@ version + migration.*
 
 ## Stable tier
 
+### Preserve observable MIR panic through DCE — 2026-09-24
+- **MIR dead-store elimination now treats `RValue::Panic` as observable/divergent** (`src/mir_codegen.rs`), so an unused panic result cannot cause a reachable contract/precondition failure to be optimized away. A focused optimizer regression pins the behavior.
 ### Zero-copy non-reentrant JIT register entry — 2026-09-24
 - **Cranelift regions that cannot re-enter the VM now execute directly against the active frame's 256-register array**, eliminating the previous 2 KiB snapshot before native entry and 2 KiB copy-back afterward. `Value` is explicitly `repr(transparent)` over `u64` so the native register ABI has a documented layout guarantee.
 - **Compiled-region metadata now records whether native execution may grow or replace the VM frame stack.** Regions containing helper-backed direct calls retain the detached register snapshot because re-entrant interpreter calls may reallocate `VM::frames`; typed, SIMD, and scalar non-call regions use the direct-frame path.
@@ -256,7 +345,6 @@ version + migration.*
 
 ### Complete Python marshal extraction typing — 2026-09-24
 - **Owned Python→Nulang foreign-value conversion now uses explicit PyO3 extraction targets for Int, Float, and String** (`src/python/marshal.rs`), completing the Bool fix from #930. This prevents Rust/CodeQL builds from failing generic `extract` inference one branch at a time without changing conversion semantics.
-
 
 ### Python bool marshal type inference — 2026-09-24
 - **Default-feature builds now make PyO3 boolean extraction explicit with `extract::<bool>()`**, avoiding a compiler inference failure in the Python marshal path without changing conversion semantics.
@@ -1929,6 +2017,8 @@ everything before it is implicitly Experimental.
 
 ## Experimental tier
 
+### ORCA deferred reclamation scan reduction — 2026-09-21
+- **Deferred ORCA reclamation avoids redundant linear scans.** Foreign-ref reclamation no longer searches the deferred list twice, and `process_deferred` skips the self-removal lookup after it already `swap_remove`s the current header. Recursive child cleanup keeps the defensive removal path.
 ### Cloud control-plane placement foundation — 2026-09-24
 - **Nulang Cloud now has an isolated deterministic control-plane planner** (`crates/nulang-cloud-control`) that turns deployment intent plus node/allocation snapshots into a pure `PlacementPlan` without mutating runtimes or provisioning infrastructure.
 - **Placement separates hard feasibility from soft ranking.** Node state, architecture, region/zone, trust tier, required labels/capabilities, resource availability, and per-node replica limits reject candidates before region-locality, failure-domain spread, node spread, and headroom scoring.

@@ -342,6 +342,37 @@ impl FabricStreamReplicaAppend {
     }
 }
 
+/// Refuse a payload whose replica envelope could never be sent.
+///
+/// This has to happen before the leader appends. A record that is durable on the
+/// leader but too large to dispatch can never reach quorum, and it would block
+/// every later record in the stream.
+fn check_replicable(stream: &str, replication_factor: usize, payload: &[u8]) -> io::Result<()> {
+    // JSON spends at most four bytes on each payload byte.
+    const ENVELOPE_OVERHEAD: usize = 4096;
+    if replication_factor <= 1
+        || payload.len().saturating_mul(4) <= MAX_REPLICA_ENVELOPE_BYTES - ENVELOPE_OVERHEAD
+    {
+        return Ok(());
+    }
+    // Use the widest header, so that the record still fits after an epoch change.
+    FabricStreamReplicaAppend {
+        stream: stream.to_string(),
+        partition: u16::MAX,
+        epoch: u64::MAX,
+        leader: NodeId(u64::MAX),
+        membership_fingerprint: u64::MAX,
+        replication_factor: usize::MAX,
+        stream_config: FabricStreamConfig {
+            segment_max_bytes: u64::MAX,
+        },
+        sequence: u64::MAX,
+        payload: payload.to_vec(),
+    }
+    .to_wire_bytes()
+    .map(drop)
+}
+
 impl Runtime {
     pub(crate) fn fabric_stream_policy_for_placement(
         &mut self,
@@ -519,6 +550,7 @@ impl Runtime {
             ));
         }
 
+        check_replicable(stream, replication_factor, payload)?;
         let (placement, policy) = self.fabric_stream_current_or_bootstrap_policy_placement(
             stream,
             partition,
@@ -550,6 +582,8 @@ impl Runtime {
             }
         }
 
+        self.fabric_stream_store_mut()?
+            .check_quota(stream, &[payload])?;
         let stream_config = self.fabric_stream_config(stream)?;
         let sequence = self.fabric_stream_info(stream)?.next_sequence;
         let intent = FabricStreamPendingIntent {
@@ -1355,6 +1389,7 @@ impl Runtime {
             ));
         }
 
+        check_replicable(stream, replication_factor, payload)?;
         let (placement, policy) = self.fabric_stream_current_or_bootstrap_policy_placement(
             stream,
             partition,
@@ -1388,7 +1423,10 @@ impl Runtime {
         }
 
         let stream_config = self.fabric_stream_config(stream)?;
-        let sequence = self.fabric_stream_append(stream, payload)?;
+        // Leadership and epoch were validated above.
+        let sequence = self
+            .fabric_stream_store_mut()?
+            .append_local(stream, &[payload])?;
         let envelope = FabricStreamReplicaAppend {
             stream: stream.to_string(),
             partition,
@@ -1938,7 +1976,9 @@ fn rendezvous_score(stream: &str, partition: u16, node: NodeId) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::{ClusterState, FabricStreamConfig};
+    use crate::runtime::{
+        ClusterState, DeterministicNetworkTransport, FabricStreamConfig, FabricStreamLimits,
+    };
     use std::net::SocketAddr;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2339,5 +2379,95 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(root_a);
         let _ = std::fs::remove_dir_all(root_b);
+    }
+
+    /// A leader for `events` with replication factor 2 and no reachable follower.
+    fn isolated_leader(label: &str) -> (Runtime, PathBuf) {
+        let (a, b) = (addr(33601), addr(33602));
+        let mut runtime = runtime_with_members(a, &[b]);
+        let mut local = a;
+        let placement = runtime.fabric_stream_placement("events", 0, 2).unwrap();
+        if placement.leader != NodeId::new(&a) {
+            runtime = runtime_with_members(b, &[a]);
+            local = b;
+        }
+        let transport =
+            DeterministicNetworkTransport::bind_with_bus(local, Default::default()).unwrap();
+        runtime.distributed.transport = Some(Box::new(transport));
+        let root = test_dir(label);
+        runtime.fabric_stream_open(&root).unwrap();
+        runtime
+            .fabric_stream_create("events", FabricStreamConfig::default())
+            .unwrap();
+        (runtime, root)
+    }
+
+    #[test]
+    fn payload_too_large_to_replicate_is_refused_before_it_is_stored() {
+        let (mut runtime, root) = isolated_leader("oversized");
+        // Bytes of 200 take four JSON characters each.
+        let payload = vec![200; MAX_REPLICA_ENVELOPE_BYTES / 4];
+        assert!(runtime
+            .fabric_stream_replicated_append("events", 0, 2, &payload)
+            .is_err());
+        assert!(runtime
+            .fabric_stream_prepare_replica_append("events", 0, 2, &payload)
+            .is_err());
+        assert_eq!(
+            runtime.fabric_stream_info("events").unwrap().next_sequence,
+            1
+        );
+        assert!(runtime
+            .fabric_stream_pending_replication_intents("events")
+            .unwrap()
+            .is_empty());
+
+        // The same size fits when its bytes encode compactly.
+        let payload = vec![1; MAX_REPLICA_ENVELOPE_BYTES / 4];
+        let result = runtime
+            .fabric_stream_replicated_append("events", 0, 2, &payload)
+            .unwrap();
+        assert_eq!(result.sequence, 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn leader_limits_refuse_appends_before_reserving_a_sequence() {
+        let (mut runtime, root) = isolated_leader("limits");
+        runtime
+            .fabric_stream_set_limits(FabricStreamLimits {
+                max_pending_replications: 2,
+                ..FabricStreamLimits::default()
+            })
+            .unwrap();
+        for sequence in 1..=2 {
+            let result = runtime
+                .fabric_stream_replicated_append("events", 0, 2, b"payload")
+                .unwrap();
+            assert_eq!(result.sequence, sequence);
+        }
+        let refused = |runtime: &mut Runtime, kind| {
+            let error = runtime
+                .fabric_stream_replicated_append("events", 0, 2, b"payload")
+                .unwrap_err();
+            assert_eq!(error.kind(), kind);
+            let pending = runtime
+                .fabric_stream_pending_replication_intents("events")
+                .unwrap();
+            assert_eq!(pending.len(), 2);
+            let info = runtime.fabric_stream_info("events").unwrap();
+            assert_eq!(info.next_sequence, 3);
+            info.stored_bytes
+        };
+        let stored = refused(&mut runtime, io::ErrorKind::WouldBlock);
+
+        runtime
+            .fabric_stream_set_limits(FabricStreamLimits {
+                max_stream_bytes: Some(stored),
+                ..FabricStreamLimits::default()
+            })
+            .unwrap();
+        refused(&mut runtime, io::ErrorKind::QuotaExceeded);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
