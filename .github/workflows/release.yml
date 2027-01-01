@@ -11,6 +11,8 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'src/main.rs'
+      - 'examples/crash_recovery.nula'
+      - 'scripts/check_crash_recovery.py'
       - 'scripts/check_release_linux.sh'
       - 'scripts/tests/test_release_cli_profile.py'
 
@@ -250,6 +252,9 @@ jobs:
             "$bin" --version
             output="$("$bin" --eval 'perform IO.print("release-smoke")')"
             test "$output" = "release-smoke"
+          fi
+          if [ "$RUNNER_OS" != "Windows" ]; then
+            python3 scripts/check_crash_recovery.py "$bin"
           fi
 
       - name: Upload artifact

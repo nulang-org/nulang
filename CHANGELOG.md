@@ -40,6 +40,10 @@
 - **Fix three native wrong-result bugs:** builtin `perform` in an all-Int function received raw ints (`Int.to_string(3)` printed `0`); unboxed callers passed raw ints to boxed callees; float arithmetic on array elements was typed Int and added as integers.
 - **Nine bytecode-vs-native parity regressions** in `tests/native_loop_control_flow.rs`, including reduced runs of the LangBench sieve, n-body and matmul ports.
 
+### Crash recovery demo and spawn authority preflight — 2026-12-31
+- **Demonstrate durable actor recovery** in the quick start and release smoke checks, including a fresh-store control.
+- **Add `nula check-spawn-authority`** to compare explicit spawn grants in bytecode artifacts with verified behavior sidecars.
+
 ### Dependency audit clean — 2026-12-31
 - **`cargo audit` passes again**, from 45 vulnerabilities to none reported, and `.cargo/audit.toml` shrinks from nine ignored advisories to three. Most came from compatible lockfile updates (`wasmtime`, `tokio`, `serde_json`, `url`, `rustix`, `rustls-webpki`, `curve25519-dalek` and others).
 - **Local SQLite moves from libSQL's bundled engine (3.47.0) to rusqlite's (3.54.1)** for both `LibsqlStore` and the AI store, fixing RUSTSEC-2026-0459. The two engines cannot be linked together. Existing database files open unchanged.

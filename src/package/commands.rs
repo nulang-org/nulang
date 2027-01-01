@@ -102,6 +102,7 @@ pub fn run(args: &[String]) -> NuResult<()> {
             }
         }
         Some("build-wasm") => cmd_build_wasm(),
+        Some("check-spawn-authority") => super::spawn_authority::run(&args[1..]),
         Some("test") => {
             let mut filter: Option<&str> = None;
             let mut verbose = false;
@@ -300,6 +301,8 @@ fn print_usage() {
     println!("  init          Scaffold a new package in the current directory");
     println!("  build         Build .nbc + RFC 0020 behavior sidecar in .nula/dist/");
     println!("  build-wasm    Build package to .wasm + .cwasm in .nula/dist/");
+    println!("  check-spawn-authority <previous.nbc> <incoming.nbc>");
+    println!("                Check bytecode upgrades for expanded explicit spawn grants");
     println!("  test [--filter <substr>] [--verbose|-v] [--watch|-w]  Run .nula test files");
     println!("  run           Build and run the package entry point");
     println!("  run --watch   Build and re-run on source changes");

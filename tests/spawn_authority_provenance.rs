@@ -1,4 +1,6 @@
 use std::cell::RefCell;
+use std::path::Path;
+use std::process::Command;
 use std::rc::Rc;
 
 #[cfg(feature = "native-codegen")]
@@ -19,6 +21,92 @@ fn lower(source: &str) -> Module {
     tc.check_module(&ast).unwrap();
     let hir = nulang::hir_lower::lower_module(&ast, &tc.inferred_decl_types);
     nulang::mir_lower::lower_module(&hir).unwrap()
+}
+
+#[test]
+fn cli_checks_spawn_authority_across_bound_artifacts() {
+    let dir = std::env::temp_dir().join(format!("nulang-spawn-authority-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let example = |name: &str, body: &str| {
+        let source = dir.join(format!("{name}.nula"));
+        let artifact = dir.join(format!("{name}.nbc"));
+        let sidecar = artifact.with_extension("behavior.json");
+        std::fs::write(
+            &source,
+            format!("actor Child {{ behavior ping() {{ 1 }} }}\nfn main() {{\n{body}\n}}"),
+        )
+        .unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_nulang"))
+            .args([
+                "--emit-nbc",
+                "--behavior-package-name",
+                "spawn-check",
+                "--out",
+            ])
+            .arg(&artifact)
+            .arg("--emit-behavior-manifest")
+            .arg(sidecar)
+            .arg(source)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        artifact
+    };
+    let compare = |previous: &Path, incoming: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_nulang"))
+            .args(["nula", "check-spawn-authority"])
+            .args([previous, incoming])
+            .output()
+            .unwrap()
+    };
+    let previous = example(
+        "previous",
+        r#"
+        spawn Child {} with [Net::TcpOut("first.example:443")];
+        spawn Child {} with [Env::Read("REGION")]
+    "#,
+    );
+    let narrower = example("narrower", r#"spawn Child {} with [Env::Read("REGION")]"#);
+    let expanded = example(
+        "expanded",
+        r#"
+        spawn Child {} with [Net::TcpOut("first.example:443"), Env::Read("REGION")];
+        spawn Child {} with [Net::TcpOut("second.example:443")]
+    "#,
+    );
+
+    let result = compare(&previous, &narrower);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let result = compare(&previous, &expanded);
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        error.contains("Child: [Env::Read(REGION), Net::TcpOut(first.example:443)]"),
+        "{error}"
+    );
+    assert!(
+        error.contains("Child: [Net::TcpOut(second.example:443)]"),
+        "{error}"
+    );
+
+    std::fs::copy(
+        previous.with_extension("behavior.json"),
+        expanded.with_extension("behavior.json"),
+    )
+    .unwrap();
+    let result = compare(&previous, &expanded);
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(error.contains("executable digest mismatch"), "{error}");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn set_spawn_grants(mir: &mut Module, site: usize, grants: &[&str]) {
