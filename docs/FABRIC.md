@@ -215,7 +215,9 @@ semantics that later cluster and stream layers can reuse.
 - [ ] Consumer ACK/NACK and timed redelivery.
 - [x] Replay by sequence and committed consumer cursor.
 - [ ] Seek by time.
-- [ ] Retention policies.
+- [x] Stream byte quota and pending-quorum backpressure.
+- [x] Explicit cursor-bounded trimming of standalone streams.
+- [ ] Automatic retention policies, and trimming of replicated streams.
 - [ ] Dead-letter streams.
 - [ ] Deduplication/idempotency keys.
 - [x] Per-record checksums and torn-tail recovery.

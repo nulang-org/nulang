@@ -41,25 +41,16 @@ pub fn emit_extract_payload(builder: &mut FunctionBuilder, raw: Value) -> Value 
 ///
 /// Emits the equivalent of the runtime `sext48` function directly in CLIF:
 /// ```clif
-/// payload   = band(raw, PAYLOAD_MASK)
-/// sign_bit  = band(raw, SIGN_BIT)
-/// is_neg    = icmp ne, sign_bit, 0
-/// extended  = bor(payload, 0xFFFF_0000_0000_0000)
-/// result    = select is_neg, extended, payload
+/// shifted  = ishl_imm(raw, 16)    ; payload bit 47 -> bit 63, tag bits gone
+/// result   = sshr_imm(shifted, 16) ; arithmetic shift copies bit 47 upward
 /// ```
 ///
-/// This is a key optimization: instead of a runtime helper call, the sign
-/// extension happens inline with ~5 CLIF instructions.
+/// Two instructions, identical for every input to the mask-and-select form
+/// (`payload | (bit47 ? 0xFFFF_0000_0000_0000 : 0)`).
 #[inline]
 pub fn emit_sext48(builder: &mut FunctionBuilder, raw: Value) -> Value {
-    let payload = emit_extract_payload(builder, raw);
-    let sign_mask = builder.ins().iconst(types::I64, SIGN_BIT_I64);
-    let sign_bit = builder.ins().band(raw, sign_mask);
-    let zero = builder.ins().iconst(types::I64, 0);
-    let is_negative = builder.ins().icmp(IntCC::NotEqual, sign_bit, zero);
-    let sign_extend_const = builder.ins().iconst(types::I64, SIGN_EXTEND);
-    let extended = builder.ins().bor(payload, sign_extend_const);
-    builder.ins().select(is_negative, extended, payload)
+    let shifted = builder.ins().ishl_imm(raw, 16);
+    builder.ins().sshr_imm(shifted, 16)
 }
 
 // ---------------------------------------------------------------------------

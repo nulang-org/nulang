@@ -1076,6 +1076,18 @@ fn ack_packet(
     }
 }
 
+/// The node a packet says it speaks for, if it names one.
+fn claimed_sender(packet: &Packet) -> Option<NodeId> {
+    match packet {
+        Packet::Heartbeat { node_id, .. } | Packet::NodeGoodbye { node_id, .. } => Some(*node_id),
+        Packet::ActorMessage { sender_node, .. } => Some(*sender_node),
+        Packet::Link { watcher, .. } | Packet::Monitor { watcher, .. } => Some(watcher.node_id),
+        // Only the node that hosted an actor can report its exit.
+        Packet::Down { target, .. } => Some(target.node_id),
+        _ => None,
+    }
+}
+
 pub fn process_network_packets(
     runtime: &mut Runtime,
     transport: &mut dyn NetworkTransport,
@@ -1094,6 +1106,17 @@ pub fn process_network_packets(
 
     let packets = transport.receive();
     for incoming in packets {
+        // The transport establishes who sent a packet; a peer may not speak
+        // for another node.
+        if let Some(claimed) = claimed_sender(&incoming.packet) {
+            if claimed != incoming.from_node {
+                warn!(
+                    "nulang-net: dropping packet from {:?} that claims to be from {:?}",
+                    incoming.from_node, claimed
+                );
+                continue;
+            }
+        }
         match incoming.packet {
             Packet::Heartbeat { node_id, .. } => {
                 let cluster_node_id = NodeId(node_id.0);

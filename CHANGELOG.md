@@ -1,7 +1,21 @@
 # Nulang Changelog
-
 ### Loopback-only NATS gateway for Fabric — 2026-12-25
 - **Add `fabric_gateway_start` / `_poll` / `_listen` / `_take` and `fabric_publish_bytes`**: NATS core publish, subscribe, queue groups and request/reply for programs on the same machine. Off until started, loopback addresses only, no authentication. Client messages are not delivered to actors. See `docs/FABRIC_NATS_GATEWAY.md`.
+
+### Node identity bound to the TLS certificate — 2026-12-31
+- **Outbound mutual-TLS connections now verify that the peer's certificate proves the node id it claims.** The check ran before the TLS handshake, when no certificate was available yet, and was silently skipped, so any holder of a certificate from the cluster CA could impersonate another node to a peer that dialed it. A TLS peer whose certificate cannot be checked is now refused.
+- **Packets that name their sender are dropped unless they name the connection's authenticated peer.** This covers heartbeats, goodbyes, actor messages, links, monitors and `Down` notices. Previously one member could revive or remove another, or report its actors dead.
+- **`nulang node` no longer falls back to plaintext when TLS files are missing or unreadable,** and all of `--tls-cert`, `--tls-key` and `--tls-ca` are required together. `TcpTransport::bind` rejects unusable TLS material.
+- **Breaking:** under TLS, `--seed` must be `<NODE_ID>@<ADDR>`; a bare address could never match a certificate-derived id. Nodes print their id at startup. Embedders use the new `Runtime::join_cluster_with_id`.
+- Plaintext clusters remain unauthenticated.
+
+### Fabric stream fail-closed recovery, limits and trimming — 2026-12-31
+- **Recovery no longer discards acknowledged records.** A log that ends before its committed sequence or a consumer cursor, or that has a damaged record length, now fails with `InvalidData` and is left untouched; previously it was truncated and its sequences reused.
+- **A failed fsync blocks the stream until the store is reopened**, instead of trusting pages the disk may never have received.
+- **Payloads too large to replicate are refused before they are stored.** Previously the leader kept a record that could never reach quorum, blocking every later commit.
+- **Consumers of a replicated stream read and commit only up to the quorum-committed sequence.** This changes behavior for callers that relied on reading the uncommitted tail.
+- **Add `FabricStreamLimits`**: an optional byte quota (`QuotaExceeded`), and a default cap of 1,024 records awaiting quorum (`WouldBlock`). **Add `trim_through` and `remove_consumer`** for standalone streams; replicated streams cannot be trimmed yet. `FabricStreamInfo` gains `stored_bytes` and `first_sequence`.
+- See `docs/FABRIC_STREAMS.md`. This does not qualify Fabric for production.
 
 ### Fabric stream and subject-routing performance and crash safety — 2026-12-25
 - **Add `append_batch` / `fabric_stream_append_batch`** (one `fdatasync` per segment touched; not atomic).
@@ -9,6 +23,31 @@
 - **Sync the directory after creating a stream or segment, and discard a final segment with a partial header on recovery.** Remove duplicate fsyncs after atomic metadata writes. See `docs/FABRIC_PERFORMANCE.md`.
 - **Cursor commits append to `cursors.log`** (one `fdatasync`, compacted into `cursors.json`), and wildcard subscriptions are matched through a token trie.
 - **Local appends are refused on replicated streams**, and a stream store can be opened by only one writer.
+
+### Native array access reads the array header once — 2027-01-01
+- **An array local with a single definition (a parameter, or one `let`) has its heap check and size read once, where it is defined,** instead of on every `xs[i]` load and store. Each access is then one bounds compare; out-of-bounds indexes and non-array values still go through the runtime helper, so results are unchanged.
+- **Arithmetic on elements of a `[Float]` array tries the float path first**, skipping the integer check. Ints and nil still reach the same helper.
+- **LangBench ports, native, side by side on the same cloud VM:** nbody 23.8 s to 19.7 s, matmul 1.61 s to 1.34 s, sieve within noise. No language change.
+
+### Leaner native integer and branch code — 2027-01-01
+- **Sign-extending a tagged Int takes two instructions (`ishl`/`sshr`) instead of five**, in both the JIT and the native backend. Results are identical for every input.
+- **Native `if`/`while` conditions branch on the comparison itself** instead of building a tagged Bool and comparing it again.
+- **About 15% faster on the LangBench ports natively** (sieve, nbody, matmul), measured side by side against the previous build on the same cloud VM.
+
+### Native backend inlines arithmetic and array access on dynamic values — 2026-12-31
+- **`--backend native` no longer calls a runtime helper for every `+`, `-`, `*`, array load and array store on values of unknown type** (array elements, field loads). Int and finite-float operands, in-bounds loads, and stores that replace a non-pointer with a non-pointer are emitted inline; everything else still goes through the helper, so results are unchanged.
+- **LangBench ports, native, same cloud VM:** nbody 37.6 s to 21.4 s, matmul 2.24 s to about 1.5 s, sieve 1.88 s to about 1.5 s.
+
+### Native backend compiles loops with if/else — 2026-12-31
+- **`--backend native` no longer fails Cranelift verification on loops whose body branches.** Merge blocks now carry every live-in local that is assigned anywhere, and each block starts from its immediate dominator's values instead of a map shared across sibling blocks.
+- **Fix three native wrong-result bugs:** builtin `perform` in an all-Int function received raw ints (`Int.to_string(3)` printed `0`); unboxed callers passed raw ints to boxed callees; float arithmetic on array elements was typed Int and added as integers.
+- **Nine bytecode-vs-native parity regressions** in `tests/native_loop_control_flow.rs`, including reduced runs of the LangBench sieve, n-body and matmul ports.
+
+### Dependency audit clean — 2026-12-31
+- **`cargo audit` passes again**, from 45 vulnerabilities to none reported, and `.cargo/audit.toml` shrinks from nine ignored advisories to three. Most came from compatible lockfile updates (`wasmtime`, `tokio`, `serde_json`, `url`, `rustix`, `rustls-webpki`, `curve25519-dalek` and others).
+- **Local SQLite moves from libSQL's bundled engine (3.47.0) to rusqlite's (3.54.1)** for both `LibsqlStore` and the AI store, fixing RUSTSEC-2026-0459. The two engines cannot be linked together. Existing database files open unchanged.
+- **Remote Turso connections use Nulang's rustls 0.23** through a small connector, replacing libSQL's end-of-life rustls 0.22. `http`, `https` and `libsql` URLs, system root certificates and HTTP/1.1 work as before.
+- **`DB.query` changes on local databases:** SQL with more than one statement is now an error (the extra statements used to be ignored silently), and libSQL-only SQL such as vector functions is no longer available. Remote databases are unaffected.
 
 ### Per-priority scheduler runnable backlog diagnostics — 2026-11-20
 - **Expose approximate queued High, Normal, and Low runnable task counts** in the existing scheduler metrics snapshot, including global injector and worker-local queues, without adding counters to scheduling hot paths.
@@ -436,6 +475,8 @@ version + migration.*
 
 ### Typed JIT native SSA across arithmetic, loops, and simple CFGs — 2026-09-22
 - **The typed Cranelift JIT now keeps proven Int/Float values in native SSA form across arithmetic chains, simple loop backedges, and conservative forward-branch joins** (`src/jit/typed_compiler.rs`). It preserves Nulang's 48-bit integer wrap, nullable division/modulo behavior, NaN canonicalization, and runtime-helper fallbacks while avoiding repeated tag/unbox/register-file round trips. Per-block forward must-type analysis makes type facts CFG-derived rather than bytecode-emission-order-dependent. The implementation is the current-main replay of the independently tested #738→#768→#770→#771→#773→#774 stack.
+### MIR scalar copy propagation and constant-branch pruning — 2026-09-22
+- **Canonical MIR optimization now removes redundant definitely-scalar block-local copies and folds locally-proven constant branches before bytecode lowering** (`src/mir_codegen.rs`). The pass remains conservative across CFG boundaries and excludes heap-capable locals so ownership/drop semantics are unchanged. Unreachable pruning preserves effect-handler roots, and reachable `Panic` is explicitly treated as observable/divergent so DCE cannot erase contract failures.
 
 ### Candidate-only JIT hotness probing — 2026-09-22
 - **Cold interpreted execution now probes JIT hotness only at candidate compiled-region entries** (`src/vm.rs`). The VM precomputes per-module candidates for execution/function/behavior entries, source-statement starts, branch targets/fallthroughs, and successors of compilation boundaries, avoiding JIT backend dispatch and hot-counter mutation at ordinary straight-line bytecode PCs without changing language semantics.
@@ -454,6 +495,19 @@ version + migration.*
 *Breaking changes require an accepted RFC and a deprecation cycle of at least
 two major versions.*
 
+### WASM component authority unification — 2026-09-20
+- **Wasmtime component host imports now use the typed runtime authority model**
+  (Experimental, `src/wasm_component_runtime.rs`). The backend-specific
+  `Capabilities { allow_log, allow_clock, allow_random }` policy has been
+  removed. `ComponentRuntime::new` is deny-by-default and
+  `ComponentRuntime::new_with_authority` accepts the same
+  `AuthorityManifest` used by the actor/runtime authority stack.
+- **WIT host operations require exact grants at both link and dispatch time.**
+  `IO::Log`, `Time::Now`, and `Random::U64` are represented through the
+  existing typed `AuthorityGrant::Other` extension point. A sibling grant does
+  not authorize another operation, and unauthorized imports are omitted from
+  the linker so component instantiation fails closed. This advances #334
+  without introducing a second WASM-specific sandbox policy.
 ### Actor-capable `.nbc` execution — 2026-09-22
 - **Precompiled actor/workflow artifacts execute through the real Runtime**
   instead of standalone VM actor callbacks. Serialized modules carrying actor
