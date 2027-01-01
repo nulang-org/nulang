@@ -1975,6 +1975,56 @@ fn test_persistent_actor_snapshots_durable_state() {
 }
 
 #[test]
+fn test_persistent_actor_recovers_through_reopened_nudb_store() {
+    let dir = std::env::temp_dir().join(format!(
+        "nulang-nudb-runtime-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut rt = Runtime::new();
+    rt.persistence = Box::new(NuDbStore::new(&dir).unwrap());
+    let mut models = HashMap::new();
+    models.insert("count".to_string(), StateModel::Durable);
+    let actor_id = rt.spawn_persistent_actor(
+        Box::new(|| vec![("count".to_string(), Value::int(0))]),
+        models,
+    );
+    rt.actors
+        .get_mut(&actor_id)
+        .unwrap()
+        .register_behavior("inc", |actor, _args| {
+            if let Some(n) = actor.get_state_field("count").and_then(|v| v.as_int()) {
+                actor.set_state_field("count", Value::int(n + 1));
+            }
+        });
+
+    for _ in 0..3 {
+        rt.send_message(actor_id, "inc", &[]);
+        run_ready_actor_turn(&mut rt, actor_id);
+    }
+
+    // Drop the actor and the open store, then recover from a store reopened
+    // from the NuDB WAL on disk.
+    rt.actors.remove(&actor_id);
+    rt.persistence = Box::new(MemoryStore::new());
+    rt.persistence = Box::new(NuDbStore::new(&dir).unwrap());
+
+    rt.recover_actor(actor_id).unwrap();
+    let count = rt
+        .actors
+        .get(&actor_id)
+        .unwrap()
+        .get_state_field("count")
+        .and_then(|v| v.as_int())
+        .unwrap();
+    assert_eq!(count, 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_persistent_actor_recovers_from_snapshot() {
     let mut rt = Runtime::new();
     let mut models = HashMap::new();
