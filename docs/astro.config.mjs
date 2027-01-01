@@ -154,6 +154,7 @@ export default defineConfig({
           collapsed: false,
           items: [
             { label: 'Performance Benchmarks', link: 'benchmarks/' },
+            { label: 'Hardware Validation & Sponsorship', link: 'hardware-validation/' },
             { label: 'Comparisons & Philosophy', link: 'blog/' },
             { label: 'Compare Languages & Frameworks', link: 'comparisons/' },
             { label: 'Reduce Infrastructure Services', link: 'infrastructure/' },
