@@ -73,6 +73,8 @@ pub mod mir_inline;
 pub mod mir_lower;
 #[path = "../../../src/mir_codegen.rs"]
 pub mod mir_codegen;
+#[path = "../../../src/checked_int.rs"]
+pub mod checked_int;
 #[path = "../../../src/value_layout.rs"]
 pub mod value_layout;
 #[path = "../../../src/core_vm/mod.rs"]
