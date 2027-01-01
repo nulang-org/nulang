@@ -8,6 +8,9 @@
 - **Language-version at effect:** 2.0 (deprecation warnings begin in v1.x)
 - **Supersedes:** none
 - **Depends on:** none (coordinates with SPEC2 Appendix E items 1 and 4)
+- **Partially implemented:** integer division and modulo by zero fault as of
+  2026-12-31, ahead of the phased plan below, because Nulang has no external
+  users yet. Float division and the removal of `catch`/`fail` are unchanged.
 
 ## Summary
 

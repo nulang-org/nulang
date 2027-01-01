@@ -1,5 +1,5 @@
 organization Counter {
-    state x: Int = 0
+    state durable x: Int = 0
     behavior bump() { self.x = self.x + 1 }
     behavior get() { self.x }
 }

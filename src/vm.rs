@@ -1094,7 +1094,7 @@ impl ActorVmCallbacks for StandaloneVmCallbacks {
         }
         if effect_name == "Float" && op_name == Some("to_int") {
             let x = regs.first().and_then(|v| v.as_float()).unwrap_or(0.0);
-            return Some(Value::int(x as i64));
+            return Some(Value::int(crate::value_layout::float_to_int48(x)));
         }
         if effect_name == "Float" && op_name == Some("to_string") {
             let x = regs.first().and_then(|v| v.as_float()).unwrap_or(0.0);
@@ -1166,8 +1166,7 @@ impl ActorVmCallbacks for StandaloneVmCallbacks {
         }
         if effect_name == "String" && op_name == Some("to_int") {
             let s = resolve_value_string(constants, *regs.first().unwrap_or(&Value::nil()));
-            let n: i64 = s.parse().unwrap_or(0);
-            return Some(Value::int(n));
+            return Some(Value::int(crate::value_layout::parse_int48(&s)));
         }
         if effect_name == "String" && op_name == Some("to_float") {
             let s = resolve_value_string(constants, *regs.first().unwrap_or(&Value::nil()));
@@ -2672,19 +2671,13 @@ pub fn is_debug_pause(err: &NuError) -> bool {
 /// Used by the compiled-code runtime helpers (`src/jit/runtime.rs`), which
 /// cannot unwind and report the error via `record_arith_error`.
 pub fn int_overflow_error(op: &str, a: i64, b: i64) -> NuError {
-    NuError::runtime_error(
-        format!(
-            "integer overflow: `{}` on {} and {} exceeds the 48-bit range \
-             [{}, {}] supported by the VM encoding \
-             (spec: Int is i64; wider encoding is a known limitation)",
-            op,
-            a,
-            b,
-            crate::value_layout::INT48_MIN,
-            crate::value_layout::INT48_MAX
-        ),
-        Span::default(),
-    )
+    int_fault(crate::checked_int::overflow_message(op, a, b))
+}
+
+/// Raise a [`crate::checked_int`] failure as a runtime error.
+#[cold]
+pub fn int_fault(msg: String) -> NuError {
+    NuError::runtime_error(msg, Span::default())
 }
 
 /// Runtime error for arithmetic on operands of the wrong type.
@@ -3661,6 +3654,8 @@ impl VM {
             }
         }
 
+        // Only faults raised by this region may be reported against it.
+        let _ = crate::jit::runtime::aot_take_pending_error();
         let action = if requires_vm_reentry {
             jit.execute_compiled(module_idx, pc, &mut detached_regs, &constants)
         } else {
@@ -3711,7 +3706,9 @@ impl VM {
 
             // A re-entrant callee raised a runtime error. Surface it before
             // normal branch-exit or safepoint handling.
-            if let Some(msg) = crate::jit::runtime::take_jit_pending_vm_error() {
+            if let Some(msg) = crate::jit::runtime::take_jit_pending_vm_error()
+                .or_else(crate::jit::runtime::aot_take_pending_error)
+            {
                 self.jit_pending_error = Some(msg);
                 return true;
             }
@@ -3955,7 +3952,13 @@ impl VM {
                     // caller so the outer region resumes on the correct frame.
                     self.frames.truncate(caller_idx + 1);
                     self.current_frame_idx = Some(caller_idx);
-                    crate::jit::runtime::set_jit_pending_vm_error(e.to_string());
+                    // The caller re-wraps the message as a runtime error, so
+                    // pass it bare to avoid a second "Runtime error at" prefix.
+                    let msg = match &e {
+                        NuError::RuntimeError { .. } => e.msg_str().to_string(),
+                        _ => e.to_string(),
+                    };
+                    crate::jit::runtime::set_jit_pending_vm_error(msg);
                     break 1;
                 }
             }
@@ -4454,6 +4457,10 @@ impl VM {
                             self.actor_callbacks.drop_ref(old_ptr);
                         }
                     }
+                } else {
+                    return Err(int_fault(crate::checked_int::index_message(
+                        idx as i64, len as i64,
+                    )));
                 }
             }
         }
@@ -4575,7 +4582,9 @@ impl VM {
                 if idx < len {
                     unsafe { *((arr_ptr as *const Value).add(idx)) }
                 } else {
-                    Value::nil()
+                    return Err(int_fault(crate::checked_int::index_message(
+                        idx as i64, len as i64,
+                    )));
                 }
             } else {
                 Value::nil()
@@ -4888,11 +4897,9 @@ impl VM {
         } else {
             let ai = a.as_int().unwrap_or(0);
             let bi = b.as_int().unwrap_or(1);
-            self.frames[frame_idx].regs[instr.op3 as usize] = if bi != 0 {
-                Value::int(ai / bi)
-            } else {
-                Value::nil()
-            };
+            self.frames[frame_idx].regs[instr.op3 as usize] = crate::checked_int::div(ai, bi)
+                .map(Value::int)
+                .map_err(int_fault)?;
         }
         Ok(())
     }
@@ -4912,18 +4919,15 @@ impl VM {
         } else {
             let ai = a.as_int().unwrap_or(0);
             let bi = b.as_int().unwrap_or(1);
-            self.frames[frame_idx].regs[instr.op3 as usize] = if bi != 0 {
-                Value::int(ai % bi)
-            } else {
-                Value::nil()
-            };
+            self.frames[frame_idx].regs[instr.op3 as usize] = crate::checked_int::rem(ai, bi)
+                .map(Value::int)
+                .map_err(int_fault)?;
         }
         Ok(())
     }
 
     /// Integer exponentiation using binary exponentiation (fast pow).
-    /// Uses wrapping_mul to match IMul behaviour (48-bit wrap).
-    /// Negative exponent returns nil (mirrors IDiv div-by-zero).
+    /// Overflow and negative exponents fault, like the other Int operators.
     /// 0 ** 0 returns 1 (standard convention).
     #[inline(never)]
     fn step_ipow(&mut self, frame_idx: usize, instr: Instruction) -> NuResult<()> {
@@ -4934,26 +4938,10 @@ impl VM {
             let bf = b.as_float().unwrap();
             self.frames[frame_idx].regs[instr.op3 as usize] = Value::float(af.powf(bf));
         } else {
-            let base = a.as_int().unwrap_or(0);
-            let exp = b.as_int().unwrap_or(0);
-            if exp < 0 {
-                self.frames[frame_idx].regs[instr.op3 as usize] = Value::nil();
-            } else {
-                // Binary exponentiation with wrapping_mul
-                let mut result: i64 = 1;
-                let mut base = base;
-                let mut exp = exp;
-                while exp > 0 {
-                    if exp & 1 != 0 {
-                        result = result.wrapping_mul(base);
-                    }
-                    exp >>= 1;
-                    if exp > 0 {
-                        base = base.wrapping_mul(base);
-                    }
-                }
-                self.frames[frame_idx].regs[instr.op3 as usize] = Value::int(result);
-            }
+            self.frames[frame_idx].regs[instr.op3 as usize] =
+                crate::checked_int::pow(a.as_int().unwrap_or(0), b.as_int().unwrap_or(0))
+                    .map(Value::int)
+                    .map_err(int_fault)?;
         }
         Ok(())
     }
@@ -5329,7 +5317,9 @@ impl VM {
                         Value::float(a.as_float().unwrap() + b.as_float().unwrap());
                 } else {
                     frame.regs[instr.op3 as usize] =
-                        Value::int(a.as_int().unwrap_or(0) + b.as_int().unwrap_or(0));
+                        crate::checked_int::add(a.as_int().unwrap_or(0), b.as_int().unwrap_or(0))
+                            .map(Value::int)
+                            .map_err(int_fault)?;
                 }
             }
             OpCode::ISub => {
@@ -5340,7 +5330,9 @@ impl VM {
                         Value::float(a.as_float().unwrap() - b.as_float().unwrap());
                 } else {
                     frame.regs[instr.op3 as usize] =
-                        Value::int(a.as_int().unwrap_or(0) - b.as_int().unwrap_or(0));
+                        crate::checked_int::sub(a.as_int().unwrap_or(0), b.as_int().unwrap_or(0))
+                            .map(Value::int)
+                            .map_err(int_fault)?;
                 }
             }
             OpCode::IMul => {
@@ -5350,13 +5342,10 @@ impl VM {
                     frame.regs[instr.op3 as usize] =
                         Value::float(a.as_float().unwrap() * b.as_float().unwrap());
                 } else {
-                    // wrapping_mul: 48-bit operands can overflow i64 when
-                    // multiplied; the result is masked to 48 bits by Value::int.
-                    frame.regs[instr.op3 as usize] = Value::int(
-                        a.as_int()
-                            .unwrap_or(0)
-                            .wrapping_mul(b.as_int().unwrap_or(0)),
-                    );
+                    frame.regs[instr.op3 as usize] =
+                        crate::checked_int::mul(a.as_int().unwrap_or(0), b.as_int().unwrap_or(0))
+                            .map(Value::int)
+                            .map_err(int_fault)?;
                 }
             }
             OpCode::IDiv => {
@@ -5409,22 +5398,18 @@ impl VM {
                     }
                 }
             }
-            // IInc/IDec mirror the JIT helpers `nulang_iinc`/`nulang_idec`
-            // bit-for-bit: the register's low 48 payload bits are read as a
-            // signed value (tag ignored), adjusted by ±1 with 48-bit wrap,
-            // and the result is re-tagged as an int.
-            OpCode::IInc => {
+            // The induction register is read as a raw signed payload (tag
+            // ignored), matching the JIT helpers `nulang_iinc`/`nulang_idec`.
+            OpCode::IInc | OpCode::IDec => {
                 let reg = instr.op1 as usize;
                 let a = sext48(frame.regs[reg].as_raw() & PAYLOAD_MASK);
-                frame.regs[reg] = Value::int(a + 1);
+                let result = if instr.opcode == OpCode::IInc {
+                    crate::checked_int::add(a, 1)
+                } else {
+                    crate::checked_int::sub(a, 1)
+                };
+                frame.regs[reg] = result.map(Value::int).map_err(int_fault)?;
             }
-            OpCode::IDec => {
-                let reg = instr.op1 as usize;
-                let a = sext48(frame.regs[reg].as_raw() & PAYLOAD_MASK);
-                frame.regs[reg] = Value::int(a - 1);
-            }
-
-            // -- Float arithmetic --
             OpCode::FAdd => {
                 let a = frame.regs[instr.op1 as usize].as_float().unwrap_or(0.0);
                 let b = frame.regs[instr.op2 as usize].as_float().unwrap_or(0.0);
@@ -6092,7 +6077,8 @@ impl VM {
             OpCode::FToI => {
                 let a = frame.regs[instr.op1 as usize];
                 let float_val = a.as_float().unwrap_or(0.0);
-                frame.regs[instr.op2 as usize] = Value::int(float_val as i64);
+                frame.regs[instr.op2 as usize] =
+                    Value::int(crate::value_layout::float_to_int48(float_val));
             }
             OpCode::FToS => {
                 let a = frame.regs[instr.op1 as usize];
@@ -6507,44 +6493,28 @@ mod vm_tests {
         assert_eq!(result.unwrap().as_int(), Some(-2));
     }
 
-    /// IInc/IDec wrap at the 48-bit signed boundary, matching `tag_int`
-    /// masking in the JIT helpers: INT48_MAX + 1 == INT48_MIN and
-    /// INT48_MIN - 1 == INT48_MAX.
+    /// IInc/IDec fault at the ends of the representable range.
     #[test]
-    fn test_iinc_idec_wrap() {
-        const INT48_MAX: i64 = 0x0000_7FFF_FFFF_FFFF; // 2^47 - 1
-        const INT48_MIN: i64 = -0x0000_8000_0000_0000; // -2^47
-        let mut module = CodeModule::new("test_iinc_idec_wrap");
-        let cmax_idx = module.add_constant(Constant::Int(INT48_MAX));
-        let cmin_idx = module.add_constant(Constant::Int(INT48_MIN));
-        module.emit(Instruction::new3(
-            OpCode::ConstU,
-            ((cmax_idx >> 8) & 0xFF) as u8,
-            (cmax_idx & 0xFF) as u8,
-            0,
-        )); // r0 = INT48_MAX
-        module.emit(Instruction::new3(
-            OpCode::ConstU,
-            ((cmin_idx >> 8) & 0xFF) as u8,
-            (cmin_idx & 0xFF) as u8,
-            1,
-        )); // r1 = INT48_MIN
-        module.emit(Instruction::new1(OpCode::IInc, 0)); // r0 wraps to INT48_MIN
-        module.emit(Instruction::new1(OpCode::IDec, 1)); // r1 wraps to INT48_MAX
-        module.emit(Instruction::new3(OpCode::ISub, 1, 0, 0)); // r0 = MAX - MIN = -1 (48-bit)
-        module.emit(Instruction::new0(OpCode::Halt));
-        module.entry_point = Some(0);
+    fn test_iinc_idec_overflow_faults() {
+        use crate::value_layout::{INT48_MAX, INT48_MIN};
+        for (op, start) in [(OpCode::IInc, INT48_MAX), (OpCode::IDec, INT48_MIN)] {
+            let mut module = CodeModule::new("test_iinc_idec_overflow");
+            let idx = module.add_constant(Constant::Int(start));
+            module.emit(Instruction::new3(
+                OpCode::ConstU,
+                ((idx >> 8) & 0xFF) as u8,
+                (idx & 0xFF) as u8,
+                0,
+            ));
+            module.emit(Instruction::new1(op, 0));
+            module.emit(Instruction::new0(OpCode::Halt));
+            module.entry_point = Some(0);
 
-        let mut vm = VM::new();
-        vm.load_module(module);
-        let result = vm.run();
-        assert!(
-            result.is_ok(),
-            "IInc/IDec wrap should work: {:?}",
-            result.err()
-        );
-        // INT48_MAX - INT48_MIN = 2^48 - 1, which wraps to -1 in 48 bits.
-        assert_eq!(result.unwrap().as_int(), Some(-1));
+            let mut vm = VM::new();
+            vm.load_module(module);
+            let err = vm.run().expect_err("must fault").to_string();
+            assert!(err.contains("integer overflow"), "{err}");
+        }
     }
 
     /// Test 2: NaN-boxed value representation.
@@ -8130,77 +8100,45 @@ mod vm_tests {
     }
 
     /// Regression: a JIT-compiled `ArrLoad` must apply the interpreter's
-    /// null/type/bounds checks and yield nil for out-of-bounds reads instead
-    /// of dereferencing unchecked memory (a large offset used to read
-    /// garbage or segfault after tier-up).
+    /// bounds check instead of dereferencing unchecked memory (a large offset
+    /// used to read garbage or segfault after tier-up). The loop runs hot on
+    /// valid indices, then steps past the end.
     #[cfg(feature = "native-codegen")]
     #[test]
-    fn test_jit_hot_oob_arrload_returns_nil() {
-        fn build_oob_module(limit: i64) -> CodeModule {
-            let mut module = CodeModule::new("test_jit_oob_arrload");
-            let c_len = module.add_constant(Constant::Int(3));
-            let c_big = module.add_constant(Constant::Int(1_000_000));
-            let c_limit = module.add_constant(Constant::Int(limit));
+    fn test_jit_hot_oob_arrload_faults() {
+        const LEN: i64 = 3000; // > HOT_THRESHOLD, so the region is compiled first
+        let mut module = CodeModule::new("test_jit_oob_arrload");
+        let c_len = module.add_constant(Constant::Int(LEN));
+        module.emit(Instruction::new3(
+            OpCode::ConstU,
+            ((c_len >> 8) & 0xFF) as u8,
+            (c_len & 0xFF) as u8,
+            0,
+        )); // 0: r0 = LEN
+        module.emit(Instruction::new2(OpCode::ArrAlloc, 0, 4)); // 1: r4 = array[LEN]
+        module.emit(Instruction::new1(OpCode::Const0, 1)); // 2: r1 = i = 0
+        module.emit(Instruction::new3(OpCode::ArrLoad, 4, 1, 5)); // 3: r5 = a[i]
+        module.emit(Instruction::new1(OpCode::IInc, 1)); // 4: i++
+        module.emit(Instruction::new3(OpCode::ICmpLe, 1, 0, 3)); // 5: r3 = i <= LEN
+        let back: i16 = -3; // JmpT at pc 6 -> pc 3
+        module.emit(Instruction::new3(
+            OpCode::JmpT,
+            3,
+            ((back as u16) >> 8) as u8,
+            (back as u16 & 0xFF) as u8,
+        )); // 6
+        module.emit(Instruction::new0(OpCode::Halt)); // 7
+        module.entry_point = Some(0);
 
-            // r0 = counter/result, r1 = limit, r3 = cond, r4 = array,
-            // r5 = loaded value, r6 = out-of-bounds index.
-            module.emit(Instruction::new3(
-                OpCode::ConstU,
-                ((c_len >> 8) & 0xFF) as u8,
-                (c_len & 0xFF) as u8,
-                0,
-            )); // 0: r0 = 3
-            module.emit(Instruction::new2(OpCode::ArrAlloc, 0, 4)); // 1: r4 = array[3]
-            module.emit(Instruction::new3(
-                OpCode::ConstU,
-                ((c_big >> 8) & 0xFF) as u8,
-                (c_big & 0xFF) as u8,
-                6,
-            )); // 2: r6 = 1_000_000
-            module.emit(Instruction::new3(
-                OpCode::ConstU,
-                ((c_limit >> 8) & 0xFF) as u8,
-                (c_limit & 0xFF) as u8,
-                1,
-            )); // 3: r1 = limit
-            module.emit(Instruction::new1(OpCode::Const0, 0)); // 4: r0 = 0
-                                                               // Loop body (pc 5..=7): reads far out of bounds every iteration.
-            module.emit(Instruction::new3(OpCode::ArrLoad, 4, 6, 5)); // 5: r5 = a[1_000_000]
-            module.emit(Instruction::new1(OpCode::IInc, 0)); // 6: i++
-            module.emit(Instruction::new3(OpCode::ICmpLt, 0, 1, 3)); // 7: r3 = i < limit
-            let back: i16 = -3; // JmpT at pc 8 -> pc 5
-            module.emit(Instruction::new3(
-                OpCode::JmpT,
-                3,
-                ((back as u16) >> 8) as u8,
-                (back as u16 & 0xFF) as u8,
-            )); // 8
-            module.emit(Instruction::new2(OpCode::Move, 5, 0)); // 9: r0 = r5
-            module.emit(Instruction::new0(OpCode::Halt)); // 10
-            module.entry_point = Some(0);
-            module
-        }
-
-        // Cold run: the interpreter yields nil out of bounds.
-        let mut cold_vm = VM::new();
-        cold_vm.load_module(build_oob_module(3));
-        let cold = cold_vm.run().expect("cold OOB loop should run");
-        assert!(cold.is_nil(), "cold out-of-bounds ArrLoad must be nil");
-
-        // Hot run: the compiled region must apply the same checks.
-        let mut hot_vm = VM::new();
-        hot_vm.load_module(build_oob_module(3000));
-        let hot = hot_vm.run().expect("hot OOB loop must not crash");
+        let mut vm = VM::new();
+        vm.load_module(module);
+        let err = vm.run().expect_err("reading a[LEN] must fault").to_string();
         assert!(
-            hot.is_nil(),
-            "JIT-compiled out-of-bounds ArrLoad must yield nil like the interpreter"
+            err.contains("index out of bounds: index 3000, length 3000"),
+            "{err}"
         );
-        let compiled = hot_vm
-            .jit_session
-            .as_ref()
-            .map(|j| j.compiled_count())
-            .unwrap_or(0);
-        assert!(compiled > 0, "loop body must have been JIT-compiled");
+        let compiled = vm.jit_session.as_ref().map(|j| j.compiled_count());
+        assert!(compiled > Some(0), "loop body must have been JIT-compiled");
     }
 
     /// Verify that a hot integer-arithmetic loop compiles through the
@@ -8653,13 +8591,11 @@ mod vm_tests {
         assert_eq!(result.unwrap().as_int(), Some(9));
     }
 
-    /// Regression: `IMul` on 48-bit boundary values must not overflow i64
-    /// and panic in debug builds — 2^47 * 2^47 wraps to 0 once masked to
-    /// 48 bits. The hot loop also exercises the `nulang_imul` JIT helper
-    /// after tier-up.
+    /// Regression: `IMul` on 48-bit boundary values must report an overflow, not
+    /// panic on i64 overflow in debug builds.
     #[cfg(feature = "native-codegen")]
     #[test]
-    fn test_imul_boundary_value_wraps() {
+    fn test_imul_boundary_value_faults() {
         const BOUNDARY: i64 = 140737488355328; // 2^47
         let mut module = CodeModule::new("test_imul_boundary");
         let c_val = module.add_constant(Constant::Int(BOUNDARY));
@@ -8686,7 +8622,7 @@ mod vm_tests {
             2,
         )); // 2
         module.emit(Instruction::new1(OpCode::Const0, 3)); // 3
-                                                           // Loop body (pc 4..=6): r4 = (2^47 * 2^47) wraps to 0.
+                                                           // Loop body (pc 4..=6): r4 = 2^47 * 2^47.
         module.emit(Instruction::new3(OpCode::IMul, 0, 1, 4)); // 4
         module.emit(Instruction::new1(OpCode::IInc, 3)); // 5
         module.emit(Instruction::new3(OpCode::ICmpLt, 3, 2, 5)); // 6
@@ -8703,14 +8639,8 @@ mod vm_tests {
 
         let mut vm = VM::new();
         vm.load_module(module);
-        let result = vm.run().expect("boundary IMul must not panic");
-        assert_eq!(result.as_int(), Some(0), "(2^47 * 2^47) mod 2^48 = 0");
-        let compiled = vm
-            .jit_session
-            .as_ref()
-            .map(|j| j.compiled_count())
-            .unwrap_or(0);
-        assert!(compiled > 0, "loop body must have been JIT-compiled");
+        let err = vm.run().expect_err("must fault").to_string();
+        assert!(err.contains("integer overflow"), "{err}");
     }
 
     // -- SCmpEq (string equality; emitted by variant-match lowering) --

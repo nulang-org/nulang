@@ -81,6 +81,19 @@ pub const INT48_MAX: i64 = 0x0000_7FFF_FFFF_FFFF;
 /// Smallest integer representable in the 48-bit signed payload (-2^47).
 pub const INT48_MIN: i64 = -0x0000_8000_0000_0000;
 
+/// Convert a float to the nearest representable `Int`: truncates toward zero,
+/// saturates at the encoding's range, and maps NaN to 0.
+#[inline]
+pub fn float_to_int48(f: f64) -> i64 {
+    (f as i64).clamp(INT48_MIN, INT48_MAX)
+}
+
+/// Parse a decimal `Int`, or 0 for text that is not a representable integer.
+#[inline]
+pub fn parse_int48(s: &str) -> i64 {
+    s.parse().ok().filter(|n| int48_in_range(*n)).unwrap_or(0)
+}
+
 /// True when `n` fits in the 48-bit signed integer payload.
 #[inline]
 pub fn int48_in_range(n: i64) -> bool {

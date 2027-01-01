@@ -7,7 +7,7 @@
 // replacing those values with mathematical constants would change test semantics.
 #![cfg_attr(test, allow(clippy::approx_constant))]
 
-mod actor_protocol;
+pub mod actor_protocol;
 pub mod agent;
 #[cfg(feature = "native-codegen")]
 pub mod aot;
@@ -22,6 +22,7 @@ pub mod behavior_manifest;
 #[cfg(test)]
 pub mod benchmarks;
 pub mod bytecode;
+pub mod checked_int;
 #[cfg(feature = "wasmfx-backend")]
 pub mod cir;
 #[cfg(feature = "wasmfx-backend")]

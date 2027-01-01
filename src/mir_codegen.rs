@@ -1812,15 +1812,13 @@ fn fold_binary_consts(bop: crate::ast::BinOp, a: &Constant, b: &Constant) -> Opt
     use Constant::{Bool, Float, Int, Nil, String as CString};
 
     Some(match (bop, a, b) {
-        // -- Int arithmetic (i64 wrapping; the constant pool truncates to
-        //    the same 48-bit payload the VM's Value::int produces) --
-        (BinOp::Add, Int(x), Int(y)) => RValue::Const(Int(x.wrapping_add(*y))),
-        (BinOp::Sub, Int(x), Int(y)) => RValue::Const(Int(x.wrapping_sub(*y))),
-        (BinOp::Mul, Int(x), Int(y)) => RValue::Const(Int(x.wrapping_mul(*y))),
-        (BinOp::Div, Int(_), Int(0)) => RValue::Const(Nil),
-        (BinOp::Div, Int(x), Int(y)) => RValue::Const(Int(x.wrapping_div(*y))),
-        (BinOp::Mod, Int(_), Int(0)) => RValue::Const(Nil),
-        (BinOp::Mod, Int(x), Int(y)) => RValue::Const(Int(x.wrapping_rem(*y))),
+        // -- Int arithmetic. An operation that would fault is left unfolded
+        //    so it faults if, and only if, it is actually executed. --
+        (BinOp::Add, Int(x), Int(y)) => RValue::Const(Int(crate::checked_int::add(*x, *y).ok()?)),
+        (BinOp::Sub, Int(x), Int(y)) => RValue::Const(Int(crate::checked_int::sub(*x, *y).ok()?)),
+        (BinOp::Mul, Int(x), Int(y)) => RValue::Const(Int(crate::checked_int::mul(*x, *y).ok()?)),
+        (BinOp::Div, Int(x), Int(y)) => RValue::Const(Int(crate::checked_int::div(*x, *y).ok()?)),
+        (BinOp::Mod, Int(x), Int(y)) => RValue::Const(Int(crate::checked_int::rem(*x, *y).ok()?)),
         // -- Float arithmetic (standard f64 ops; div/mod by 0.0 → nil,
         //    matching step_idiv/step_imod's `bf != 0.0` check) --
         (BinOp::Add, Float(x), Float(y)) => RValue::Const(Float(x + y)),

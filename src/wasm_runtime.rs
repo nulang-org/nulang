@@ -488,15 +488,22 @@ fn host_str_eq(mut caller: Caller<'_, HostState>, a: i64, b: i64) -> Result<i64,
 /// interpreter's IAdd/ISub/IMul/IDiv/IMod semantics. The WASM backend has no
 /// float arithmetic of its own (its `emit_binop` is integer-only), so numeric
 /// ops route here.
-fn host_arith_fi(a: u64, b: u64, fop: fn(f64, f64) -> f64, iop: fn(i64, i64) -> i64) -> i64 {
+fn host_arith_fi(
+    a: u64,
+    b: u64,
+    fop: fn(f64, f64) -> f64,
+    iop: fn(i64, i64) -> crate::checked_int::IntResult,
+) -> Result<i64, Error> {
     if value_layout::is_float_raw(a) && value_layout::is_float_raw(b) {
-        value_layout::float_bits(fop(f64::from_bits(a), f64::from_bits(b))) as i64
+        Ok(value_layout::float_bits(fop(f64::from_bits(a), f64::from_bits(b))) as i64)
     } else {
         // Non-float, non-string operands (e.g. arrays) → 0, matching the
         // interpreter's `as_int().unwrap_or(0)`.
         let ia = crate::jit::runtime::as_int_or_zero(a);
         let ib = crate::jit::runtime::as_int_or_zero(b);
-        value_layout::tag_int(iop(ia, ib)) as i64
+        iop(ia, ib)
+            .map(|n| value_layout::tag_int(n) as i64)
+            .map_err(Error::msg)
     }
 }
 
@@ -511,23 +518,13 @@ fn host_add(caller: Caller<'_, HostState>, a: i64, b: i64) -> Result<i64, Error>
     {
         return host_str_concat(caller, a, b);
     }
-    Ok(host_arith_fi(a_raw, b_raw, |x, y| x + y, |x, y| x + y))
+    host_arith_fi(a_raw, b_raw, |x, y| x + y, crate::checked_int::add)
 }
 fn host_sub(_caller: Caller<'_, HostState>, a: i64, b: i64) -> Result<i64, Error> {
-    Ok(host_arith_fi(
-        a as u64,
-        b as u64,
-        |x, y| x - y,
-        |x, y| x - y,
-    ))
+    host_arith_fi(a as u64, b as u64, |x, y| x - y, crate::checked_int::sub)
 }
 fn host_mul(_caller: Caller<'_, HostState>, a: i64, b: i64) -> Result<i64, Error> {
-    Ok(host_arith_fi(
-        a as u64,
-        b as u64,
-        |x, y| x * y,
-        |x, y| x.wrapping_mul(y),
-    ))
+    host_arith_fi(a as u64, b as u64, |x, y| x * y, crate::checked_int::mul)
 }
 fn host_div(_caller: Caller<'_, HostState>, a: i64, b: i64) -> Result<i64, Error> {
     let a = a as u64;
@@ -540,11 +537,12 @@ fn host_div(_caller: Caller<'_, HostState>, a: i64, b: i64) -> Result<i64, Error
         }
         Ok(value_layout::float_bits(f64::from_bits(a) / denom) as i64)
     } else {
-        let denom = crate::jit::runtime::as_int_or_one(b);
-        if denom == 0 {
-            return Ok(value_layout::TAG_NIL as i64);
-        }
-        Ok(value_layout::tag_int(crate::jit::runtime::as_int_or_zero(a) / denom) as i64)
+        crate::checked_int::div(
+            crate::jit::runtime::as_int_or_zero(a),
+            crate::jit::runtime::as_int_or_one(b),
+        )
+        .map(|n| value_layout::tag_int(n) as i64)
+        .map_err(Error::msg)
     }
 }
 fn host_mod(_caller: Caller<'_, HostState>, a: i64, b: i64) -> Result<i64, Error> {
@@ -557,11 +555,12 @@ fn host_mod(_caller: Caller<'_, HostState>, a: i64, b: i64) -> Result<i64, Error
         }
         Ok(value_layout::float_bits(f64::from_bits(a) % denom) as i64)
     } else {
-        let denom = crate::jit::runtime::as_int_or_one(b);
-        if denom == 0 {
-            return Ok(value_layout::TAG_NIL as i64);
-        }
-        Ok(value_layout::tag_int(crate::jit::runtime::as_int_or_zero(a) % denom) as i64)
+        crate::checked_int::rem(
+            crate::jit::runtime::as_int_or_zero(a),
+            crate::jit::runtime::as_int_or_one(b),
+        )
+        .map(|n| value_layout::tag_int(n) as i64)
+        .map_err(Error::msg)
     }
 }
 
@@ -725,7 +724,10 @@ fn host_arr_load(mut caller: Caller<'_, HostState>, arr: i64, idx: i64) -> Resul
     };
     let count = read(base) as usize;
     if idx >= count {
-        return Ok(value_layout::TAG_NIL as i64);
+        return Err(Error::msg(crate::checked_int::index_message(
+            value_layout::sext48(idx as u64),
+            count as i64,
+        )));
     }
     Ok(read(base + (idx + 1) * 8) as i64)
 }
@@ -774,29 +776,15 @@ fn host_cmp(_caller: Caller<'_, HostState>, a: i64, b: i64, code: i64) -> Result
 fn host_pow(_caller: Caller<'_, HostState>, a: i64, b: i64) -> Result<i64, Error> {
     let a = a as u64;
     let b = b as u64;
-    // Match the interpreter: both floats → powf; else int pow with
-    // wrapping_mul (negative exponent → nil).
     if value_layout::is_float_raw(a) && value_layout::is_float_raw(b) {
         return Ok(value_layout::float_bits(f64::from_bits(a).powf(f64::from_bits(b))) as i64);
     }
-    let base = crate::jit::runtime::as_int_or_zero(a);
-    let exp = crate::jit::runtime::as_int_or_zero(b);
-    if exp < 0 {
-        return Ok(value_layout::TAG_NIL as i64);
-    }
-    let mut result: i64 = 1;
-    let mut base = base;
-    let mut exp = exp;
-    while exp > 0 {
-        if exp & 1 != 0 {
-            result = result.wrapping_mul(base);
-        }
-        exp >>= 1;
-        if exp > 0 {
-            base = base.wrapping_mul(base);
-        }
-    }
-    Ok(value_layout::tag_int(result) as i64)
+    crate::checked_int::pow(
+        crate::jit::runtime::as_int_or_zero(a),
+        crate::jit::runtime::as_int_or_zero(b),
+    )
+    .map(|n| value_layout::tag_int(n) as i64)
+    .map_err(Error::msg)
 }
 
 /// `env.nulang_dispatch(a: i32, b: i32, c: i32, d: i32) -> i64`

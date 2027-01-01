@@ -1603,6 +1603,25 @@ fn run_bench<F: FnMut() -> NuResult<()>>(mut run: F, n: usize) -> NuResult<()> {
     Ok(())
 }
 
+/// Print non-fatal diagnostics; with `--deny-warnings`, any of them is an error.
+fn report_warnings(warnings: &[nulang::types::NuWarning], deny_warnings: bool) -> NuResult<()> {
+    let use_color = std::io::stderr().is_terminal();
+    for w in warnings {
+        eprintln!("{}", nulang::diagnostic::format_warning(w, use_color));
+    }
+    match warnings.first() {
+        Some(first) if deny_warnings => Err(nulang::types::NuError::parse_error(
+            format!(
+                "aborting due to {} warning{} (--deny-warnings)",
+                warnings.len(),
+                if warnings.len() == 1 { "" } else { "s" }
+            ),
+            first.span,
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Shared frontend: lex -> parse -> typecheck -> effect check -> capability
 /// analysis. Returns the parsed module ready for compilation.
 ///
@@ -1629,22 +1648,7 @@ fn run_frontend(
     // Surface non-fatal frontend warnings (e.g. RFC 0015 deprecations).
     // Warnings never fail compilation unless --deny-warnings is passed.
     let warnings = parser.take_warnings();
-    if !warnings.is_empty() {
-        let use_color = std::io::stderr().is_terminal();
-        for w in &warnings {
-            eprintln!("{}", nulang::diagnostic::format_warning(w, use_color));
-        }
-        if deny_warnings {
-            return Err(nulang::types::NuError::parse_error(
-                format!(
-                    "aborting due to {} warning{} (--deny-warnings)",
-                    warnings.len(),
-                    if warnings.len() == 1 { "" } else { "s" }
-                ),
-                warnings[0].span,
-            ));
-        }
-    }
+    report_warnings(&warnings, deny_warnings)?;
 
     let pd: Vec<nulang::ast::Decl> = pa
         .decls
@@ -1685,6 +1689,11 @@ fn run_frontend(
         println!("{}\n", type_to_string(&module_type));
     }
 
+    report_warnings(
+        &nulang::actor_protocol::unnamed_durable_spawns(&ast),
+        deny_warnings,
+    )?;
+
     // 4. Effect check. Two passes over module functions: first register a
     // name -> EffectRow map (declared rows where present, fixpoint-inferred
     // otherwise) so that call sites propagate callee effects, then enforce
@@ -1721,6 +1730,7 @@ fn run_frontend(
 
     // 5. Capability analysis over the same body set.
     let mut cap_analyzer = CapabilityAnalyzer::new();
+    cap_analyzer.register_functions(&flat_decls);
     let cap_body = |analyzer: &mut CapabilityAnalyzer,
                     ctx: &CapContext,
                     body: &nulang::ast::Expr|

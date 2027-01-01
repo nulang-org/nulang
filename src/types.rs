@@ -1655,6 +1655,20 @@ impl NuWarning {
         }
     }
 
+    /// `W0201` — a durable actor spawned without a stable name.
+    pub fn unnamed_durable_spawn(actor: &str, span: Span) -> Self {
+        NuWarning {
+            code: "W0201",
+            msg: format!("durable actor '{actor}' is spawned without a stable name"),
+            span,
+            help: Some(format!(
+                "its saved state is matched by spawn order, so reordering spawns attaches it to \
+                 the wrong actor — use `spawn {actor} {{ .. }} as \"name\"`, or \
+                 `Grain(\"{actor}\", key)` when the name is computed"
+            )),
+        }
+    }
+
     /// Plain-text one-line rendering, used when no SourceMap is installed.
     pub fn format_plain(&self) -> String {
         let mut out = format!("warning[{}]: {}", self.code, self.msg);
@@ -2063,7 +2077,7 @@ impl NuError {
     }
 
     /// Extract the primary message string from any error variant.
-    fn msg_str(&self) -> &str {
+    pub(crate) fn msg_str(&self) -> &str {
         match self {
             NuError::LexError { msg, .. } => msg,
             NuError::ParseError { msg, .. } => msg,

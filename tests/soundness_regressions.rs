@@ -1,10 +1,8 @@
 //! Regressions for guarantees the type system and durable runtime advertise.
 //!
 //! Each program runs through the real `nulang` binary in its own directory, so
-//! durable state cannot leak between tests. Tests marked `#[ignore]` assert the
-//! intended behaviour of a gap whose fix changes published semantics and needs
-//! an RFC decision; run them with `cargo test --test soundness_regressions --
-//! --ignored`.
+//! durable state cannot leak between tests. The one `#[ignore]`d test records
+//! a remaining gap: `Int` is specified as 64-bit but encoded in 48.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -33,9 +31,14 @@ impl Sandbox {
 
     /// Run `source` as a fresh process. Repeated calls share the durable store.
     fn run(&self, source: &str) -> Outcome {
+        self.run_with(&[], source)
+    }
+
+    fn run_with(&self, args: &[&str], source: &str) -> Outcome {
         let file = self.0.join("main.nula");
         std::fs::write(&file, source).expect("write program");
         let out = Command::new(env!("CARGO_BIN_EXE_nulang"))
+            .args(args)
             .arg(&file)
             .current_dir(&self.0)
             .env_remove("NULANG_STORE_PATH")
@@ -160,25 +163,38 @@ fn event_sourced_state_recovers_exactly() {
 }
 
 #[test]
-#[ignore = "needs RFC: event-sourced fields written without `emit` are lost on restart"]
-fn event_sourced_write_without_emit_is_not_silently_lost() {
-    let sb = Sandbox::new();
+fn event_sourced_write_outside_apply_is_rejected() {
+    for state in ["state balance", "state event_sourced balance"] {
+        let src = format!(
+            "entity Acc {{\n{state}: Int = 0\nbehavior deposit(n: Int) {{ self.balance = self.balance + n }}\n}}\n1"
+        );
+        assert_rejected(&run(&src), "event-sourced field 'balance'");
+    }
+}
+
+#[test]
+fn durable_and_local_state_can_still_be_assigned() {
     let src = r#"
 entity Acc {
-    state balance: Int = 0
-    behavior deposit(n: Int) { self.balance = self.balance + n }
-    behavior get() { self.balance }
+    state durable balance: Int = 0
+    state local calls: Int = 0
+    behavior deposit(n: Int) { self.balance = self.balance + n; self.calls = self.calls + 1; self.calls }
 }
 let a = spawn Acc {} as "acct"
-send a deposit(50)
-perform IO.print(ask a get())
+perform IO.print(ask a deposit(5))
 "#;
-    // Either reject the program or keep the deposit; never drop it quietly.
-    let first = sb.run(src);
-    if first.ok {
-        assert_prints(&first, &["50"]);
-        assert_prints(&sb.run(src), &["100"]);
-    }
+    assert_prints(&run(src), &["1"]);
+}
+
+#[test]
+fn unnamed_durable_spawn_warns_and_can_be_denied() {
+    let unnamed = format!("{DURABLE_ACCOUNT}let a = spawn Acc {{}}\n1");
+    let out = run(&unnamed);
+    assert!(out.ok && out.stderr.contains("W0201"), "{}", out.stderr);
+    assert!(!Sandbox::new().run_with(&["--deny-warnings"], &unnamed).ok);
+
+    let named = format!("{DURABLE_ACCOUNT}let a = spawn Acc {{}} as \"alice\"\n1");
+    assert!(!run(&named).stderr.contains("W0201"));
 }
 
 // --- 3. Effects ------------------------------------------------------------
@@ -238,17 +254,97 @@ perform IO.print(9223372036854775807)
 // --- 5. Types --------------------------------------------------------------
 
 #[test]
-#[ignore = "RFC 0015 schedules trapping integer division for language 2.0"]
-fn integer_division_by_zero_faults() {
-    let out = run("fn f(a: Int, b: Int) -> Int { a / b }\nperform IO.print(f(10, 0) + 1)");
-    assert!(!out.ok, "produced {:?}", out.stdout);
+fn integer_operations_without_a_result_fault() {
+    for (expr, message) in [
+        ("f(10, 0)", "division by zero"),
+        ("10 / 0", "division by zero"),
+        ("10 % 0", "division by zero"),
+        ("140737488355327 + 1", "integer overflow"),
+        ("0 - 140737488355327 - 2", "integer overflow"),
+        ("3000000000 * 100000", "integer overflow"),
+        ("2 ** 47", "integer overflow"),
+        ("2 ** (0 - 1)", "negative exponent"),
+        ("[1, 2, 3][9]", "index out of bounds"),
+        ("[1, 2, 3][0 - 1]", "index out of bounds"),
+    ] {
+        let out = run(&format!(
+            "fn f(a: Int, b: Int) -> Int {{ a / b }}\nperform IO.print({expr})"
+        ));
+        assert_rejected(&out, message);
+        assert!(out.stdout.is_empty(), "{expr} printed {:?}", out.stdout);
+    }
 }
 
 #[test]
-#[ignore = "needs RFC: out-of-bounds reads yield nil at type T"]
-fn out_of_bounds_index_faults() {
-    let out = run("let a: [Int] = [1, 2, 3]\nperform IO.print(a[9] + 1)");
-    assert!(!out.ok, "produced {:?}", out.stdout);
+fn unexecuted_faults_do_not_affect_the_program() {
+    let src = "perform IO.print(if false then 1 / 0 else 7)";
+    assert_prints(&run(src), &["7"]);
+}
+
+#[test]
+fn array_store_out_of_bounds_faults() {
+    let src = "let a: [Int] = [1, 2, 3]\na[9] = 4\nperform IO.print(\"unreachable\")";
+    let out = run(src);
+    assert_rejected(&out, "index out of bounds");
+    assert!(out.stdout.is_empty());
+}
+
+/// The fault must be raised inside JIT-compiled code, at the iteration where it
+/// happens, and stop the program there.
+#[test]
+fn hot_loops_fault_like_cold_code() {
+    let cases = [
+        // (loop body, message, last value stored before the fault)
+        ("x = 100000 / (50000 - i)", "division by zero"),
+        ("x = 100000 % (50000 - i)", "division by zero"),
+        ("x = x + 10000000000", "integer overflow"),
+        ("x = x - 10000000000", "integer overflow"),
+        ("x = (i + 1) * 5000000000", "integer overflow"),
+        ("x = a[if i < 50000 then 1 else 5]", "index out of bounds"),
+        ("a[if i < 50000 then 1 else 5] = i", "index out of bounds"),
+    ];
+    for (body, message) in cases {
+        let src = format!(
+            "fn go(a: [Int]) -> Int {{\nvar x = 0\nvar i = 0\nwhile i < 100000 {{\n{body}\ni = i + 1\n}}\nx\n}}\nperform IO.print(\"start\")\nperform IO.print(go([1, 2, 3]))"
+        );
+        let out = run(&src);
+        assert_rejected(&out, message);
+        assert_eq!(out.stdout, ["start"], "{body}");
+    }
+}
+
+#[test]
+fn hot_loops_compute_the_same_values() {
+    let src = r#"
+fn go(a: [Int]) -> Int {
+    var x = 0
+    var i = 0
+    while i < 100000 {
+        x = (x + i * 3 - i / 7 + i % 11 + a[i % 3]) % 1000003
+        i = i + 1
+    }
+    x
+}
+perform IO.print(go([1, 2, 3]))
+"#;
+    let mut x: i64 = 0;
+    for i in 0..100_000i64 {
+        x = (x + i * 3 - i / 7 + i % 11 + [1, 2, 3][(i % 3) as usize]) % 1_000_003;
+    }
+    assert_prints(&run(src), &[&x.to_string()]);
+}
+
+#[test]
+fn unrepresentable_literals_and_conversions_are_not_truncated() {
+    assert_rejected(
+        &run("perform IO.print(9223372036854775807)"),
+        "outside the supported Int range",
+    );
+    let src = r#"
+perform IO.print(perform String.to_int("9223372036854775807"))
+perform IO.print(perform Float.to_int(1.0e18))
+"#;
+    assert_prints(&run(src), &["0", "140737488355327"]);
 }
 
 const CELL: &str = r#"
@@ -269,16 +365,12 @@ fn unknown_behavior_through_untyped_reference_is_rejected() {
 }
 
 #[test]
-#[ignore = "needs design: untyped actor references skip argument checking"]
 fn untyped_reference_cannot_corrupt_typed_state() {
     let src = format!(
         "{CELL}fn poke(r) {{ send r set(\"oops\") }}\nlet c = spawn Cell {{}}\npoke(c)\nperform IO.print(ask c get())"
     );
     let out = run(&src);
-    assert!(
-        !out.stdout.iter().any(|l| l == "oops"),
-        "an Int field now holds a string"
-    );
+    assert_rejected(&out, "Type mismatch");
 }
 
 // --- 6. Ownership ----------------------------------------------------------
@@ -310,7 +402,6 @@ fn actor_handles_remain_shareable_after_rebinding() {
 }
 
 #[test]
-#[ignore = "needs signature-aware moves: passing an iso to an `&iso` parameter does not consume it"]
 fn passing_an_iso_to_a_function_moves_it() {
     let src =
         format!("{SINK}fn fwd(t, x: &iso [Int]) {{ send t take(x) }}\nfwd(s, d)\nsend s take(d)");
@@ -318,8 +409,34 @@ fn passing_an_iso_to_a_function_moves_it() {
 }
 
 #[test]
-#[ignore = "needs field-level ownership: storing an iso in a record does not consume it"]
 fn storing_an_iso_in_a_record_moves_it() {
     let src = format!("{SINK}let r = {{ v: d }}\nsend s take(d)\nsend s take(r.v)");
     assert_rejected(&run(&src), "used after being moved");
+}
+
+#[test]
+fn iso_moves_into_every_new_owner() {
+    for (setup, second_use) in [
+        ("let r = (d, 1)", "send s take(d)"),
+        ("let r = [d]", "send s take(d)"),
+        ("let r = Some(d)", "send s take(d)"),
+        ("let r = { v: d }", "let again = { v: d }"),
+        ("var r = &iso [0]\nr = d", "send s take(d)"),
+    ] {
+        let src = format!("{SINK}{setup}\n{second_use}");
+        assert_rejected(&run(&src), "used after being moved");
+    }
+}
+
+#[test]
+fn borrowing_an_iso_does_not_move_it() {
+    let src = format!(
+        "{SINK}fn size(x: &box [Int]) -> Int {{ 3 }}\nlet n = size(d)\nsend s take(d)\nperform IO.print(n)"
+    );
+    let out = run(&src);
+    assert!(
+        !out.stderr.contains("used after being moved"),
+        "{}",
+        out.stderr
+    );
 }

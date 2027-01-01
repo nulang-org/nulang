@@ -30,6 +30,10 @@ A dedicated `entity` keyword solves this by:
 
 ### 1. `entity` keyword and syntax
 
+> **Note (2026-12-31):** the compiler now rejects direct assignment to an
+> `event_sourced` field, which the examples below use. See SPEC2 §8.2a for the
+> current form.
+
 An `entity` declaration mirrors an `actor` declaration but changes the default state model. Event declaration and emission use the existing `emit` expression and `event_sourced` state model (see RFC 0007 for the full event-sourcing design):
 
 ```nulang

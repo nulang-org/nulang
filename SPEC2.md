@@ -675,7 +675,7 @@ There is a `**` exponentiation operator (right-associative, binds tighter than `
 | `**` | Exponentiation (right-associative, binds tighter than `*`) | `a ** b` |
 | `-` | Unary negation | `-x` |
 
-Arithmetic operators are type-polymorphic through inference: both operands and the result share one type variable, so `+` works on `Int` or `Float` but the two operands must have the same type. Mixed-type arithmetic requires explicit conversion (conversion functions are **Planned** with the standard library). Division by zero evaluates to `nil`.
+Arithmetic operators are type-polymorphic through inference: both operands and the result share one type variable, so `+` works on `Int` or `Float` but the two operands must have the same type. Mixed-type arithmetic requires explicit conversion (conversion functions are **Planned** with the standard library). An `Int` operation with no representable result — division or remainder by zero, overflow, or a negative exponent — is a runtime fault on every backend (`src/checked_int.rs`); it never wraps or yields `nil`. `Float` division by zero still evaluates to `nil`.
 
 ### 2.6.2 Comparison Operators
 
@@ -814,7 +814,7 @@ fn is_valid(x: Int) -> Bool {
 
 ### 3.2.2 Int
 
-The type `Int` is a 64-bit signed integer (`i64`; range −9,223,372,036,854,775,808 to 9,223,372,036,854,775,807). It supports all arithmetic operators and the bitwise operations `&`, `^`, `|||`, `<<`, `>>`. (Single `|` is reserved for match arms — see Section 2.6.)
+The type `Int` is a 64-bit signed integer (`i64`; range −9,223,372,036,854,775,808 to 9,223,372,036,854,775,807). **Implementation limit:** the current value encoding holds 48 bits (−140,737,488,355,328 to 140,737,488,355,327). Literals outside that range are compile errors and arithmetic results outside it are runtime faults. It supports all arithmetic operators and the bitwise operations `&`, `^`, `|||`, `<<`, `>>`. (Single `|` is reserved for match arms — see Section 2.6.)
 
 ```nulang
 fn double(x: Int) -> Int { x * 2 }
@@ -1069,6 +1069,8 @@ first
 ```
 
 Elements are accessed using bracket indexing: `arr[i]`. All elements must have the same type. Arrays are heap-allocated values; the `for x in arr body` comprehension (Section 6.15) iterates over them. Higher-level operations (`Array.map`, `Array.filter`, `Array.length`, …) are **Planned** with the standard library (Chapter 14).
+
+Reading or writing an index outside the array is a runtime fault.
 
 ### 3.7.2 Strings
 
@@ -1746,7 +1748,7 @@ match safe_divide(10.0, 2.0) {
 }
 ```
 
-Unhandled effects and runtime faults (division-by-zero yields `nil`, failed `resume`, etc.) surface as runtime errors, not catchable exceptions.
+Unhandled effects and runtime faults (integer division by zero, integer overflow, an array index out of bounds, failed `resume`, etc.) surface as runtime errors, not catchable exceptions.
 
 ## 6.12 Effect Handling
 
@@ -2003,18 +2005,25 @@ persistent actor Account {
 
 ## 8.2a Entity Declaration
 
-An `entity` is a durable-first actor. It is equivalent to `persistent actor` with `event_sourced` as the default state model, and is the recommended surface for long-lived domain objects. State fields without an explicit model default to `event_sourced`; `local`, `durable`, and `crdt` may still be used explicitly.
+An `entity` is a durable-first actor. It is equivalent to `persistent actor` with `event_sourced` as the default state model, and is the recommended surface for long-lived domain objects. State fields without an explicit model default to `event_sourced`; `local`, `durable`, and `crdt` may still be used explicitly. An `event_sourced` field can only be assigned in an `apply` handler: recovery rebuilds it from the journal, so any other write would be lost, and the compiler rejects it.
 
 ```nulang
 entity BankAccount {
   state balance: Int = 0          // event_sourced by default
   state local scratch: Int = 0  // ephemeral, explicitly marked
 
+  events
+    | Deposited(amount: Int)
+  apply
+    | Deposited(amount) => self.balance = self.balance + amount
+
   behavior deposit(amount: Int) {
-    self.balance = self.balance + amount
+    emit Deposited(amount)
   }
 }
 ```
+
+Spawn durable actors with a stable name, `spawn BankAccount {} as "alice"`. The actor type and name together identify its saved state. Without a name, state is matched by spawn order and the compiler warns (`W0201`). Use `Grain("BankAccount", key)` when the name is computed at run time.
 
 `entity` desugars to `persistent actor` during parsing. The runtime treats an entity exactly like a persistent actor whose event-sourced fields are recovered from the event journal on restart. See Chapter 9 for persistence details and RFC 0005 for the full entity design.
 
@@ -4112,7 +4121,7 @@ The following are **documented, intentional behaviors of the current implementat
 1. **`!` has four meanings.** Logical not (prefix `!x`, `src/parser.rs` `prefix_precedence`), message send (`a ! b(args)`, Pratt postfix, `src/parser.rs:2466`), effect-row annotation (`fn f() ! {IO}`, `src/parser.rs:663`), and error-type annotation (`fn f() -> T ! E`, same site). All four are Stable-tier surface today; any future disambiguation is a breaking change and must happen before the next freeze.
 2. **`&` has three meanings.** Prefix borrow / reference creation (`&x`, capability `ref`, `src/parser.rs` `prefix_precedence`), bitwise AND on `Int` (infix, `PREC_BITAND`, `src/parser.rs:42`), and the `&&` logical-and spelling family (`and`). A reference type in type position is also written with a capability sigil (`&val T`, §3.9.2).
 3. **Bitwise operators bind tighter than arithmetic.** `&` (level 11), `^` (12), and `|||` (13) all sit above `+`/`-` (level 8) and `*`/`/`/`%` (level 9) in the Pratt table (`src/parser.rs:30-46`), so `1 + 2 & 3` parses as `1 + (2 & 3)` — the reverse of C-family convention. This is a documented quirk (§2.6) preserved for compatibility; parentheses are recommended when mixing arithmetic and bitwise operators.
-4. **Division by zero yields `nil`.** Both integer and float division/modulo by zero evaluate to `nil` rather than trapping or returning an `Error` (`src/vm.rs` `step_idiv`, §2.6.1). This interacts awkwardly with the `! E` error-type and `?` propagation surface (item 1): an arithmetic failure is silent and type-invisible, while every other failure mode in the language is an explicit value.
+4. **Float division by zero yields `nil`.** Integer division faults (§2.6.1), but `Float` division and modulo by zero still evaluate to `nil` at type `Float` instead of following IEEE 754 as RFC 0015 proposes, so that failure remains silent and type-invisible.
 
 **Recommendation:** items 1–4 should each get an RFC resolution (keep, rename, or re-precedence with a migration) before the next frozen-tier bump; afterwards they become unchangeable under the tier contract.
 

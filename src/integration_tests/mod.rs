@@ -10435,7 +10435,7 @@ match { a: 2, b: 9 } with {
 
         #[test]
         fn test_entity_with_events_compiles() {
-            let source = "entity Counter { state count: Int = 0 events | Incremented(by: Int) | Decremented(by: Int) behavior inc(by: Int) { self.count = self.count + by } }";
+            let source = "entity Counter { state count: Int = 0 events | Incremented(by: Int) | Decremented(by: Int) behavior inc(by: Int) { emit Incremented(by) } }";
             let result = run_source_new(source);
             assert!(
                 result.is_ok(),
@@ -10446,7 +10446,7 @@ match { a: 2, b: 9 } with {
 
         #[test]
         fn test_entity_with_apply_block_compiles() {
-            let source = "entity Counter { state count: Int = 0 events | Incremented(by: Int) apply | Incremented(by) => self.count = self.count + by behavior inc(by: Int) { self.count = self.count + by } }";
+            let source = "entity Counter { state count: Int = 0 events | Incremented(by: Int) apply | Incremented(by) => self.count = self.count + by behavior inc(by: Int) { emit Incremented(by) } }";
             let result = run_source_new(source);
             assert!(
                 result.is_ok(),
@@ -11313,15 +11313,9 @@ match { a: 2, b: 9 } with {
     }
 
     #[test]
-    fn test_pow_neg_exp_returns_nil() {
-        let result = run_source("2 ** -1");
-        assert!(result.is_ok(), "should compile: {:?}", result.err());
-        let (value, _ty) = result.unwrap();
-        assert!(
-            value.is_nil(),
-            "negative exponent should return nil, got {:?}",
-            value
-        );
+    fn test_pow_neg_exp_faults() {
+        let err = run_source("2 ** -1").expect_err("no Int result");
+        assert!(err.to_string().contains("negative exponent"), "{err}");
     }
 
     // ---------------------------------------------------------------

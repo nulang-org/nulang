@@ -3229,6 +3229,50 @@ fn compile_const(
 // Binary operation emission
 // ---------------------------------------------------------------------------
 
+/// Add/subtract/multiply unboxed ints. A result outside the 48-bit range calls
+/// the runtime helper to record the fault, which the AOT driver reports when
+/// the entry point returns; until then execution continues on the wrapped value.
+fn emit_checked_int(
+    builder: &mut FunctionBuilder,
+    helpers: &HashMap<&str, FuncRef>,
+    op: crate::ast::BinOp,
+    lhs: Value,
+    rhs: Value,
+) -> AotResult<Value> {
+    use crate::ast::BinOp;
+    let (result, wrapped, helper) = match op {
+        BinOp::Add => (builder.ins().iadd(lhs, rhs), None, "nulang_iadd"),
+        BinOp::Sub => (builder.ins().isub(lhs, rhs), None, "nulang_isub"),
+        BinOp::Mul => {
+            let (product, overflow) = builder.ins().smul_overflow(lhs, rhs);
+            (product, Some(overflow), "nulang_imul")
+        }
+        _ => {
+            return Err(AotCompileError::Internal(format!(
+                "{op:?} is not checked integer arithmetic"
+            )))
+        }
+    };
+    let normalized = emit_sext48(builder, result);
+    let mut bad = builder.ins().icmp(IntCC::NotEqual, normalized, result);
+    if let Some(wrapped) = wrapped {
+        bad = builder.ins().bor(bad, wrapped);
+    }
+    let fault = builder.create_block();
+    let ok = builder.create_block();
+    builder.set_cold_block(fault);
+    builder.ins().brif(bad, fault, &[], ok, &[]);
+    builder.switch_to_block(fault);
+    builder.seal_block(fault);
+    let l = emit_tag_int(builder, lhs);
+    let r = emit_tag_int(builder, rhs);
+    call_helper(builder, helpers, helper, &[l, r])?;
+    builder.ins().jump(ok, &[]);
+    builder.switch_to_block(ok);
+    builder.seal_block(ok);
+    Ok(normalized)
+}
+
 fn compile_binary(
     builder: &mut FunctionBuilder,
     op: crate::ast::BinOp,
@@ -3257,9 +3301,9 @@ fn compile_binary(
     // enclosing function has selected the unboxed representation.
     if mode == CompileMode::Unboxed {
         let raw = match op {
-            BinOp::Add => Some(builder.ins().iadd(lhs_val, rhs_val)),
-            BinOp::Sub => Some(builder.ins().isub(lhs_val, rhs_val)),
-            BinOp::Mul => Some(builder.ins().imul(lhs_val, rhs_val)),
+            BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                Some(emit_checked_int(builder, helpers, op, lhs_val, rhs_val)?)
+            }
             BinOp::Eq => Some({
                 let cmp = builder.ins().icmp(IntCC::Equal, lhs_val, rhs_val);
                 emit_tag_bool(builder, cmp)
@@ -3308,17 +3352,14 @@ fn compile_binary(
     match op {
         BinOp::Add => {
             if type_meta.both_known(lhs_reg_usize, rhs_reg_usize, KnownType::Int) {
-                if mode == CompileMode::Unboxed {
-                    Ok(builder.ins().iadd(lhs_val, rhs_val))
-                } else {
-                    let l = emit_sext48(builder, lhs_val);
-                    let r = emit_sext48(builder, rhs_val);
-                    let sum = builder.ins().iadd(l, r);
-                    Ok(emit_tag_int(builder, sum))
-                }
+                // The metadata also labels some float and string results Int, so
+                // only the tag-checking helper may interpret boxed operands.
+                call_helper(builder, helpers, "nulang_iadd", &[lhs_val, rhs_val])
             } else if type_meta.both_known(lhs_reg_usize, rhs_reg_usize, KnownType::Float) {
                 if mode == CompileMode::Unboxed {
-                    Ok(builder.ins().iadd(lhs_val, rhs_val))
+                    return Err(AotCompileError::Internal(
+                        "float Add reached unboxed AOT codegen".into(),
+                    ));
                 } else {
                     // Statically float-typed op. The interpreter's FAdd coerces
                     // a runtime nil operand to 0.0 (`as_float().unwrap_or(0.0)`),
@@ -3348,17 +3389,14 @@ fn compile_binary(
         }
         BinOp::Sub => {
             if type_meta.both_known(lhs_reg_usize, rhs_reg_usize, KnownType::Int) {
-                if mode == CompileMode::Unboxed {
-                    Ok(builder.ins().isub(lhs_val, rhs_val))
-                } else {
-                    let l = emit_sext48(builder, lhs_val);
-                    let r = emit_sext48(builder, rhs_val);
-                    let diff = builder.ins().isub(l, r);
-                    Ok(emit_tag_int(builder, diff))
-                }
+                // The metadata also labels some float and string results Int, so
+                // only the tag-checking helper may interpret boxed operands.
+                call_helper(builder, helpers, "nulang_isub", &[lhs_val, rhs_val])
             } else if type_meta.both_known(lhs_reg_usize, rhs_reg_usize, KnownType::Float) {
                 if mode == CompileMode::Unboxed {
-                    Ok(builder.ins().isub(lhs_val, rhs_val))
+                    return Err(AotCompileError::Internal(
+                        "float Sub reached unboxed AOT codegen".into(),
+                    ));
                 } else {
                     call_helper(builder, helpers, "nulang_fsub_nil0", &[lhs_val, rhs_val])
                 }
@@ -3375,17 +3413,14 @@ fn compile_binary(
         }
         BinOp::Mul => {
             if type_meta.both_known(lhs_reg_usize, rhs_reg_usize, KnownType::Int) {
-                if mode == CompileMode::Unboxed {
-                    Ok(builder.ins().imul(lhs_val, rhs_val))
-                } else {
-                    let l = emit_sext48(builder, lhs_val);
-                    let r = emit_sext48(builder, rhs_val);
-                    let prod = builder.ins().imul(l, r);
-                    Ok(emit_tag_int(builder, prod))
-                }
+                // The metadata also labels some float and string results Int, so
+                // only the tag-checking helper may interpret boxed operands.
+                call_helper(builder, helpers, "nulang_imul", &[lhs_val, rhs_val])
             } else if type_meta.both_known(lhs_reg_usize, rhs_reg_usize, KnownType::Float) {
                 if mode == CompileMode::Unboxed {
-                    Ok(builder.ins().imul(lhs_val, rhs_val))
+                    return Err(AotCompileError::Internal(
+                        "float Mul reached unboxed AOT codegen".into(),
+                    ));
                 } else {
                     call_helper(builder, helpers, "nulang_fmul_nil0", &[lhs_val, rhs_val])
                 }
@@ -4886,8 +4921,7 @@ mod tests {
     #[test]
     fn test_aot_float_pow_and_int_pow_overflow() {
         // `3.14 ** 2.0` (float pow) must equal the interpreter's `powf`
-        // result, not the int-only 1. And int pow overflow must WRAP (0),
-        // matching the interpreter's `wrapping_mul`, not return nil.
+        // result, not the int-only 1. Int pow overflow faults.
         let aot = aot_compile_source(
             r#"
             fn main() -> Float { 3.14 ** 2.0 }
@@ -4901,12 +4935,7 @@ mod tests {
         );
 
         let aot = aot_compile_source(r#"fn main() -> Int { 1000000000 ** 1000000000 }"#);
-        let raw = aot.run().expect("native run");
-        assert_eq!(
-            unsafe { crate::vm::Value::from_raw(raw) }.as_int(),
-            Some(0),
-            "int pow overflow wraps (wrapping_mul), not nil"
-        );
+        assert_native_fault(&aot, "integer overflow");
     }
 
     #[test]
@@ -4935,15 +4964,32 @@ mod tests {
             "2 ** 10 must be 1024"
         );
 
-        // Negative exponent yields nil (mirrors IDiv div-by-zero) — boxed
-        // path must surface nil, not re-tag it as int 0.
         let aot = aot_compile_source(r#"fn main() -> Int { 3 ** -1 }"#);
-        let raw = aot.run().expect("native run");
-        assert_eq!(
-            unsafe { crate::vm::Value::from_raw(raw) },
-            crate::vm::Value::nil(),
-            "3 ** -1 must be nil, not int 0"
-        );
+        assert_native_fault(&aot, "negative exponent");
+    }
+
+    fn assert_native_fault(aot: &crate::aot::AotModule, message: &str) {
+        let err = aot.run().expect_err("must fault").to_string();
+        assert!(err.contains(message), "expected {message:?}, got: {err}");
+    }
+
+    #[test]
+    fn test_aot_inline_int_overflow_faults() {
+        // Covers the boxed entry and the unboxed all-Int function path.
+        for src in [
+            "fn main() -> Int { let x = 140737488355327; let y = 1; x + y }",
+            "fn f(x: Int, y: Int) -> Int { x + y } fn main() -> Int { f(140737488355327, 1) }",
+            "fn f(x: Int, y: Int) -> Int { x - y } fn main() -> Int { f(0 - 140737488355327, 2) }",
+            "fn f(x: Int, y: Int) -> Int { x * y } fn main() -> Int { f(140737488355327, 140737488355327) }",
+        ] {
+            assert_native_fault(&aot_compile_source(src), "integer overflow");
+        }
+    }
+
+    #[test]
+    fn test_aot_array_index_out_of_bounds_faults() {
+        let aot = aot_compile_source("fn main() -> Int { let a = [1, 2, 3] in a[3] }");
+        assert_native_fault(&aot, "index out of bounds: index 3, length 3");
     }
 
     #[test]
@@ -4972,25 +5018,15 @@ mod tests {
     }
 
     #[test]
-    fn test_aot_div_by_zero_returns_nil() {
-        // Integer division/modulo by zero must return nil (matching the
-        // interpreter), not trap. The AOT previously computed `sdiv`/`srem`
-        // unconditionally and `select`-ed nil AFTER — so a zero divisor
-        // trapped (SIGILL) before the select. Now routed through the
-        // zero-checking helper. Exercised both from a function (unboxed) and
-        // the top level (boxed entry).
-        let aot = aot_compile_source(r#"fn main() { 1 / 0 }"#);
-        let raw = aot.run().expect("native run");
-        assert!(
-            unsafe { crate::vm::Value::from_raw(raw) }.is_nil(),
-            "1/0 must be nil"
-        );
-        let aot = aot_compile_source(r#"fn f() -> Int { 1 % 0 } fn main() { f() }"#);
-        let raw = aot.run().expect("native run");
-        assert!(
-            unsafe { crate::vm::Value::from_raw(raw) }.is_nil(),
-            "1%0 must be nil"
-        );
+    fn test_aot_div_by_zero_faults() {
+        // The helper must report the fault; a raw `sdiv`/`srem` would kill the
+        // process. Exercised from the entry point and from a function.
+        for src in [
+            "fn main() { 1 / 0 }",
+            "fn f() -> Int { 1 % 0 } fn main() { f() }",
+        ] {
+            assert_native_fault(&aot_compile_source(src), "division by zero");
+        }
     }
 
     #[test]
@@ -5556,32 +5592,15 @@ mod tests {
     }
 
     #[test]
-    fn test_aot_neg_of_nil_capable_int_matches_interpreter() {
-        // Nightly differential fuzz (2026-10-10) found interpreter/AOT
-        // divergences on unary `neg` of statically-Int values that are NIL at
-        // runtime: `-(1 % 0)` compiled boxed with the nil-producing local
-        // marked `KnownType::Int`, so `Unary Neg` emitted raw
-        // `sext48 → ineg → tag` instead of the checking `nulang_ineg`
-        // helper — nil's zero payload re-tagged as int 0 (Ok("0")). The
-        // interpreter raises a type error. MIR metadata is now conservative
-        // (Div/Mod/Pow results, calls, closures, function values, and
-        // migrated values stay Unknown), so boxed `neg` routes through
-        // `nulang_ineg`, which records the same type error.
-        for src in [
-            r#"fn main() { -(1 % 0) }"#,
-            r#"fn main() { -3 ** -2 }"#,
-            r#"fn main() { let x = 1 % 0; -(x) }"#,
+    fn test_aot_first_fault_wins_through_neg() {
+        // Compiled code keeps running after a fault, so the outer `neg` must
+        // not replace the error the interpreter would have stopped at.
+        for (src, message) in [
+            ("fn main() { -(1 % 0) }", "division by zero"),
+            ("fn main() { -3 ** -2 }", "negative exponent"),
+            ("fn main() { let x = 1 % 0; -(x) }", "division by zero"),
         ] {
-            let aot = aot_compile_source(src);
-            let err = aot
-                .run()
-                .expect_err("neg of nil must be a type error, matching the interpreter");
-            let msg = err.to_string();
-            assert!(
-                msg.contains("type error") && msg.contains("neg"),
-                "expected neg type error, got: {}",
-                msg
-            );
+            assert_native_fault(&aot_compile_source(src), message);
         }
     }
 }

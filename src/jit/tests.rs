@@ -486,10 +486,13 @@ fn build_simd_iadd_module(limit: i64) -> CodeModule {
     };
 
     // -- Allocate a(r4), b(r5), c(r6) --
-    emit_c(&mut m, c_limit, 0); //  0: r0 = limit
+    // The fill loop increments before storing, so it writes index `limit`.
+    let c_len = m.add_constant(Constant::Int(limit + 1));
+    emit_c(&mut m, c_len, 0);
     m.emit(Instruction::new2(OpCode::ArrAlloc, 0, 4)); //  1: r4 = a
     m.emit(Instruction::new2(OpCode::ArrAlloc, 0, 5)); //  2: r5 = b
     m.emit(Instruction::new2(OpCode::ArrAlloc, 0, 6)); //  3: r6 = c
+    emit_c(&mut m, c_limit, 0); // r0 = limit
 
     // -- Fill a[i]=i, b[i]=2*i (non-SIMD fill loop) --
     m.emit(Instruction::new1(OpCode::Const0, 7)); //  4: r7 = 0
@@ -1283,8 +1286,8 @@ fn test_jit_bitwise_loop_matches_interpreter() {
 
 /// JIT-compiled IInc/IDec must match the interpreter bit-for-bit: both read
 /// the register's raw 48-bit payload as a signed value (tag ignored), adjust
-/// by ±1 with 48-bit wrap, and re-tag the result as an int — the semantics
-/// of the `nulang_iinc`/`nulang_idec` runtime helpers.
+/// by ±1, and re-tag the result as an int — the semantics of the
+/// `nulang_iinc`/`nulang_idec` runtime helpers.
 #[test]
 fn test_jit_iinc_idec_match_interpreter() {
     use crate::vm::{Value, VM};
@@ -1295,8 +1298,6 @@ fn test_jit_iinc_idec_match_interpreter() {
         (OpCode::IInc, Constant::Bool(true)), // payload 1 -> int 2
         (OpCode::IDec, Constant::Nil),        // payload 0 -> int -1
         (OpCode::IInc, Constant::Float(2.5)), // tag ignored: payload bits -> int
-        (OpCode::IInc, Constant::Int(0x0000_7FFF_FFFF_FFFF)), // INT48_MAX wraps to INT48_MIN
-        (OpCode::IDec, Constant::Int(-0x0000_8000_0000_0000)), // INT48_MIN wraps to INT48_MAX
     ];
 
     for (op, constant) in cases {
@@ -2009,7 +2010,7 @@ fn test_tier2_replaces_baseline_with_typed_code() {
 }
 
 #[test]
-fn test_tier2_replaces_typed_region_with_simd_code() {
+fn test_tier2_keeps_vectorizable_region_on_the_checked_tier() {
     if !crate::jit::simd_compiler::is_simd_supported() {
         return;
     }
@@ -2051,22 +2052,11 @@ fn test_tier2_replaces_typed_region_with_simd_code() {
         jit.record_tier2_and_maybe_promote(0, 0, &module);
     }
 
-    let after = jit.compiled_entry(0, 0).expect("SIMD-promoted cache entry");
-    assert_eq!(
-        after.tier,
-        CompilationTier::Simd,
-        "typed vectorizable region should promote to SIMD"
-    );
-    assert_eq!(after.optimization, CodegenOptimization::Optimized);
-    assert_ne!(
-        after.ptr, old_ptr,
-        "SIMD promotion must replace the installed function pointer"
-    );
-    assert_eq!(
-        jit.compiled_count(),
-        1,
-        "SIMD replacement must reuse the existing cache slot"
-    );
+    // The vector compiler has no bounds or overflow checks, so it must not
+    // replace code that does.
+    let after = jit.compiled_entry(0, 0).expect("cache entry");
+    assert_eq!(after.tier, CompilationTier::Typed);
+    assert_eq!(after.ptr, old_ptr);
 }
 
 /// ArrLen opcode must write its result (array length) to the *destination*

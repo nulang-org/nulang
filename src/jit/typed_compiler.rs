@@ -1123,8 +1123,12 @@ pub(crate) fn register_runtime_helpers<M: Module>(
 /// Proven Int operands are loaded into the region-local unboxed cache at most
 /// once per linear chain. Results stay as normalized signed 48-bit SSA values
 /// until a helper, CFG boundary, or region exit requires VM materialization.
+///
+/// A result outside the 48-bit range takes a cold path that re-runs the
+/// operation in the runtime helper, which records the fault.
 fn emit_typed_ibinop(
     builder: &mut FunctionBuilder,
+    helpers: &HashMap<&'static str, FuncRef>,
     regs_ptr: Value,
     cache: &mut NativeIntCache,
     op1: usize,
@@ -1135,13 +1139,44 @@ fn emit_typed_ibinop(
     let a = cache.load(builder, regs_ptr, op1);
     let b = cache.load(builder, regs_ptr, op2);
 
-    let result = match op {
-        TypedIntOp::Add => builder.ins().iadd(a, b),
-        TypedIntOp::Sub => builder.ins().isub(a, b),
-        TypedIntOp::Mul => builder.ins().imul(a, b),
+    // Operands are 48-bit, so only multiplication can leave i64 itself.
+    let (result, wrapped, helper) = match op {
+        TypedIntOp::Add => (builder.ins().iadd(a, b), None, "nulang_iadd"),
+        TypedIntOp::Sub => (builder.ins().isub(a, b), None, "nulang_isub"),
+        TypedIntOp::Mul => {
+            let (product, overflow) = builder.ins().smul_overflow(a, b);
+            (product, Some(overflow), "nulang_imul")
+        }
     };
-    let result = normalize_unboxed_int(builder, result);
-    cache.set(dst, result);
+    let normalized = normalize_unboxed_int(builder, result);
+    let mut bad = builder.ins().icmp(IntCC::NotEqual, normalized, result);
+    if let Some(wrapped) = wrapped {
+        bad = builder.ins().bor(bad, wrapped);
+    }
+    emit_int_fault_if(builder, helpers, bad, helper, &[a, b]);
+    cache.set(dst, normalized);
+}
+
+/// If `bad`, let the runtime helper record the fault for these (unboxed)
+/// operands and leave the region.
+fn emit_int_fault_if(
+    builder: &mut FunctionBuilder,
+    helpers: &HashMap<&'static str, FuncRef>,
+    bad: Value,
+    helper: &str,
+    operands: &[Value],
+) {
+    let fault = builder.create_block();
+    let ok = builder.create_block();
+    builder.set_cold_block(fault);
+    builder.ins().brif(bad, fault, &[], ok, &[]);
+    builder.switch_to_block(fault);
+    builder.seal_block(fault);
+    let args: Vec<Value> = operands.iter().map(|v| emit_tag_int(builder, *v)).collect();
+    builder.ins().call(helpers[helper], &args);
+    builder.ins().return_(&[]);
+    builder.switch_to_block(ok);
+    builder.seal_block(ok);
 }
 
 /// Emit a float binary operation with direct CLIF (no runtime call).
@@ -1226,11 +1261,8 @@ enum TypedIntOp {
     Mul,
 }
 
-/// Integer division/remainder operations. These use a trap-free divisor:
-/// when the real divisor is zero we divide by one internally, then select
-/// the language-level `nil` result. That preserves Nulang's nil-on-zero
-/// semantics without paying for a runtime helper call on statically-typed
-/// integer hot paths.
+/// Integer division/remainder. A zero divisor, or a quotient outside the
+/// 48-bit range, faults through the runtime helper.
 #[derive(Debug, Clone, Copy)]
 enum TypedIntDivOp {
     Div,
@@ -1239,6 +1271,7 @@ enum TypedIntDivOp {
 
 fn emit_typed_idivmod(
     builder: &mut FunctionBuilder,
+    helpers: &HashMap<&'static str, FuncRef>,
     regs_ptr: Value,
     cache: &mut NativeIntCache,
     op1: usize,
@@ -1248,23 +1281,23 @@ fn emit_typed_idivmod(
 ) {
     let a = cache.load(builder, regs_ptr, op1);
     let b = cache.load(builder, regs_ptr, op2);
+    let helper = match op {
+        TypedIntDivOp::Div => "nulang_idiv",
+        TypedIntDivOp::Mod => "nulang_imod",
+    };
 
-    // Cranelift sdiv/srem trap on zero. Select a harmless divisor for the
-    // machine instruction, then select nil for the observable result.
-    let zero = builder.ins().iconst(types::I64, 0);
-    let one = builder.ins().iconst(types::I64, 1);
-    let is_zero = builder.ins().icmp(IntCC::Equal, b, zero);
-    let safe_b = builder.ins().select(is_zero, one, b);
+    // Checked before dividing: Cranelift's sdiv/srem trap the process on zero.
+    let is_zero = builder.ins().icmp_imm(IntCC::Equal, b, 0);
+    emit_int_fault_if(builder, helpers, is_zero, helper, &[a, b]);
 
     let result = match op {
-        TypedIntDivOp::Div => builder.ins().sdiv(a, safe_b),
-        TypedIntDivOp::Mod => builder.ins().srem(a, safe_b),
+        TypedIntDivOp::Div => builder.ins().sdiv(a, b),
+        TypedIntDivOp::Mod => builder.ins().srem(a, b),
     };
-    let tagged = emit_tag_int(builder, result);
-    let nil = builder.ins().iconst(types::I64, TAG_NIL_I64);
-    let observable = builder.ins().select(is_zero, nil, tagged);
-    store_reg(builder, regs_ptr, dst, observable);
-    cache.invalidate(dst);
+    let normalized = normalize_unboxed_int(builder, result);
+    let bad = builder.ins().icmp(IntCC::NotEqual, normalized, result);
+    emit_int_fault_if(builder, helpers, bad, helper, &[a, b]);
+    cache.set(dst, normalized);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1374,6 +1407,7 @@ fn emit_typed_fcmp(
 /// Emit a typed integer unary operation with direct CLIF.
 fn emit_typed_iunary(
     builder: &mut FunctionBuilder,
+    helpers: &HashMap<&'static str, FuncRef>,
     regs_ptr: Value,
     cache: &mut NativeIntCache,
     src: usize,
@@ -1382,20 +1416,16 @@ fn emit_typed_iunary(
 ) {
     let val = cache.load(builder, regs_ptr, src);
 
-    let result = match op {
-        TypedIntUnaryOp::Neg => builder.ins().ineg(val),
-        TypedIntUnaryOp::Inc => {
-            let one = builder.ins().iconst(types::I64, 1);
-            builder.ins().iadd(val, one)
-        }
-        TypedIntUnaryOp::Dec => {
-            let one = builder.ins().iconst(types::I64, 1);
-            builder.ins().isub(val, one)
-        }
+    let (result, helper) = match op {
+        TypedIntUnaryOp::Neg => (builder.ins().ineg(val), "nulang_ineg"),
+        TypedIntUnaryOp::Inc => (builder.ins().iadd_imm(val, 1), "nulang_iinc"),
+        TypedIntUnaryOp::Dec => (builder.ins().iadd_imm(val, -1), "nulang_idec"),
     };
 
-    let result = normalize_unboxed_int(builder, result);
-    cache.set(dst, result);
+    let normalized = normalize_unboxed_int(builder, result);
+    let bad = builder.ins().icmp(IntCC::NotEqual, normalized, result);
+    emit_int_fault_if(builder, helpers, bad, helper, &[val]);
+    cache.set(dst, normalized);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1515,7 +1545,15 @@ fn emit_typed_ftoi(
 ) {
     let float_val = float_cache.load(builder, regs_ptr, src);
     let int_val = builder.ins().fcvt_to_sint_sat(types::I64, float_val);
-    let int_val = normalize_unboxed_int(builder, int_val);
+    // Saturate like `value_layout::float_to_int48`.
+    let min = builder
+        .ins()
+        .iconst(types::I64, crate::value_layout::INT48_MIN);
+    let max = builder
+        .ins()
+        .iconst(types::I64, crate::value_layout::INT48_MAX);
+    let int_val = builder.ins().smax(int_val, min);
+    let int_val = builder.ins().smin(int_val, max);
     int_cache.set(dst, int_val);
     float_cache.invalidate(dst);
 }
@@ -1523,6 +1561,22 @@ fn emit_typed_ftoi(
 // ---------------------------------------------------------------------------
 // Runtime Fallback (untyped)
 // ---------------------------------------------------------------------------
+
+/// Runtime helpers that may return the fault marker instead of a value.
+fn can_fault(helper_name: &str) -> bool {
+    matches!(
+        helper_name,
+        "nulang_iadd"
+            | "nulang_isub"
+            | "nulang_imul"
+            | "nulang_idiv"
+            | "nulang_imod"
+            | "nulang_ineg"
+            | "nulang_iinc"
+            | "nulang_idec"
+            | "nulang_pow"
+    )
+}
 
 /// Emit a binary operation via a runtime helper call.
 fn emit_binop_runtime(
@@ -1542,6 +1596,9 @@ fn emit_binop_runtime(
     let func_ref = *helpers.get(helper_name).unwrap();
     let call = builder.ins().call(func_ref, &[a, b]);
     let result = builder.inst_results(call)[0];
+    if can_fault(helper_name) {
+        crate::jit::compiler::emit_return_on_fault(builder, result);
+    }
     store_reg(builder, regs_ptr, dst, result);
 }
 
@@ -1561,6 +1618,9 @@ fn emit_unary_runtime(
     let func_ref = *helpers.get(helper_name).unwrap();
     let call = builder.ins().call(func_ref, &[a]);
     let result = builder.inst_results(call)[0];
+    if can_fault(helper_name) {
+        crate::jit::compiler::emit_return_on_fault(builder, result);
+    }
     store_reg(builder, regs_ptr, dst, result);
 }
 
@@ -1932,6 +1992,7 @@ pub fn compile_bytecode_region_typed(
                 if meta.both_known(instr.op1 as usize, instr.op2 as usize, KnownType::Int) {
                     emit_typed_ibinop(
                         &mut builder,
+                        &helpers,
                         regs_ptr,
                         &mut int_cache,
                         instr.op1 as usize,
@@ -1963,6 +2024,7 @@ pub fn compile_bytecode_region_typed(
                 if meta.both_known(instr.op1 as usize, instr.op2 as usize, KnownType::Int) {
                     emit_typed_ibinop(
                         &mut builder,
+                        &helpers,
                         regs_ptr,
                         &mut int_cache,
                         instr.op1 as usize,
@@ -1991,6 +2053,7 @@ pub fn compile_bytecode_region_typed(
                 if meta.both_known(instr.op1 as usize, instr.op2 as usize, KnownType::Int) {
                     emit_typed_ibinop(
                         &mut builder,
+                        &helpers,
                         regs_ptr,
                         &mut int_cache,
                         instr.op1 as usize,
@@ -2019,6 +2082,7 @@ pub fn compile_bytecode_region_typed(
                 if meta.both_known(instr.op1 as usize, instr.op2 as usize, KnownType::Int) {
                     emit_typed_idivmod(
                         &mut builder,
+                        &helpers,
                         regs_ptr,
                         &mut int_cache,
                         instr.op1 as usize,
@@ -2039,8 +2103,8 @@ pub fn compile_bytecode_region_typed(
                         "nulang_idiv",
                     );
                 }
-                // Division by zero yields nil, so the result cannot be proven
-                // Int after this instruction even on the typed fast path.
+                // The untyped path also divides floats, so the result is not
+                // provably Int.
                 meta.set_type(dst, KnownType::Unknown);
                 float_cache.invalidate(dst);
             }
@@ -2049,6 +2113,7 @@ pub fn compile_bytecode_region_typed(
                 if meta.both_known(instr.op1 as usize, instr.op2 as usize, KnownType::Int) {
                     emit_typed_idivmod(
                         &mut builder,
+                        &helpers,
                         regs_ptr,
                         &mut int_cache,
                         instr.op1 as usize,
@@ -2077,6 +2142,7 @@ pub fn compile_bytecode_region_typed(
                 if meta.is_known(instr.op1 as usize, KnownType::Int) {
                     emit_typed_iunary(
                         &mut builder,
+                        &helpers,
                         regs_ptr,
                         &mut int_cache,
                         instr.op1 as usize,
@@ -2103,6 +2169,7 @@ pub fn compile_bytecode_region_typed(
                 if meta.is_known(reg, KnownType::Int) {
                     emit_typed_iunary(
                         &mut builder,
+                        &helpers,
                         regs_ptr,
                         &mut int_cache,
                         reg,
@@ -2129,6 +2196,7 @@ pub fn compile_bytecode_region_typed(
                 if meta.is_known(reg, KnownType::Int) {
                     emit_typed_iunary(
                         &mut builder,
+                        &helpers,
                         regs_ptr,
                         &mut int_cache,
                         reg,
@@ -2973,6 +3041,7 @@ pub fn compile_bytecode_region_typed(
                 let dst = instr.op3 as usize;
                 emit_arr_load(
                     &mut builder,
+                    helpers["nulang_index_fault"],
                     regs_ptr,
                     instr.op1 as usize,
                     instr.op2 as usize,
@@ -3176,8 +3245,9 @@ mod typed_tests {
         regs[1] = Value::int(0).as_raw();
 
         func(regs.as_mut_ptr(), consts.as_ptr());
-        assert_eq!(regs[2], Value::nil().as_raw());
-        assert_eq!(regs[3], Value::nil().as_raw());
+        let fault = crate::jit::runtime::aot_take_pending_error().expect("zero divisor faults");
+        assert!(fault.contains("division by zero"), "{fault}");
+        assert_eq!(regs[2..4], [0, 0], "nothing may run after the fault");
 
         regs[1] = Value::int(2).as_raw();
         func(regs.as_mut_ptr(), consts.as_ptr());
@@ -3714,8 +3784,8 @@ mod typed_tests {
     // ------------------------------------------------------------------
 
     #[test]
-    fn test_native_int_cache_preserves_48bit_wrap() {
-        use crate::value_layout::{INT48_MAX, INT48_MIN};
+    fn test_native_int_cache_faults_on_overflow() {
+        use crate::value_layout::INT48_MAX;
         use crate::vm::Value;
 
         let mut jit = make_jit();
@@ -3747,13 +3817,16 @@ mod typed_tests {
         regs[1] = Value::int(1).as_raw();
 
         func(regs.as_mut_ptr(), consts.as_ptr());
-        assert_eq!(
-            unsafe { Value::from_bits(regs[2]) }.as_int(),
-            Some(INT48_MIN)
-        );
+        let fault = crate::jit::runtime::aot_take_pending_error().expect("overflow faults");
+        assert!(fault.contains("integer overflow"), "{fault}");
+
+        // The largest representable result is still exact.
+        regs[0] = Value::int(INT48_MAX - 2).as_raw();
+        func(regs.as_mut_ptr(), consts.as_ptr());
+        assert_eq!(crate::jit::runtime::aot_take_pending_error(), None);
         assert_eq!(
             unsafe { Value::from_bits(regs[3]) }.as_int(),
-            Some(INT48_MIN + 1)
+            Some(INT48_MAX)
         );
     }
 

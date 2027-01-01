@@ -1736,6 +1736,8 @@ pub struct CapabilityAnalyzer {
     /// Names bound to actor handles (`let a = spawn ..`, and rebinds of one).
     /// Handles are shareable addresses, so rebinding them is not a move.
     actor_handles: FxHashSet<String>,
+    /// For each module function, which parameters take unique ownership.
+    owning_params: FxHashMap<String, Vec<bool>>,
 }
 
 /// Strip type/capability annotations, which do not affect ownership.
@@ -1744,6 +1746,24 @@ fn peel_annotations(expr: &Expr) -> &Expr {
         Expr::TypeAnnotate { expr, .. } | Expr::CapAnnotate { expr, .. } => peel_annotations(expr),
         other => other,
     }
+}
+
+/// Whether a parameter requires unique ownership of its argument.
+fn takes_ownership(param: &crate::ast::Param) -> bool {
+    let declared = match (&param.cap, &param.ty) {
+        (Some(cap), _) => Some(*cap),
+        (None, Some(Type::Reference { cap, .. })) => Some(*cap),
+        _ => None,
+    };
+    matches!(
+        declared,
+        Some(Capability::Iso | Capability::Trn | Capability::LinearIso | Capability::Linear)
+    )
+}
+
+/// Variant constructors are the only capitalized callables.
+fn is_constructor_name(name: &str) -> bool {
+    name.chars().next().is_some_and(char::is_uppercase)
 }
 
 /// The source variable when a `let` value is a bare rebind (`let b = a`).
@@ -1762,6 +1782,7 @@ impl CapabilityAnalyzer {
             consumed_spans: Vec::new(),
             first_consumed: FxHashMap::default(),
             actor_handles: FxHashSet::default(),
+            owning_params: FxHashMap::default(),
         }
     }
 
@@ -1832,6 +1853,35 @@ impl CapabilityAnalyzer {
             ));
         }
         self.first_consumed.insert(name.to_string(), span);
+        Ok(())
+    }
+
+    /// Record which parameters of each function take ownership, so that passing
+    /// an `iso` to one of them moves it.
+    pub fn register_functions(&mut self, decls: &[&Decl]) {
+        for decl in decls {
+            if let Decl::Function { name, params, .. } = decl {
+                let owning = params.iter().map(takes_ownership).collect();
+                self.owning_params.insert(name.clone(), owning);
+            }
+        }
+    }
+
+    /// Move `expr` out of its binding if it is a bare `iso` variable. Called
+    /// where the value gains a second owner: a rebind, a field, an element, or
+    /// an owning parameter.
+    fn move_if_iso(
+        &mut self,
+        ctx: &CapContext,
+        expr: &Expr,
+        consumed: &mut FxHashSet<String>,
+    ) -> NuResult<()> {
+        // Linear sources were already consumed by the reference itself.
+        if let Some((name, span)) = rebound_var(expr) {
+            if ctx.lookup(name) == Capability::Iso && !self.actor_handles.contains(name) {
+                self.consume_if_iso(name, span, consumed)?;
+            }
+        }
         Ok(())
     }
 
@@ -1964,8 +2014,20 @@ impl CapabilityAnalyzer {
             // argument capabilities.
             Expr::App { func, args, .. } => {
                 let mut cap = self.infer_cap_tracked(ctx, func, consumed)?;
-                for arg in args {
+                let callee = match func.as_ref() {
+                    Expr::Var(name, _) => Some(name.as_str()),
+                    _ => None,
+                };
+                for (i, arg) in args.iter().enumerate() {
                     cap = cap.join(self.infer_cap_tracked(ctx, arg, consumed)?);
+                    let owned = callee
+                        .and_then(|name| self.owning_params.get(name))
+                        .and_then(|params| params.get(i))
+                        .copied()
+                        .unwrap_or(false);
+                    if owned || callee.is_some_and(is_constructor_name) {
+                        self.move_if_iso(ctx, arg, consumed)?;
+                    }
                 }
                 Ok(cap)
             }
@@ -1993,12 +2055,7 @@ impl CapabilityAnalyzer {
                     Some((src, _)) => self.actor_handles.contains(src),
                     None => matches!(peel_annotations(value), Expr::Spawn { .. }),
                 };
-                // Linear sources were already consumed by the reference itself.
-                if let Some((src, src_span)) = source {
-                    if ctx.lookup(src) == Capability::Iso && !is_actor_handle {
-                        self.consume_if_iso(src, src_span, consumed)?;
-                    }
-                }
+                self.move_if_iso(ctx, value, consumed)?;
                 if is_actor_handle {
                     self.actor_handles.insert(name.clone());
                 } else {
@@ -2192,6 +2249,7 @@ impl CapabilityAnalyzer {
                 let mut cap = Capability::Val;
                 for e in elts {
                     cap = cap.join(self.infer_cap_tracked(ctx, e, consumed)?);
+                    self.move_if_iso(ctx, e, consumed)?;
                 }
                 Ok(cap)
             }
@@ -2201,6 +2259,7 @@ impl CapabilityAnalyzer {
                 let mut cap = Capability::Val;
                 for (_, e) in fields {
                     cap = cap.join(self.infer_cap_tracked(ctx, e, consumed)?);
+                    self.move_if_iso(ctx, e, consumed)?;
                 }
                 Ok(cap)
             }
@@ -2210,6 +2269,7 @@ impl CapabilityAnalyzer {
                 let mut cap = self.infer_cap_tracked(ctx, base, consumed)?;
                 for (_, e) in fields {
                     cap = cap.join(self.infer_cap_tracked(ctx, e, consumed)?);
+                    self.move_if_iso(ctx, e, consumed)?;
                 }
                 Ok(cap)
             }
@@ -2222,6 +2282,7 @@ impl CapabilityAnalyzer {
                 let mut cap = Capability::Val;
                 for e in elts {
                     cap = cap.join(self.infer_cap_tracked(ctx, e, consumed)?);
+                    self.move_if_iso(ctx, e, consumed)?;
                 }
                 Ok(cap)
             }
@@ -2230,9 +2291,14 @@ impl CapabilityAnalyzer {
             Expr::Index { arr, .. } => self.infer_cap_tracked(ctx, arr, consumed),
 
             // Binary: join of operand capabilities.
-            Expr::Binary { left, right, .. } => {
+            Expr::Binary {
+                op, left, right, ..
+            } => {
                 let c1 = self.infer_cap_tracked(ctx, left, consumed)?;
                 let c2 = self.infer_cap_tracked(ctx, right, consumed)?;
+                if *op == BinOp::Assign {
+                    self.move_if_iso(ctx, right, consumed)?;
+                }
                 Ok(c1.join(c2))
             }
 
@@ -2276,6 +2342,7 @@ impl CapabilityAnalyzer {
             Expr::Assign { target, value, .. } => {
                 let _ = self.infer_cap_tracked(ctx, target, consumed)?;
                 let _ = self.infer_cap_tracked(ctx, value, consumed)?;
+                self.move_if_iso(ctx, value, consumed)?;
                 Ok(Capability::Val)
             }
 

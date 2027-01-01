@@ -1,8 +1,8 @@
 //! Runtime helper functions callable from JIT-compiled code.
 
 use crate::value_layout::{
-    is_float_raw, sext48, tag_int, INT48_MAX, INT48_MIN, PAYLOAD_MASK, TAG_CLOSURE, TAG_INT,
-    TAG_MASK, TAG_PTR, TAG_STRING,
+    is_float_raw, sext48, tag_int, INT48_MIN, PAYLOAD_MASK, TAG_CLOSURE, TAG_INT, TAG_MASK,
+    TAG_PTR, TAG_STRING,
 };
 use crate::vm::Value;
 use std::cell::{Cell, UnsafeCell};
@@ -79,7 +79,10 @@ pub extern "C" fn nulang_iadd(a: u64, b: u64) -> u64 {
     if is_float_raw(a) && is_float_raw(b) {
         Value::float(f64::from_bits(a) + f64::from_bits(b)).as_raw()
     } else {
-        tag_int(as_int_or_zero(a) + as_int_or_zero(b))
+        checked(crate::checked_int::add(
+            as_int_or_zero(a),
+            as_int_or_zero(b),
+        ))
     }
 }
 
@@ -88,7 +91,10 @@ pub extern "C" fn nulang_isub(a: u64, b: u64) -> u64 {
     if is_float_raw(a) && is_float_raw(b) {
         Value::float(f64::from_bits(a) - f64::from_bits(b)).as_raw()
     } else {
-        tag_int(as_int_or_zero(a) - as_int_or_zero(b))
+        checked(crate::checked_int::sub(
+            as_int_or_zero(a),
+            as_int_or_zero(b),
+        ))
     }
 }
 
@@ -97,7 +103,10 @@ pub extern "C" fn nulang_imul(a: u64, b: u64) -> u64 {
     if is_float_raw(a) && is_float_raw(b) {
         Value::float(f64::from_bits(a) * f64::from_bits(b)).as_raw()
     } else {
-        tag_int(as_int_or_zero(a).wrapping_mul(as_int_or_zero(b)))
+        checked(crate::checked_int::mul(
+            as_int_or_zero(a),
+            as_int_or_zero(b),
+        ))
     }
 }
 
@@ -110,11 +119,7 @@ pub extern "C" fn nulang_idiv(a: u64, b: u64) -> u64 {
         }
         return Value::float(f64::from_bits(a) / bv).as_raw();
     }
-    let bv = as_int_or_one(b);
-    if bv == 0 {
-        return Value::nil().as_raw();
-    }
-    tag_int(as_int_or_zero(a) / bv)
+    checked(crate::checked_int::div(as_int_or_zero(a), as_int_or_one(b)))
 }
 
 #[no_mangle]
@@ -126,11 +131,7 @@ pub extern "C" fn nulang_imod(a: u64, b: u64) -> u64 {
         }
         return Value::float(f64::from_bits(a) % bv).as_raw();
     }
-    let bv = as_int_or_one(b);
-    if bv == 0 {
-        return Value::nil().as_raw();
-    }
-    tag_int(as_int_or_zero(a) % bv)
+    checked(crate::checked_int::rem(as_int_or_zero(a), as_int_or_one(b)))
 }
 
 /// Denominator for div/mod, matching the interpreter's `as_int().unwrap_or(1)`:
@@ -213,20 +214,53 @@ fn record_arith_error(e: crate::types::NuError) -> u64 {
         crate::types::NuError::RuntimeError { msg, .. } => msg,
         other => other.to_string(),
     };
+    record_fault(msg)
+}
+
+/// Bit pattern returned by a helper that recorded a fault. JIT regions compare
+/// against it and return immediately, so no later instruction runs on a value
+/// that does not exist. It never reaches a program: the VM reports the recorded
+/// error instead of resuming.
+pub const JIT_FAULT: u64 = crate::value_layout::TAG_NIL | 1;
+
+#[cold]
+fn record_fault(msg: String) -> u64 {
     aot_set_pending_error(msg);
-    Value::nil().as_raw()
+    JIT_FAULT
+}
+
+#[inline]
+fn checked(result: crate::checked_int::IntResult) -> u64 {
+    match result {
+        Ok(n) => tag_int(n),
+        Err(msg) => record_fault(msg),
+    }
+}
+
+/// Record an out-of-bounds access from an inline JIT array load. Both
+/// arguments are raw (untagged) integers.
+#[no_mangle]
+pub extern "C" fn nulang_index_fault(idx: u64, len: u64) -> u64 {
+    record_fault(crate::checked_int::index_message(idx as i64, len as i64))
+}
+
+/// Returns `JIT_FAULT` if a void helper (such as an array store) recorded a
+/// fault, and 0 otherwise.
+#[no_mangle]
+pub extern "C" fn nulang_fault_status(_unused: u64) -> u64 {
+    AOT_PENDING_ERROR.with(|e| if e.borrow().is_some() { JIT_FAULT } else { 0 })
 }
 
 #[no_mangle]
 pub extern "C" fn nulang_iinc(a: u64) -> u64 {
     // IInc/IDec read the raw 48-bit payload as a signed value (tag ignored),
     // matching step_iinc — NOT as_int_or_zero (which would zero non-int tags).
-    tag_int(sext48(a & PAYLOAD_MASK) + 1)
+    checked(crate::checked_int::add(sext48(a & PAYLOAD_MASK), 1))
 }
 
 #[no_mangle]
 pub extern "C" fn nulang_idec(a: u64) -> u64 {
-    tag_int(sext48(a & PAYLOAD_MASK) - 1)
+    checked(crate::checked_int::sub(sext48(a & PAYLOAD_MASK), 1))
 }
 
 #[no_mangle]
@@ -437,9 +471,7 @@ pub extern "C" fn nulang_itof(a: u64) -> u64 {
 
 #[no_mangle]
 pub extern "C" fn nulang_ftoi(a: u64) -> u64 {
-    // `as i64` saturates; clamp to the 48-bit payload range (see Value::int).
-    let n = (f64::from_bits(a) as i64).clamp(INT48_MIN, INT48_MAX);
-    Value::int(n).as_raw()
+    Value::int(crate::value_layout::float_to_int48(f64::from_bits(a))).as_raw()
 }
 
 /// Float negate, matching the interpreter's `FNeg`: floats negate (NaN stays
@@ -1189,6 +1221,11 @@ pub unsafe extern "C" fn nulang_obj_get(obj: u64, idx: u64) -> u64 {
     let i = (idx & PAYLOAD_MASK) as usize;
     if i < len {
         (*((obj_ptr as *const Value).add(i))).as_raw()
+    } else if header.type_tag == HeapTypeTag::Array {
+        record_fault(crate::checked_int::index_message(
+            sext48(idx & PAYLOAD_MASK),
+            len as i64,
+        ))
     } else {
         Value::nil().as_raw()
     }
@@ -1218,6 +1255,11 @@ pub unsafe extern "C" fn nulang_obj_set(obj: u64, idx: u64, val: u64) {
         if let Some(old_ptr) = old.as_ptr() {
             drop_obj(old_ptr);
         }
+    } else if header.type_tag == HeapTypeTag::Array {
+        record_fault(crate::checked_int::index_message(
+            sext48(idx & PAYLOAD_MASK),
+            len as i64,
+        ));
     }
 }
 
@@ -1358,13 +1400,8 @@ pub unsafe extern "C" fn nulang_str_concat(a: u64, b: u64) -> u64 {
     alloc_string_value(result)
 }
 
-/// Power operation: float pow when both operands are floats; int pow using
-/// binary exponentiation with `wrapping_mul` when both are ints — bit-for-bit
-/// the interpreter's `step_ipow`, so the 48-bit payload wraps on overflow
-/// (matching `IMul`/`IAdd` behaviour) rather than erroring. A negative int
-/// exponent returns nil (mirrors `IDiv` div-by-zero); 0 ** 0 returns 1
-/// (standard convention). Non-numeric operands coerce to 0, exactly like the
-/// interpreter's `as_int().unwrap_or(0)`.
+/// Power: float pow when both operands are floats, otherwise checked int pow.
+/// Non-numeric operands coerce to 0, like the interpreter.
 #[no_mangle]
 pub extern "C" fn nulang_pow(a: u64, b: u64) -> u64 {
     if is_float_raw(a) && is_float_raw(b) {
@@ -1372,29 +1409,10 @@ pub extern "C" fn nulang_pow(a: u64, b: u64) -> u64 {
         let bf = f64::from_bits(b);
         return Value::float(af.powf(bf)).as_raw();
     }
-    let va = unsafe { Value::from_raw(a) };
-    let vb = unsafe { Value::from_raw(b) };
-    let base = va.as_int().unwrap_or(0);
-    let exp = vb.as_int().unwrap_or(0);
-    if exp < 0 {
-        return Value::nil().as_raw();
-    }
-    // Binary exponentiation with wrapping_mul — mirrors `step_ipow` exactly
-    // so overflow wraps (truncated to the 48-bit payload by `Value::int`)
-    // instead of recording an arithmetic error.
-    let mut result: i64 = 1;
-    let mut base = base;
-    let mut exp = exp;
-    while exp > 0 {
-        if exp & 1 != 0 {
-            result = result.wrapping_mul(base);
-        }
-        exp >>= 1;
-        if exp > 0 {
-            base = base.wrapping_mul(base);
-        }
-    }
-    Value::int(result).as_raw()
+    checked(crate::checked_int::pow(
+        as_int_or_zero(a),
+        as_int_or_zero(b),
+    ))
 }
 
 /// # Safety
@@ -1427,6 +1445,8 @@ pub unsafe extern "C" fn nulang_arr_store(
                 if let Some(old_ptr) = old.as_ptr() {
                     cb.drop_ref(old_ptr);
                 }
+            } else {
+                record_fault(crate::checked_int::index_message(idx as i64, len as i64));
             }
         }
     });
