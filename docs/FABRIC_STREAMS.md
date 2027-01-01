@@ -819,6 +819,46 @@ the exact-tail requirement and avoid repeatedly shrinking replication factor
 without explicit policy.
 
 
+### Conflicting yes votes do not count
+
+An exhaustive model of this protocol (`tests/fabric_epoch_model.rs`) found a
+split brain in the original rules, reproduced against the real runtime by
+`concurrent_epoch_transitions_from_one_policy_must_not_both_commit` in
+`tests/fabric_stream_network.rs`.
+
+A voter that affirmatively votes for proposal A at epoch `N+1` may later
+promise a strictly higher proposal B at epoch `N+2` with a different leader.
+Its earlier yes vote can still arrive at A's candidate and count toward A's
+old-policy majority. Without a guard, both candidates finalize from the same
+installed policy and each commits a different record at the same sequence.
+The reproduction uses a manual shrink to RF=1 on the old leader that races
+survivor failover after the old leader is confirmed removed.
+
+The rule now in force:
+
+- `epoch_promise.json` records `accepted_leaders`, every leader this node has
+  voted yes for since its installed policy was established. Superseding
+  promises carry the list forward; installing a new policy starts it fresh.
+- A yes vote carries `conflicting_accept: true` when the voter had already
+  voted yes for a different leader under the same installed policy.
+- Such a vote still fences older terms, but it does not count toward the
+  finalization quorum, the affirmative voter set or the epoch-commit
+  certificate.
+
+Why this is enough: a proposal can finalize only with an old-policy majority
+of counting votes, and any two majorities share a voter. A shared voter can
+count for at most one leader, because its yes vote for the second leader is
+marked conflicting. Proposals by the same leader cannot both finalize either,
+because a candidate replaces its own active transition when it starts a
+higher term. The model checks this exhaustively for three nodes, two appends
+and two transitions.
+
+The cost is availability in the racing case: when the voters that already
+voted for A are needed for B's majority, B cannot finalize until A's
+candidate finalizes A. This matches Fabric's existing preference for failing
+closed over electing a second leader. Mixed-version clusters are not
+protected; older nodes do not send the new field.
+
 ## Proposal-scoped repair for lagging epoch voters
 
 A proposed new-policy replica may be behind the prospective leader even though

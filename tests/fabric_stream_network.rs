@@ -1937,3 +1937,154 @@ fn installed_policy_ignores_unrelated_cluster_growth_during_quorum_commit() {
         let _ = std::fs::remove_dir_all(root);
     }
 }
+
+/// Two epoch transitions from the same installed policy must not both finalize.
+///
+/// Found by the exhaustive model in `tests/fabric_epoch_model.rs`. A voter
+/// that affirmatively voted for proposal A (epoch 2) may later promise a
+/// strictly higher proposal B (epoch 3) with a different target policy. Its
+/// earlier yes vote is still in flight and still counts toward A. Before the
+/// fix, A and B both reached an old-policy majority, so two disjoint leaders
+/// installed new epochs and each committed a different record at the same
+/// sequence.
+///
+/// Here the old leader runs a manual shrink to RF=1 while the two survivors
+/// confirm it removed and fail over to RF=2 among themselves. A yes vote from
+/// a voter that already voted yes for a different leader under the same
+/// installed policy no longer counts toward finalization, so at most one of
+/// the two proposals installs.
+#[test]
+fn concurrent_epoch_transitions_from_one_policy_must_not_both_commit() {
+    let bus: Bus = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let addrs: Vec<SocketAddr> = ["127.0.0.1:35701", "127.0.0.1:35702", "127.0.0.1:35703"]
+        .into_iter()
+        .map(|addr| addr.parse().unwrap())
+        .collect();
+    let ids: Vec<NodeId> = addrs.iter().map(NodeId::new).collect();
+    let mut nodes: Vec<Runtime> = addrs
+        .iter()
+        .copied()
+        .map(|addr| runtime(addr, bus.clone()))
+        .collect();
+    for i in 0..nodes.len() {
+        for j in 0..nodes.len() {
+            if i != j {
+                nodes[i]
+                    .distributed
+                    .cluster
+                    .as_mut()
+                    .unwrap()
+                    .handle_heartbeat(ids[j], addrs[j]);
+            }
+        }
+    }
+
+    let stream = "epoch-split";
+    let initial = nodes[0].fabric_stream_placement(stream, 0, 3).unwrap();
+    let old = ids.iter().position(|node| *node == initial.leader).unwrap();
+    let roots: Vec<PathBuf> = (0..3)
+        .map(|index| temp_dir(&format!("epoch-split-{index}")))
+        .collect();
+    for (node, root) in nodes.iter_mut().zip(&roots) {
+        node.fabric_stream_open(root).unwrap();
+    }
+    nodes[old]
+        .fabric_stream_create(stream, FabricStreamConfig::default())
+        .unwrap();
+    nodes[old]
+        .fabric_stream_replicated_append(stream, 0, 3, b"epoch-one")
+        .unwrap();
+    for _ in 0..3 {
+        for node in nodes.iter_mut() {
+            node.process_network();
+        }
+    }
+    for node in &mut nodes {
+        assert_eq!(node.fabric_stream_committed_sequence(stream).unwrap(), 1);
+    }
+    let survivors: Vec<usize> = (0..3).filter(|index| *index != old).collect();
+
+    // Proposal A: the old leader shrinks the stream to RF=1 (itself).
+    // Only one survivor sees the prepare before the partition; it votes yes
+    // and promises epoch 2. The old leader has not read that vote yet.
+    let a = nodes[old]
+        .fabric_stream_begin_epoch_transition(stream, 0, 1)
+        .unwrap();
+    assert_eq!(a.to_epoch, 2);
+    let early_voter = survivors[0];
+    nodes[early_voter].process_network();
+    assert_eq!(
+        nodes[early_voter].fabric_stream_epoch(stream).unwrap(),
+        Some(1)
+    );
+
+    // Proposal B: both survivors confirm the old leader removed and fail
+    // over to RF=2 among themselves under a strictly higher term.
+    for index in &survivors {
+        nodes[*index]
+            .distributed
+            .cluster
+            .as_mut()
+            .unwrap()
+            .mark_removed(ids[old]);
+    }
+    let next = nodes[survivors[0]]
+        .fabric_stream_placement(stream, 0, 2)
+        .unwrap();
+    let candidate = survivors
+        .iter()
+        .copied()
+        .find(|index| ids[*index] == next.leader)
+        .unwrap();
+    let mut b = nodes[candidate]
+        .fabric_stream_begin_epoch_transition(stream, 0, 2)
+        .unwrap();
+    for _attempt in 0..3 {
+        for _ in 0..4 {
+            for index in &survivors {
+                nodes[*index].process_network();
+            }
+        }
+        if nodes[candidate].fabric_stream_epoch(stream).unwrap() > Some(1) {
+            break;
+        }
+        // An epoch-2 proposal from the candidate conflicts with the early
+        // voter's promise; supersede with a higher term as failover would.
+        b = nodes[candidate]
+            .fabric_stream_begin_epoch_transition(stream, 0, 2)
+            .unwrap();
+    }
+    // The candidate itself voted yes for proposal A, so its own vote no
+    // longer counts toward B and B cannot reach the old-policy quorum.
+    let b_epoch = nodes[candidate].fabric_stream_epoch(stream).unwrap();
+
+    // The old leader now reads the early voter's delayed epoch-2 yes vote.
+    nodes[old].process_network();
+    nodes[old].process_network();
+    let a_epoch = nodes[old].fabric_stream_epoch(stream).unwrap();
+
+    // Each side appends one record under its own policy.
+    let a_append = nodes[old].fabric_stream_replicated_append(stream, 0, 1, b"from-proposal-a");
+    let b_append =
+        nodes[candidate].fabric_stream_replicated_append(stream, 0, 2, b"from-proposal-b");
+    for _ in 0..3 {
+        for node in nodes.iter_mut() {
+            node.process_network();
+        }
+    }
+    let a_committed = nodes[old].fabric_stream_committed_sequence(stream).unwrap();
+    let b_committed = nodes[candidate]
+        .fabric_stream_committed_sequence(stream)
+        .unwrap();
+
+    for root in roots {
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    assert!(
+        !(a_committed >= 2 && b_committed >= 2),
+        "split brain: old leader installed epoch {a_epoch:?} and committed through {a_committed} \
+         ({a_append:?}); survivors installed epoch {b_epoch:?} and committed through \
+         {b_committed} ({b_append:?}, last proposal {b:?}) from the same epoch-1 policy"
+    );
+}

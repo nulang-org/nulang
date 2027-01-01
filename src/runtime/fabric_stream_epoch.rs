@@ -1354,11 +1354,19 @@ impl Runtime {
         let info = self.fabric_stream_info(stream)?;
         let local_tail = info.last_sequence.unwrap_or(0);
         let accepted = local_tail == proposal.candidate_tail;
+        // Read before promising: a yes vote for a different leader under the
+        // same installed policy may already sit in another proposal's quorum.
+        let conflicting_accept = self
+            .fabric_stream_epoch_promise(stream)?
+            .is_some_and(|promise| {
+                promise.conflicts_with_leader(current.epoch, proposal.to_policy.leader)
+            });
         if accepted {
             self.fabric_stream_promise_epoch(
                 stream,
                 proposal.to_policy.epoch,
                 &proposal.proposal_hash,
+                proposal.to_policy.leader,
             )?;
         }
 
@@ -1369,6 +1377,7 @@ impl Runtime {
             tail: local_tail,
             committed_sequence: info.committed_sequence,
             accepted,
+            conflicting_accept: accepted && conflicting_accept,
         })
     }
 
@@ -1397,7 +1406,9 @@ impl Runtime {
         let affirmative: Vec<&FabricStreamEpochVoteState> = state
             .votes
             .values()
-            .filter(|vote| vote.accepted && vote.tail == state.proposal.candidate_tail)
+            .filter(|vote| {
+                vote.counts_toward_quorum() && vote.tail == state.proposal.candidate_tail
+            })
             .collect();
         let affirmative_ids: HashSet<u64> = affirmative.iter().map(|vote| vote.voter).collect();
         let new_replicas_ready = state
@@ -1754,7 +1765,11 @@ fn old_quorum(policy: &FabricStreamReplicationPolicy) -> usize {
 fn status_from_state(
     state: &FabricStreamEpochTransitionState,
 ) -> FabricStreamEpochTransitionStatus {
-    let affirmative_votes = state.votes.values().filter(|vote| vote.accepted).count();
+    let affirmative_votes = state
+        .votes
+        .values()
+        .filter(|vote| vote.counts_toward_quorum())
+        .count();
     let rejected_votes = state.votes.values().filter(|vote| !vote.accepted).count();
     FabricStreamEpochTransitionStatus {
         from_epoch: state.proposal.from_policy.epoch,
@@ -1780,7 +1795,7 @@ fn commit_from_state(
     let affirmative_voters = state
         .votes
         .values()
-        .filter(|vote| vote.accepted && vote.tail == state.proposal.candidate_tail)
+        .filter(|vote| vote.counts_toward_quorum() && vote.tail == state.proposal.candidate_tail)
         .map(|vote| vote.voter)
         .collect();
     Ok(FabricStreamEpochCommit {
