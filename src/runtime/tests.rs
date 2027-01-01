@@ -5678,7 +5678,9 @@ fn test_three_node_cluster_split_brain_detects_and_heals() {
     let mut healed = false;
     for _ in 0..300 {
         advance_all(&mut [&mut rt_a, &mut rt_b, &mut rt_c], step);
-        if active_views_converged(&[&rt_a, &rt_b, &rt_c], &[node_a, node_b, node_c]) {
+        let views = [&rt_a, &rt_b, &rt_c];
+        let ids = [node_a, node_b, node_c];
+        if healthy_active_views_converged(&views, &ids) {
             healed = true;
             break;
         }
