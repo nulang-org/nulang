@@ -675,6 +675,15 @@ fn compute_liveins(
         }
         block_defs.insert(block.id, defs);
     }
+    // Every local with a definition other than the function entry: assigned
+    // by any statement, or bound as an effect-handler body param.
+    let mut assigned_anywhere: HashSet<u32> = HashSet::new();
+    for defs in block_defs.values() {
+        assigned_anywhere.extend(defs.iter().copied());
+    }
+    for params in handler_body_params.values() {
+        assigned_anywhere.extend(params.iter().map(|p| local_base + p.0));
+    }
 
     // Live-in sets (proper gen/kill liveness) for phi placement.
     let full_succs = compute_successors(func);
@@ -708,12 +717,23 @@ fn compute_liveins(
         //     value), so they must be merged as a block param. Without this, a
         //     value assigned in one branch and read after the join is referenced
         //     from a non-dominating block → CLIF verifier error.
+        //
+        // (3) Locals live into the merge that are assigned ANYWHERE in the
+        //     function (or arrive as an effect-handler param). A direct
+        //     predecessor need not define the value itself: in a loop whose
+        //     body is an if/else, the variable is assigned inside one arm and
+        //     reaches the loop header through the arm's join block, which
+        //     defines nothing. Checking only direct predecessors missed that
+        //     back-edge merge, so the header kept reading the pre-loop value
+        //     and the arm's value was used from a non-dominating block
+        //     (CLIF verifier error). A local whose only definition dominates
+        //     the merge gets a redundant but harmless param.
         if let Some(li) = live_ins.get(&block.id) {
             for &v in li {
                 let defined_in_pred = pids
                     .iter()
                     .any(|pid| block_defs.get(pid).map(|d| d.contains(&v)).unwrap_or(false));
-                if defined_in_pred {
+                if defined_in_pred || assigned_anywhere.contains(&v) {
                     merged.insert(v);
                 }
             }
@@ -758,7 +778,7 @@ fn compile_terminator_with_params(
             let clif_block = *block_map
                 .get(target)
                 .ok_or_else(|| AotCompileError::Internal("jump to unknown block".into()))?;
-            let args = block_param_args(block_params, target, local_vals);
+            let args = block_param_args(builder, block_params, target, local_vals);
             builder.ins().jump(clif_block, &args);
             Ok(())
         }
@@ -776,8 +796,8 @@ fn compile_terminator_with_params(
 
             let false_val = builder.ins().iconst(types::I64, TAG_BOOL_I64);
             let is_true = builder.ins().icmp(IntCC::NotEqual, cond_val, false_val);
-            let then_args = block_param_args(block_params, then_, local_vals);
-            let else_args = block_param_args(block_params, else_, local_vals);
+            let then_args = block_param_args(builder, block_params, then_, local_vals);
+            let else_args = block_param_args(builder, block_params, else_, local_vals);
             builder
                 .ins()
                 .brif(is_true, then_block, &then_args, else_block, &else_args);
@@ -872,6 +892,7 @@ fn compile_terminator_with_params(
 /// Build the argument list for a jump/branch to `target`: one Value per
 /// block parameter, taken from the current `local_vals`.
 fn block_param_args(
+    builder: &mut FunctionBuilder,
     block_params: &HashMap<mir::BlockId, Vec<u32>>,
     target: &mir::BlockId,
     local_vals: &HashMap<u32, Value>,
@@ -880,13 +901,71 @@ fn block_param_args(
         params
             .iter()
             .map(|reg| {
-                let val = *local_vals.get(reg).expect("block param local missing");
+                // Merge params are placed conservatively (every live-in local
+                // that is assigned somewhere). On a path where the local has
+                // not been defined yet the value is never read, so pass nil
+                // rather than aborting compilation.
+                let val = match local_vals.get(reg) {
+                    Some(v) => *v,
+                    None => builder.ins().iconst(types::I64, TAG_NIL_I64),
+                };
                 BlockArg::from(val)
             })
             .collect()
     } else {
         vec![]
     }
+}
+
+/// Immediate dominators over the full control-flow graph (normal edges plus
+/// effect-handler edges), using the Cooper-Harvey-Kennedy iterative
+/// algorithm. `rpo` must be a reverse post-order starting at the entry.
+/// Unreachable blocks are absent from the result.
+fn compute_idoms(
+    rpo: &[mir::BlockId],
+    preds: &HashMap<mir::BlockId, Vec<mir::BlockId>>,
+) -> HashMap<mir::BlockId, mir::BlockId> {
+    let mut idom: HashMap<mir::BlockId, mir::BlockId> = HashMap::new();
+    let Some(&entry) = rpo.first() else {
+        return idom;
+    };
+    let pos: HashMap<mir::BlockId, usize> = rpo.iter().enumerate().map(|(i, b)| (*b, i)).collect();
+    idom.insert(entry, entry);
+    let intersect =
+        |idom: &HashMap<mir::BlockId, mir::BlockId>, mut a: mir::BlockId, mut b: mir::BlockId| {
+            while a != b {
+                while pos[&a] > pos[&b] {
+                    a = idom[&a];
+                }
+                while pos[&b] > pos[&a] {
+                    b = idom[&b];
+                }
+            }
+            a
+        };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &rpo[1..] {
+            let mut new_idom: Option<mir::BlockId> = None;
+            for &p in preds.get(&b).map(|v| v.as_slice()).unwrap_or(&[]) {
+                if !pos.contains_key(&p) || !idom.contains_key(&p) {
+                    continue;
+                }
+                new_idom = Some(match new_idom {
+                    None => p,
+                    Some(cur) => intersect(&idom, p, cur),
+                });
+            }
+            if let Some(n) = new_idom {
+                if idom.get(&b) != Some(&n) {
+                    idom.insert(b, n);
+                    changed = true;
+                }
+            }
+        }
+    }
+    idom
 }
 // ---------------------------------------------------------------------------
 // Main entry point: compile a MIR function to a native function pointer
@@ -899,6 +978,72 @@ pub enum CompileMode {
     Boxed,
     /// Raw i64 for Int types — faster, but requires type knowledge at call sites.
     Unboxed,
+}
+
+/// Direct call targets of a function: `Call(Index(n))` and calls through a
+/// local bound to a statically-known uncaptured closure of function `n`.
+pub fn direct_call_targets(func: &mir::Function) -> Vec<usize> {
+    let mut closure_locals: HashMap<u32, usize> = HashMap::new();
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            if let mir::Stmt::Assign {
+                dst,
+                op: mir::RValue::Closure { func: f, captures },
+            } = stmt
+            {
+                if captures.is_empty() {
+                    closure_locals.insert(dst.0, *f);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            if let mir::Stmt::Assign {
+                op: mir::RValue::Call { func: f, .. },
+                ..
+            } = stmt
+            {
+                match f {
+                    mir::FuncRef::Index(n) => out.push(*n),
+                    mir::FuncRef::Local(id) => {
+                        if let Some(&n) = closure_locals.get(&id.0) {
+                            out.push(n);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Module-level unboxed eligibility: `is_all_int` for each function, then
+/// iterated so that a function stays unboxed only if every function it calls
+/// directly is unboxed too. An unboxed caller passes raw Ints and reads a raw
+/// result, so it must call the callee's unboxed variant; a boxed callee would
+/// misread the raw arguments (e.g. a raw 3 decoded as a subnormal float) and
+/// return a tagged value the caller treats as a raw Int.
+pub fn unboxed_eligibility(functions: &[mir::Function]) -> Vec<bool> {
+    let mut ok: Vec<bool> = functions.iter().map(is_all_int).collect();
+    let targets: Vec<Vec<usize>> = functions.iter().map(direct_call_targets).collect();
+    loop {
+        let mut changed = false;
+        for i in 0..functions.len() {
+            if ok[i]
+                && targets[i]
+                    .iter()
+                    .any(|&t| !ok.get(t).copied().unwrap_or(false))
+            {
+                ok[i] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            return ok;
+        }
+    }
 }
 
 /// Check whether a function is eligible for unboxed compilation:
@@ -929,13 +1074,17 @@ pub fn is_all_int(func: &mir::Function) -> bool {
         }
     }
     // PerformAsync routes boxed argument values to the runtime's async-effect
-    // dispatcher; an unboxed (raw) Int argument would be misread there.
+    // dispatcher; an unboxed (raw) Int argument would be misread there. The
+    // same holds for builtin `perform` (IO, Int, String, ...), which calls
+    // `nulang_aot_perform_N` with NaN-tagged arguments and returns a tagged
+    // value: a raw Int 3 passed to `Int.to_string` was read as a subnormal
+    // float and printed "0".
     for block in &func.blocks {
         for stmt in &block.stmts {
             if matches!(
                 stmt,
                 mir::Stmt::Assign {
-                    op: mir::RValue::PerformAsync { .. },
+                    op: mir::RValue::PerformAsync { .. } | mir::RValue::Perform { .. },
                     ..
                 }
             ) {
@@ -1780,11 +1929,24 @@ pub fn compile_mir_function_body(
             Vec<(cranelift::prelude::Block, u32)>,
         > = HashMap::new();
 
+        // Each block starts from the local->value environment at the END of
+        // its immediate dominator (plus its own block params). A single map
+        // shared across blocks in RPO leaks values from sibling blocks (e.g.
+        // the `then` arm's assignment into the `else` arm or the join),
+        // which do not dominate the reader and fail CLIF verification.
+        let idoms = compute_idoms(&block_order, &preds);
+        let mut env_at_end: HashMap<mir::BlockId, HashMap<u32, Value>> = HashMap::new();
+
         // Compile blocks in topological order.
         for &bid in &block_order {
             let block = &mir_func.blocks[bid.0 as usize];
             let clif_block = block_map[&bid];
             builder.switch_to_block(clif_block);
+            if block.id != mir_func.entry {
+                if let Some(env) = idoms.get(&bid).and_then(|d| env_at_end.get(d)) {
+                    local_vals = env.clone();
+                }
+            }
 
             // Read block parameters into local_vals for non-entry blocks.
             if block.id != mir_func.entry {
@@ -1837,6 +1999,7 @@ pub fn compile_mir_function_body(
                 block.id,
                 &handler_continuations,
             )?;
+            env_at_end.insert(bid, local_vals.clone());
         }
 
         builder.seal_all_blocks();

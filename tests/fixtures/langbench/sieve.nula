@@ -1,0 +1,35 @@
+fn run_sieve(limit: Int) -> Int {
+    let max_k = (limit - 1) >> 1
+    let nbytes = (max_k >> 3) + 1
+    let bits = perform Array.new(nbytes, 0)
+    var k = 1
+    var go = true
+    while go {
+        let p = (k << 1) + 1
+        if p * p > limit then { go = false } else {
+            let bk = (bits[k >> 3] >> (k & 7)) & 1
+            if bk == 0 then {
+                var j = (p * p - 1) >> 1
+                while j <= max_k {
+                    bits[j >> 3] = bits[j >> 3] ||| (1 << (j & 7))
+                    j = j + p
+                }
+            } else { unit }
+            k = k + 1
+        }
+    }
+    var count = 1
+    var xsum = 2
+    var m = 1
+    while m <= max_k {
+        let bm = (bits[m >> 3] >> (m & 7)) & 1
+        if bm == 0 then {
+            count = count + 1
+            xsum = xsum ^ ((m << 1) + 1)
+        } else { unit }
+        m = m + 1
+    }
+    perform IO.print("RESULT=" + perform Int.to_string(count) + ":" + perform Int.to_string(xsum))
+    count
+}
+run_sieve(100000000)
