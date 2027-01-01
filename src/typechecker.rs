@@ -978,16 +978,34 @@ fn var_subst(v: TypeVar, t: &Type, span: Span) -> NuResult<Substitution> {
     match t {
         Type::Skolem(_) => Ok(vec![(v, t.clone())]),
         Type::Var(v2) if *v2 == v => Ok(vec![]), // t = t
-        // `v` appears inside `t` only under a variant constructor: `t` is an
-        // unrolling of the recursive type that `v` stands for (the parser
-        // expands `type Tree = Leaf | Node((Tree, Tree))` one level and
-        // leaves the inner `Tree` as a variable). The two are already equal,
-        // so record nothing. Binding `v := ... v ...` would make the
-        // substitution cyclic, and applying or unifying through it recurses
-        // forever: a stack overflow for any recursive function that passes
-        // its own result straight to a constructor, such as
+        // `v` stands for a recursive type inside its own declaration (the
+        // parser unrolls `type Tree = Leaf | Node((Tree, Tree))` one level
+        // and leaves the inner `Tree` as this placeholder), and `t` is an
+        // unrolling of that type. The two are already equal, so record
+        // nothing. Binding `v := ... v ...` would make the substitution
+        // cyclic, and applying or unifying through it recursed forever: a
+        // stack overflow for any recursive function that passes its own
+        // result straight to a constructor, such as
         // `fn mk(d) = if d > 0 then Node((mk(d - 1), Leaf)) else Leaf`.
-        t if !occurs_in(v, t) && occurs_under_variant(v, t) => Ok(vec![]),
+        t if v.is_recursive_placeholder() && !occurs_in(v, t) && occurs_under_variant(v, t) => {
+            Ok(vec![])
+        }
+        // An ordinary inference variable equal to a variant that contains it
+        // (`x` unified with `Some(x)`) is an infinite type. `occurs_in`
+        // skips variants so that recursive declarations type-check, so
+        // reject this case here instead of building a cyclic substitution.
+        t if !occurs_in(v, t) && occurs_under_variant(v, t) => Err(NuError::TypeError {
+            msg: format!(
+                "Infinite type: a value would have to contain itself, as when one \
+                 branch returns `x` and another returns a constructor applied to `x`. \
+                 (Type variable {} occurs in {})",
+                v, t
+            ),
+            span,
+            expected_type: None,
+            found_type: None,
+            similar_names: None,
+        }),
         t => {
             if occurs_in(v, t) {
                 return Err(NuError::TypeError {
@@ -4126,6 +4144,11 @@ impl TypeChecker {
             .difference(&ctx_fv)
             .copied()
             .filter(|v| !ref_fv.contains(v))
+            // A recursive type's placeholder names that one type everywhere
+            // it appears; generalizing it would turn the inner `Tree` of a
+            // constructor's payload into a fresh unconstrained variable at
+            // every use.
+            .filter(|v| !v.is_recursive_placeholder())
             .collect();
         // Skolem vars are always generalized (they represent type params).
         gen_vars.extend(skolem_vars);
@@ -5601,6 +5624,21 @@ mod tests {
             let src = format!("{tree}{body}\n");
             assert!(check_src(&src).is_err(), "should be rejected: {body}");
         }
+    }
+
+    #[test]
+    fn test_variable_equal_to_variant_containing_it_is_rejected() {
+        // `x` and `Some(x)` cannot have the same type. Before, this either
+        // overflowed the stack or, with a blanket skip for variant-guarded
+        // occurrences, type-checked `f(false, 1) + 2` as Int.
+        let src = "type Option[T] = None | Some(T)\n\
+                   fn f(b: Bool, x) { if b then x else Some(x) }\n\
+                   f(false, 1) + 2\n";
+        assert!(check_src(src).is_err());
+        let ok = "type Option[T] = None | Some(T)\n\
+                  fn g(b: Bool, x) { if b then Some(x) else None }\n\
+                  g(true, 1)\n";
+        assert!(check_src(ok).is_ok());
     }
 
     #[test]

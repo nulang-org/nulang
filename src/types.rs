@@ -30,7 +30,36 @@ impl TypeVar {
     pub fn fresh() -> Self {
         TypeVar(TYPE_VAR_COUNTER.fetch_add(1, Ordering::Relaxed))
     }
+
+    /// A fresh variable that stands for a recursive type declaration inside
+    /// its own body (the inner `Tree` in
+    /// `type Tree = Leaf | Node((Tree, Tree))`). The parser unrolls such a
+    /// declaration one level and leaves this variable at the recursion
+    /// point; the type checker may treat it as equal to any unrolling of the
+    /// type it names, but must not do so for ordinary inference variables.
+    pub fn fresh_recursive_placeholder() -> Self {
+        let tv = Self::fresh();
+        RECURSIVE_TYPE_PLACEHOLDERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tv.0);
+        tv
+    }
+
+    /// Whether this variable came from [`TypeVar::fresh_recursive_placeholder`].
+    pub fn is_recursive_placeholder(self) -> bool {
+        RECURSIVE_TYPE_PLACEHOLDERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&self.0)
+    }
 }
+
+/// Ids of recursive-type placeholder variables. Variable ids are unique per
+/// process, so the set never mislabels an ordinary variable; it grows by one
+/// entry per recursive type name a parser resolves.
+static RECURSIVE_TYPE_PLACEHOLDERS: std::sync::Mutex<std::collections::BTreeSet<u64>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 impl Region {
     pub fn fresh() -> Region {
