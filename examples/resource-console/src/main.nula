@@ -1,0 +1,47 @@
+import stdlib::web::html
+import stdlib::web::types
+
+app "resource-console" {
+    route "GET" "/" -> overview
+    route "GET" "/deployments/demo-01" -> deployment
+}
+
+fn shell(heading: String, content: Html) -> Html {
+    document(head([
+        title(heading),
+        el("meta", [("name", text("viewport")), ("content", text("width=device-width, initial-scale=1"))], []),
+        el("link", [("rel", text("stylesheet")), ("href", text("/style.css"))], [])
+    ]), body([
+        el("header", [], [el("nav", [("aria-label", text("Main navigation"))], [el("a", [("href", text("/"))], [text("Resource console")])])]),
+        el("main", [], [el("p", [("class", text("notice"))], [text("Illustrative sandbox fixture — not live runtime data")]), el("h1", [], [text(heading)]), content])
+    ]))
+}
+
+fn column(label: String) -> Html {
+    el("th", [("scope", text("col"))], [text(label)])
+}
+
+fn property(label: String, value: Html) -> Html {
+    el("div", [], [el("dt", [], [text(label)]), el("dd", [], [value])])
+}
+
+@placement(static)
+fn overview() -> Html {
+    shell("Deployments", el("div", [("class", text("table-scroll"))], [el("table", [], [
+        el("caption", [], [text("Example deployments")]),
+        el("thead", [], [el("tr", [], [column("Deployment"), column("Status")])]),
+        el("tbody", [], [el("tr", [], [
+            el("td", [], [el("a", [("href", text("/deployments/demo-01"))], [text("demo-01")])]),
+            el("td", [], [text("Ready (fixture)")])
+        ])])
+    ])]))
+}
+
+@placement(static)
+fn deployment() -> Html {
+    shell("Deployment details", el("section", [], [
+        el("a", [("href", text("/"))], [text("Back to deployments")]),
+        el("h2", [], [text("demo-01")]),
+        el("dl", [], [property("Deployment ID", text("demo-01")), property("Environment", text("Sandbox fixture")), property("Status", text("Ready (fixture)")), property("Started", el("time", [("datetime", text("2026-01-01T00:00:00Z"))], [text("2026-01-01 00:00 UTC")]))])
+    ]))
+}
