@@ -6,7 +6,7 @@ use super::{
     DURABLE_TRANSITION_VERSION,
 };
 use crate::dst::shrink::{minimize_failing_trace, MinimizationStatus};
-use crate::durable_effect::{DurableEffectId, DurableEffectSpec};
+use crate::durable_effect::{DurableEffectId, DurableEffectRecord, DurableEffectSpec};
 use crate::durable_effect_runtime::{
     DurableEffectCoordinator, DurableEffectDispatchDecision, DurableEffectRuntimeError,
 };
@@ -107,6 +107,14 @@ fn replay_receipt_crash(trace: &ReceiptCrashTrace) {
         DurableEffectDispatchDecision::DispatchWithDeduplication { operation_id }
     );
     let provider_response = call_provider(operation_id);
+    assert!(
+        owner
+            .persistence
+            .load_durable_effect(ACTOR_ID, operation_id)
+            .unwrap()
+            .is_some_and(|record| matches!(record.effect(), DurableEffectRecord::Prepared { .. })),
+        "the provider responded while only the prepared intent was durable"
+    );
 
     // The provider replied, but the activation dies before complete().
     // Model stable storage by keeping only the store across the reboot.
