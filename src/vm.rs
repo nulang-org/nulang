@@ -541,6 +541,47 @@ pub(crate) fn new_filled_array(callbacks: &mut dyn ActorVmCallbacks, regs: &[Val
 // mutations.
 const STRBUILDER_HDR: usize = 16;
 
+fn strbuilder_append(
+    callbacks: &mut dyn ActorVmCallbacks,
+    b: *mut u8,
+    bytes: &[u8],
+) -> Option<Value> {
+    let len = unsafe { *(b as *const u64) } as usize;
+    let cap = unsafe { *((b as *const u64).add(1)) } as usize;
+    let needed = len + bytes.len();
+    if needed <= cap {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                b.add(STRBUILDER_HDR).add(len),
+                bytes.len(),
+            );
+            *(b as *mut u64) = needed as u64;
+        }
+        Some(unsafe {
+            /* SAFETY: runtime path receives this pointer from its allocator or from an existing live pointer-tagged Value. */
+            Value::ptr(b)
+        })
+    } else {
+        let new_cap = (cap * 2).max(needed);
+        let new_ptr = callbacks.alloc(STRBUILDER_HDR + new_cap, HeapTypeTag::Raw)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(b.add(STRBUILDER_HDR), new_ptr.add(STRBUILDER_HDR), len);
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                new_ptr.add(STRBUILDER_HDR).add(len),
+                bytes.len(),
+            );
+            *(new_ptr as *mut u64) = needed as u64;
+            *((new_ptr as *mut u64).add(1)) = new_cap as u64;
+        }
+        Some(unsafe {
+            /* SAFETY: runtime path receives this pointer from its allocator or from an existing live pointer-tagged Value. */
+            Value::ptr(new_ptr)
+        })
+    }
+}
+
 pub(crate) fn strbuilder_op(
     callbacks: &mut dyn ActorVmCallbacks,
     constants: &[Constant],
@@ -561,46 +602,44 @@ pub(crate) fn strbuilder_op(
             })
         }
         "push" | "append" => {
-            let b = regs.first()?.as_ptr()?;
-            let s = resolve_value_string_cow(constants, *regs.get(1)?);
-            let len = unsafe { *(b as *const u64) } as usize;
-            let cap = unsafe { *((b as *const u64).add(1)) } as usize;
-            let needed = len + s.len();
-            if needed <= cap {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        s.as_ptr(),
-                        b.add(STRBUILDER_HDR).add(len),
-                        s.len(),
-                    );
-                    *(b as *mut u64) = needed as u64;
-                }
-                Some(unsafe {
-                    /* SAFETY: runtime path receives this pointer from its allocator or from an existing live pointer-tagged Value. */
-                    Value::ptr(b)
-                })
-            } else {
-                let new_cap = (cap * 2).max(needed);
-                let new_ptr = callbacks.alloc(STRBUILDER_HDR + new_cap, HeapTypeTag::Raw)?;
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        b.add(STRBUILDER_HDR),
-                        new_ptr.add(STRBUILDER_HDR),
-                        len,
-                    );
-                    std::ptr::copy_nonoverlapping(
-                        s.as_ptr(),
-                        new_ptr.add(STRBUILDER_HDR).add(len),
-                        s.len(),
-                    );
-                    *(new_ptr as *mut u64) = needed as u64;
-                    *((new_ptr as *mut u64).add(1)) = new_cap as u64;
-                }
-                Some(unsafe {
-                    /* SAFETY: runtime path receives this pointer from its allocator or from an existing live pointer-tagged Value. */
-                    Value::ptr(new_ptr)
-                })
+            let builder = regs.first()?.as_ptr()?;
+            let text = resolve_value_string_cow(constants, *regs.get(1)?);
+            strbuilder_append(callbacks, builder, text.as_bytes())
+        }
+        "push_int" => {
+            let builder = regs.first()?.as_ptr().filter(|ptr| !ptr.is_null())?;
+            let integer = regs.get(1)?.as_int()?;
+            // SAFETY: a pointer-tagged Value names a live heap allocation.
+            let header = unsafe { &*ActorHeap::header_of(builder) };
+            if header.type_tag != HeapTypeTag::Raw
+                || header.actor_id != callbacks.current_actor_id().unwrap_or(0)
+                || header.payload_size < STRBUILDER_HDR
+            {
+                return None;
             }
+            // SAFETY: the raw payload contains space for both builder words.
+            let (len, cap) = unsafe { (*builder.cast::<u64>(), *builder.cast::<u64>().add(1)) };
+            if len > cap || cap > (header.payload_size - STRBUILDER_HDR) as u64 {
+                return None;
+            }
+
+            // Build the digits from right to left in space for any signed i64.
+            let mut storage = [0; 20];
+            let mut start = storage.len();
+            let mut magnitude = integer.unsigned_abs();
+            loop {
+                start -= 1;
+                storage[start] = b'0' + (magnitude % 10) as u8;
+                magnitude /= 10;
+                if magnitude == 0 {
+                    break;
+                }
+            }
+            if integer < 0 {
+                start -= 1;
+                storage[start] = b'-';
+            }
+            strbuilder_append(callbacks, builder, &storage[start..])
         }
         "to_string" => {
             let b = regs.first()?.as_ptr()?;
@@ -1481,7 +1520,9 @@ impl ActorVmCallbacks for StandaloneVmCallbacks {
                 Some("add_scaled_floats") => {
                     return Some(crate::float_array::add_scaled(self, regs))
                 }
-                Some("quadratic_escape_row") => return Some(crate::quadratic_row::perform(self, regs)),
+                Some("quadratic_escape_row") => {
+                    return Some(crate::quadratic_row::perform(self, regs))
+                }
                 Some("matmul_add") => return Some(crate::float_array::matmul_add(self, regs)),
                 Some("new") => return Some(new_filled_array(self, regs)),
                 Some("set") => {

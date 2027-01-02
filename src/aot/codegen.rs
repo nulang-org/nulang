@@ -1397,10 +1397,14 @@ pub fn compile_mir_function_body(
         for (name, arity) in [
             ("nulang_aot_byte_at", 2),
             ("nulang_aot_ascii_digit_chunk", 3),
+            ("nulang_aot_json_next_token", 2),
+            ("nulang_aot_json_quoted_span", 2),
+            ("nulang_aot_json_fixed_number", 2),
             ("nulang_aot_find_either_byte", 4),
             ("nulang_aot_wide_float_update", 6),
             ("nulang_aot_int_text", 1),
             ("nulang_aot_builder_push", 2),
+            ("nulang_aot_builder_push_int", 2),
         ] {
             let mut sig = module.make_signature();
             sig.params
@@ -2541,6 +2545,9 @@ fn compile_stmt(
                 type_meta,
                 float_typed,
                 !unboxed_pairs,
+                // Native continuation lowering threads live values across the
+                // original MIR edges. Keep those edges for handled functions.
+                handler_tables.is_empty(),
                 helpers,
                 call_targets,
                 closure_targets,
@@ -2670,6 +2677,7 @@ fn compile_rvalue(
     type_meta: &TypeMetadata,
     float_typed: &[bool],
     inline_scalar_math: bool,
+    allow_scalar_branches: bool,
     helpers: &HashMap<&str, FuncRef>,
     call_targets: &HashMap<usize, FuncRef>,
     closure_targets: &mut HashMap<u32, usize>,
@@ -2694,8 +2702,8 @@ fn compile_rvalue(
                 .ok_or_else(|| AotCompileError::Internal(format!("uninitialized local {}", id.0)))
         }
         mir::RValue::Binary(op, lhs, rhs) => compile_binary(
-            builder, *op, *lhs, *rhs, type_meta, float_typed, inline_scalar_math, helpers, local_vals,
-            mode,
+            builder, *op, *lhs, *rhs, type_meta, float_typed, inline_scalar_math,
+            allow_scalar_branches, helpers, local_vals, mode,
         ),
 
         mir::RValue::Unary(op, operand) => {
@@ -2891,9 +2899,13 @@ fn compile_rvalue(
             }
             let direct_helper = match (effect.as_str(), op.as_str(), arg_vals.len()) {
                 ("String", "ascii_digit_chunk", 3) => Some("nulang_aot_ascii_digit_chunk"),
+                ("String", "json_next_token", 2) => Some("nulang_aot_json_next_token"),
+                ("String", "json_quoted_span", 2) => Some("nulang_aot_json_quoted_span"),
+                ("String", "json_fixed_number", 2) => Some("nulang_aot_json_fixed_number"),
                 ("String", "find_either_byte", 4) => Some("nulang_aot_find_either_byte"),
                 ("Int", "to_string", 1) if inline_scalar_math => Some("nulang_aot_int_text"),
                 ("StrBuilder", "push", 2) => Some("nulang_aot_builder_push"),
+                ("StrBuilder", "push_int", 2) => Some("nulang_aot_builder_push_int"),
                 _ => None,
             };
             if let Some(helper) = direct_helper {
@@ -3342,6 +3354,7 @@ fn compile_rvalue(
                     type_meta,
                     &[],
                     inline_scalar_math,
+                    allow_scalar_branches,
                     helpers,
                     call_targets,
                     closure_targets,
@@ -3521,6 +3534,95 @@ fn compile_const(
 // Binary operation emission
 // ---------------------------------------------------------------------------
 
+fn emit_int_or_zero(builder: &mut FunctionBuilder, value: Value, known_int: bool) -> Value {
+    let integer = emit_sext48(builder, value);
+    if known_int {
+        return integer;
+    }
+    use crate::value_layout::{TAG_INT, TAG_MASK};
+    let tag = builder.ins().band_imm(value, TAG_MASK as i64);
+    let is_int = builder.ins().icmp_imm(IntCC::Equal, tag, TAG_INT as i64);
+    let zero = builder.ins().iconst(types::I64, 0);
+    builder.ins().select(is_int, integer, zero)
+}
+
+/// Keep ordinary boxed integers on the native path while leaving mixed and
+/// nil-capable operands to the existing runtime semantics.
+fn compile_guarded_int_binary(
+    builder: &mut FunctionBuilder,
+    op: crate::ast::BinOp,
+    lhs: Value,
+    rhs: Value,
+    helpers: &HashMap<&str, FuncRef>,
+) -> Option<AotResult<Value>> {
+    use crate::ast::BinOp;
+    use crate::value_layout::{TAG_INT, TAG_MASK};
+
+    let (helper, condition) = match op {
+        BinOp::Add => ("nulang_iadd", None),
+        BinOp::Eq => ("nulang_icmp_eq", Some(IntCC::Equal)),
+        BinOp::Ne => ("nulang_icmp_eq", Some(IntCC::NotEqual)),
+        BinOp::Lt => ("nulang_icmp_lt", Some(IntCC::SignedLessThan)),
+        BinOp::Le => ("nulang_icmp_le", Some(IntCC::SignedLessThanOrEqual)),
+        BinOp::Gt => ("nulang_icmp_gt", Some(IntCC::SignedGreaterThan)),
+        BinOp::Ge => ("nulang_icmp_ge", Some(IntCC::SignedGreaterThanOrEqual)),
+        _ => return None,
+    };
+
+    let is_int = |builder: &mut FunctionBuilder, value| {
+        let tag = builder.ins().band_imm(value, TAG_MASK as i64);
+        builder.ins().icmp_imm(IntCC::Equal, tag, TAG_INT as i64)
+    };
+    let lhs_is_int = is_int(builder, lhs);
+    let rhs_is_int = is_int(builder, rhs);
+    let both_int = builder.ins().band(lhs_is_int, rhs_is_int);
+
+    let native = builder.create_block();
+    let fallback = builder.create_block();
+    let done = builder.create_block();
+    builder.set_cold_block(fallback);
+    builder.append_block_param(done, types::I64);
+    builder.ins().brif(both_int, native, &[], fallback, &[]);
+
+    builder.switch_to_block(native);
+    builder.seal_block(native);
+    let value = match condition {
+        Some(cc @ (IntCC::Equal | IntCC::NotEqual)) => {
+            let cmp = builder.ins().icmp(cc, lhs, rhs);
+            emit_tag_bool(builder, cmp)
+        }
+        Some(cc) => {
+            let left = emit_sext48(builder, lhs);
+            let right = emit_sext48(builder, rhs);
+            let cmp = builder.ins().icmp(cc, left, right);
+            emit_tag_bool(builder, cmp)
+        }
+        None => {
+            // The two tags only affect bits discarded by emit_tag_int.
+            let sum = builder.ins().iadd(lhs, rhs);
+            emit_tag_int(builder, sum)
+        }
+    };
+    builder.ins().jump(done, &[BlockArg::Value(value)]);
+
+    builder.switch_to_block(fallback);
+    builder.seal_block(fallback);
+    let result = call_helper(builder, helpers, helper, &[lhs, rhs]).and_then(|value| {
+        if op == BinOp::Ne {
+            call_helper(builder, helpers, "nulang_not", &[value])
+        } else {
+            Ok(value)
+        }
+    });
+    let result = result.map(|value| {
+        builder.ins().jump(done, &[BlockArg::Value(value)]);
+        builder.switch_to_block(done);
+        builder.seal_block(done);
+        builder.block_params(done)[0]
+    });
+    Some(result)
+}
+
 fn compile_binary(
     builder: &mut FunctionBuilder,
     op: crate::ast::BinOp,
@@ -3529,6 +3631,7 @@ fn compile_binary(
     type_meta: &TypeMetadata,
     float_typed: &[bool],
     inline_scalar_math: bool,
+    allow_scalar_branches: bool,
     helpers: &HashMap<&str, FuncRef>,
     local_vals: &HashMap<u32, Value>,
     mode: CompileMode,
@@ -3634,6 +3737,18 @@ fn compile_binary(
         };
         if let Some(value) = raw {
             return Ok(value);
+        }
+    }
+
+    let lhs_int = type_meta.is_known(lhs_reg_usize, KnownType::Int);
+    let rhs_int = type_meta.is_known(rhs_reg_usize, KnownType::Int);
+    if mode == CompileMode::Boxed
+        && inline_scalar_math
+        && allow_scalar_branches
+        && !(lhs_int && rhs_int)
+    {
+        if let Some(result) = compile_guarded_int_binary(builder, op, lhs_val, rhs_val, helpers) {
+            return result;
         }
     }
 
@@ -3802,75 +3917,19 @@ fn compile_binary(
         }
         BinOp::And => call_helper(builder, helpers, "nulang_and", &[lhs_val, rhs_val]),
         BinOp::Or => call_helper(builder, helpers, "nulang_or", &[lhs_val, rhs_val]),
-        BinOp::BitAnd => {
-            if type_meta.both_known(lhs_reg_usize, rhs_reg_usize, KnownType::Int) {
-                if mode == CompileMode::Unboxed {
-                    Ok(builder.ins().band(lhs_val, rhs_val))
-                } else {
-                    let l = emit_sext48(builder, lhs_val);
-                    let r = emit_sext48(builder, rhs_val);
-                    let result = builder.ins().band(l, r);
-                    Ok(emit_tag_int(builder, result))
-                }
-            } else {
-                call_helper(builder, helpers, "nulang_bitand", &[lhs_val, rhs_val])
-            }
-        }
-        BinOp::BitOr => {
-            if type_meta.both_known(lhs_reg_usize, rhs_reg_usize, KnownType::Int) {
-                if mode == CompileMode::Unboxed {
-                    Ok(builder.ins().bor(lhs_val, rhs_val))
-                } else {
-                    let l = emit_sext48(builder, lhs_val);
-                    let r = emit_sext48(builder, rhs_val);
-                    let result = builder.ins().bor(l, r);
-                    Ok(emit_tag_int(builder, result))
-                }
-            } else {
-                call_helper(builder, helpers, "nulang_bitor", &[lhs_val, rhs_val])
-            }
-        }
-        BinOp::BitXor => {
-            if type_meta.both_known(lhs_reg_usize, rhs_reg_usize, KnownType::Int) {
-                if mode == CompileMode::Unboxed {
-                    Ok(builder.ins().bxor(lhs_val, rhs_val))
-                } else {
-                    let l = emit_sext48(builder, lhs_val);
-                    let r = emit_sext48(builder, rhs_val);
-                    let result = builder.ins().bxor(l, r);
-                    Ok(emit_tag_int(builder, result))
-                }
-            } else {
-                call_helper(builder, helpers, "nulang_xor", &[lhs_val, rhs_val])
-            }
-        }
-        BinOp::Shl => {
-            if type_meta.both_known(lhs_reg_usize, rhs_reg_usize, KnownType::Int) {
-                if mode == CompileMode::Unboxed {
-                    Ok(builder.ins().ishl(lhs_val, rhs_val))
-                } else {
-                    let l = emit_sext48(builder, lhs_val);
-                    let r = emit_sext48(builder, rhs_val);
-                    let result = builder.ins().ishl(l, r);
-                    Ok(emit_tag_int(builder, result))
-                }
-            } else {
-                call_helper(builder, helpers, "nulang_shl", &[lhs_val, rhs_val])
-            }
-        }
-        BinOp::Shr => {
-            if type_meta.both_known(lhs_reg_usize, rhs_reg_usize, KnownType::Int) {
-                if mode == CompileMode::Unboxed {
-                    Ok(builder.ins().sshr(lhs_val, rhs_val))
-                } else {
-                    let l = emit_sext48(builder, lhs_val);
-                    let r = emit_sext48(builder, rhs_val);
-                    let result = builder.ins().sshr(l, r);
-                    Ok(emit_tag_int(builder, result))
-                }
-            } else {
-                call_helper(builder, helpers, "nulang_shr", &[lhs_val, rhs_val])
-            }
+        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+            // As in the VM, a non-integer operand contributes zero.
+            let left = emit_int_or_zero(builder, lhs_val, lhs_int);
+            let right = emit_int_or_zero(builder, rhs_val, rhs_int);
+            let result = match op {
+                BinOp::BitAnd => builder.ins().band(left, right),
+                BinOp::BitOr => builder.ins().bor(left, right),
+                BinOp::BitXor => builder.ins().bxor(left, right),
+                BinOp::Shl => builder.ins().ishl(left, right),
+                BinOp::Shr => builder.ins().sshr(left, right),
+                _ => unreachable!(),
+            };
+            Ok(emit_tag_int(builder, result))
         }
         BinOp::Pow => call_helper(builder, helpers, "nulang_pow", &[lhs_val, rhs_val]),
         BinOp::Assign => Err(AotCompileError::Unsupported(
@@ -5092,6 +5151,53 @@ mod tests {
     fn aot_compile_source(source: &str) -> crate::aot::AotModule {
         let mir_module = compile_source_mir(source);
         crate::aot::AotModule::compile(&mir_module).expect("AOT compile")
+    }
+
+    #[test]
+    fn test_aot_boxed_int_fast_path_and_dynamic_fallback() {
+        let aot = aot_compile_source(
+            r#"
+            fn main() {
+                let minimum = -140737488355327 - 1
+                let ints = [minimum, -3, 3, 140737488355327]
+                let texts = ["prefix", "suffix"]
+                let left = ints[1]
+                let right = ints[2]
+                let wrapped = ints[3] + right
+                let expected = ints[0] + 2
+                if left < right && right > left && left <= left && right >= right &&
+                   left != right && right == 3 && wrapped == expected &&
+                   (ints[9] & right) == 0 && (left >> right) == -1 &&
+                   (right << ints[9]) == right &&
+                   (texts[0] + texts[1]) == "prefixsuffix" && ints[9] + right == 3
+                then 1 else 0
+            }
+            "#,
+        );
+        let raw = aot.run().expect("native run");
+        assert_eq!(unsafe { crate::vm::Value::from_raw(raw) }.as_int(), Some(1));
+    }
+
+    #[test]
+    fn test_aot_builder_appends_int_across_growth() {
+        let aot = aot_compile_source(
+            r#"
+            fn main() {
+                var builder = perform StrBuilder.new()
+                builder = perform StrBuilder.push(builder, "integer payload values: ")
+                builder = perform StrBuilder.push_int(builder, 0)
+                builder = perform StrBuilder.push(builder, ",")
+                builder = perform StrBuilder.push_int(builder, -140737488355327 - 1)
+                builder = perform StrBuilder.push(builder, ",")
+                builder = perform StrBuilder.push_int(builder, 140737488355327)
+                let text = perform StrBuilder.to_string(builder)
+                if text == "integer payload values: 0,-140737488355328,140737488355327"
+                then 1 else 0
+            }
+            "#,
+        );
+        let raw = aot.run().expect("native run");
+        assert_eq!(unsafe { crate::vm::Value::from_raw(raw) }.as_int(), Some(1));
     }
 
     #[test]

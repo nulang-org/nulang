@@ -1986,6 +1986,18 @@ fn register_runtime_helpers(builder: &mut JITBuilder) {
         "nulang_aot_ascii_digit_chunk",
         nulang_aot_ascii_digit_chunk as *const u8,
     );
+    builder.symbol(
+        "nulang_aot_json_next_token",
+        nulang_aot_json_next_token as *const u8,
+    );
+    builder.symbol(
+        "nulang_aot_json_quoted_span",
+        nulang_aot_json_quoted_span as *const u8,
+    );
+    builder.symbol(
+        "nulang_aot_json_fixed_number",
+        nulang_aot_json_fixed_number as *const u8,
+    );
     builder.symbol("nulang_aot_byte_at", aot_byte_at as *const u8);
     builder.symbol(
         "nulang_aot_find_either_byte",
@@ -1999,6 +2011,10 @@ fn register_runtime_helpers(builder: &mut JITBuilder) {
     builder.symbol(
         "nulang_aot_builder_push",
         nulang_aot_builder_push as *const u8,
+    );
+    builder.symbol(
+        "nulang_aot_builder_push_int",
+        nulang_aot_builder_push_int as *const u8,
     );
 }
 
@@ -2033,15 +2049,24 @@ unsafe extern "C" fn nulang_aot_int_text(raw: u64) -> u64 {
 
 #[no_mangle]
 unsafe extern "C" fn nulang_aot_builder_push(builder: u64, text: u64) -> u64 {
-    let args = [builder, text].map(|raw| unsafe { crate::vm::Value::from_bits(raw) });
+    aot_builder_append(builder, text, "push")
+}
+
+#[no_mangle]
+unsafe extern "C" fn nulang_aot_builder_push_int(builder: u64, integer: u64) -> u64 {
+    aot_builder_append(builder, integer, "push_int")
+}
+
+fn aot_builder_append(builder: u64, value: u64, op: &str) -> u64 {
+    let args = [builder, value].map(|raw| unsafe { crate::vm::Value::from_bits(raw) });
     unsafe {
         crate::jit::runtime::try_with_callbacks(|cb| {
-            crate::vm::strbuilder_op(cb, aot_module_constants(), "push", &args)
+            crate::vm::strbuilder_op(cb, aot_module_constants(), op, &args)
         })
     }
     .flatten()
     .unwrap_or_else(|| {
-        crate::jit::runtime::aot_set_pending_error("Unhandled effect: 'StrBuilder.push'".into());
+        crate::jit::runtime::aot_set_pending_error(format!("Unhandled effect: 'StrBuilder.{op}'"));
         crate::vm::Value::nil()
     })
     .as_raw()
@@ -2053,6 +2078,63 @@ unsafe extern "C" fn nulang_aot_ascii_digit_chunk(text: u64, start: u64, limit: 
     let [text, start, limit] =
         [text, start, limit].map(|bits| unsafe { crate::vm::Value::from_bits(bits) });
     crate::string_bytes::ascii_digit_chunk(aot_module_constants(), text, start, limit).as_raw()
+}
+
+#[no_mangle]
+unsafe extern "C" fn nulang_aot_json_next_token(text: u64, start: u64) -> u64 {
+    // SAFETY: these boxed values come from native code.
+    let [text, start] = [text, start].map(|raw| unsafe { crate::vm::Value::from_bits(raw) });
+    let constants = if text.is_string() {
+        aot_module_constants()
+    } else {
+        &[]
+    };
+    crate::string_bytes::scan_at(
+        constants,
+        text,
+        start,
+        -1,
+        crate::json_lex::next_token,
+    )
+    .as_raw()
+}
+
+#[no_mangle]
+unsafe extern "C" fn nulang_aot_json_quoted_span(text: u64, start: u64) -> u64 {
+    // SAFETY: these boxed values come from native code.
+    let [text, start] = [text, start].map(|raw| unsafe { crate::vm::Value::from_bits(raw) });
+    let constants = if text.is_string() {
+        aot_module_constants()
+    } else {
+        &[]
+    };
+    crate::string_bytes::scan_at(
+        constants,
+        text,
+        start,
+        0,
+        crate::json_lex::quoted_span,
+    )
+    .as_raw()
+}
+
+#[no_mangle]
+unsafe extern "C" fn nulang_aot_json_fixed_number(text: u64, start: u64) -> u64 {
+    // SAFETY: these boxed values come from native code.
+    let [text, start] = [text, start].map(|raw| unsafe { crate::vm::Value::from_bits(raw) });
+    let constants = if text.is_string() {
+        aot_module_constants()
+    } else {
+        &[]
+    };
+    crate::string_bytes::scan_at(
+        constants,
+        text,
+        start,
+        0,
+        crate::json_lex::fixed_number,
+    )
+    .as_raw()
 }
 
 unsafe extern "C" fn aot_byte_at(text: u64, index: u64) -> u64 {

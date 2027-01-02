@@ -75,7 +75,7 @@ pub(crate) fn ascii_digit_chunk(
     Value::int(read().unwrap_or(0))
 }
 
-fn digit_chunk(tail: &[u8], limit: usize) -> i64 {
+pub(crate) fn digit_chunk(tail: &[u8], limit: usize) -> i64 {
     #[cfg(target_arch = "x86_64")]
     if tail.len() >= 8 && std::is_x86_feature_detected!("ssse3") {
         // SAFETY: detection guarantees SSSE3 and eight bytes are readable.
@@ -123,6 +123,21 @@ unsafe fn digit_chunk_simd(tail: &[u8], limit: usize) -> i64 {
     ((lo * 10_000 + hi) << 4) | count as i64
 }
 
+#[inline]
+pub(crate) fn scan_at(
+    constants: &[Constant],
+    text: Value,
+    start: Value,
+    fallback: i64,
+    scan: impl FnOnce(&[u8], usize) -> i64,
+) -> Value {
+    let result = start
+        .as_int()
+        .and_then(|offset| usize::try_from(offset).ok())
+        .and_then(|offset| with_bytes(constants, text, |bytes| scan(bytes, offset)));
+    Value::int(result.unwrap_or(fallback))
+}
+
 pub(crate) fn perform(constants: &[Constant], op: Option<&str>, args: &[Value]) -> Option<Value> {
     match (op?, args) {
         ("byte_at", [text, index, ..]) => Some(byte_at(constants, *text, *index)),
@@ -132,6 +147,27 @@ pub(crate) fn perform(constants: &[Constant], op: Option<&str>, args: &[Value]) 
         ("ascii_digit_chunk", [text, start, limit, ..]) => {
             Some(ascii_digit_chunk(constants, *text, *start, *limit))
         }
+        ("json_next_token", [text, start, ..]) => Some(scan_at(
+            constants,
+            *text,
+            *start,
+            -1,
+            crate::json_lex::next_token,
+        )),
+        ("json_quoted_span", [text, start, ..]) => Some(scan_at(
+            constants,
+            *text,
+            *start,
+            0,
+            crate::json_lex::quoted_span,
+        )),
+        ("json_fixed_number", [text, start, ..]) => Some(scan_at(
+            constants,
+            *text,
+            *start,
+            0,
+            crate::json_lex::fixed_number,
+        )),
         _ => None,
     }
 }
