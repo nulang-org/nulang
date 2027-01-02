@@ -21,6 +21,8 @@ Tagged releases publish checksummed archives on [GitHub Releases](https://github
 
 Download the archive **and matching `.sha256` file** from the same tagged release. Choose the archive for your operating system and CPU architecture.
 
+Starting with v0.1.3, the archive also includes `stdlib/`, `nulang-sdk/README.md`, and a durable job example with a process-restart check. Keep `stdlib/` beside the installed executable so programs can import the bundled modules.
+
 ### Linux example (x86_64)
 
 From the directory containing the downloaded files:
@@ -30,6 +32,7 @@ sha256sum -c nulang-linux-x86_64.tar.gz.sha256
 tar xzf nulang-linux-x86_64.tar.gz
 mkdir -p "$HOME/.local/bin"
 install -m 0755 nulang-linux-x86_64 "$HOME/.local/bin/nulang"
+if [ -d stdlib ]; then cp -R stdlib "$HOME/.local/bin/"; fi
 "$HOME/.local/bin/nulang" --eval 'perform IO.print("Hello, Nulang!")'
 ```
 
@@ -44,6 +47,7 @@ shasum -a 256 -c nulang-macos-aarch64.tar.gz.sha256
 tar xzf nulang-macos-aarch64.tar.gz
 mkdir -p "$HOME/.local/bin"
 install -m 0755 nulang-macos-aarch64 "$HOME/.local/bin/nulang"
+if [ -d stdlib ]; then cp -R stdlib "$HOME/.local/bin/"; fi
 "$HOME/.local/bin/nulang" --eval 'perform IO.print("Hello, Nulang!")'
 ```
 
@@ -59,17 +63,17 @@ Rename-Item .\nulang-windows-x86_64 nulang.exe
 .\nulang.exe --eval 'perform IO.print("Hello, Nulang!")'
 ```
 
-The release archive contains a platform-qualified executable that must be renamed `nulang.exe`. Move it to a dedicated folder on your `PATH` if you want to invoke `nulang` from other directories.
+The release archive contains a platform-qualified executable that must be renamed `nulang.exe`. Add its folder to your `PATH` to invoke `nulang` from other directories.
 
-**Platform library requirements:** The prebuilt archives contain an executable, not an isolated runtime with every shared library bundled. In an actual October 11, 2026 Linux x86_64 release-build artifact, `readelf -d nulang` identified dependencies on `libpython3.12.so.1.0`, `libssl.so.3`, and `libcrypto.so.3`. On a Linux installation with only Python 3.13, the executable failed to start with `libpython3.12.so.1.0: cannot open shared object file`. Check dependencies before assuming a downloaded binary is portable:
+**Platform library requirements:** The prebuilt executable uses system shared libraries. The public release profile excludes Python interop and CI checks Linux and macOS binaries for Python library dependencies. Older binaries may require the Python ABI they were built against. On Linux, check for missing system libraries with:
 
 ```bash
 ldd "$HOME/.local/bin/nulang" | grep -E 'python|ssl|crypto|not found'
 ```
 
-For a missing dependency, install the matching **system-provided, ABI-compatible** shared library where available, or build Nulang from source for your distribution. **Do not** symlink an incompatible Python library version (for example, Python 3.13 to a Python 3.12 SONAME). For a compiler/runtime build without the Python integration and its linkage, use `cargo build --locked --release --no-default-features`, recognizing that optional features will be unavailable. The specific shared-library dependencies of macOS and Windows archives may differ; test those binaries on clean supported machines before considering their portability verified.
+For a missing dependency, install the matching **system-provided, ABI-compatible** shared library or build Nulang from source for your distribution. To build the public CLI profile from source, use `cargo build --locked --release --no-default-features --features release-cli`.
 
-**Support boundary:** Releases are CI-built for the listed platforms, not guaranteed to start on every distribution or OS revision. Nulang is alpha software, not yet a production compatibility guarantee.
+**Support boundary:** The v0.1.3 release workflow exercises the extracted SDK and the durable job example on hosted CI images for the listed platforms. System library availability can differ across distributions and OS revisions. Nulang is alpha software.
 
 ## Build from source (contributors and custom profiles)
 

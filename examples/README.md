@@ -34,6 +34,9 @@ nulang examples/NN_name.nula
 | 16 | `16_realworld.nula` | Real-world CLI: HTTP fetch, JSON parse, datetime, FS write, env, args | `nulang examples/16_realworld.nula <url>` |
 | 17 | `17_actor_fetcher.nula` | URL fetcher & reporter: Http.get, JSON pattern matching, datetime, FS | `nulang examples/17_actor_fetcher.nula` |
 
+For a worked example of supervised actors and file-backed process recovery,
+see [Durable jobs](durable_jobs/README.md).
+
 ## Notes
 
 - Use `//` for line comments. `--` is NOT a standalone line comment (only valid

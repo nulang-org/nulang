@@ -1008,6 +1008,14 @@ impl crate::vm::ActorVmCallbacks for RuntimeVmCallbacks {
             return rt.perform_grain_builtin(op_name, constants, regs);
         }
         if effect_name == "IO" {
+            // Read in the entry point's VM, outside the actor scheduler.
+            if op_name == Some("read") {
+                let mut input = String::new();
+                return Some(match std::io::stdin().read_line(&mut input) {
+                    Ok(_) => self.alloc_string(input.trim_end_matches(['\r', '\n'])),
+                    Err(_) => crate::vm::Value::nil(),
+                });
+            }
             if let (Some("print") | Some("println"), Some(first)) = (op_name, regs.first()) {
                 let msg = crate::vm::resolve_value_string(constants, *first);
                 println!("{}", msg);
