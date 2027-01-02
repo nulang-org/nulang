@@ -960,7 +960,7 @@ impl Runtime {
     /// multiple times for the same module (later calls are no-ops).
     pub fn register_module_grains(&mut self, module: &crate::bytecode::CodeModule) {
         for meta in &module.actor_metadata {
-            if !meta.is_virtual {
+            if meta.activation_policy() != crate::bytecode::ActorActivation::Virtual {
                 continue;
             }
             if self.grain_registry.contains(&meta.name) {

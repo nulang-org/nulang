@@ -54,14 +54,7 @@ pub enum IdentitySemantics {
     Stable,
 }
 
-/// Activation is actor-specific policy, not an actor role.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ActorActivation {
-    /// The actor/entity is explicitly created or restored by the runtime.
-    Explicit,
-    /// A stable key may transparently hydrate/dehydrate the actor on demand.
-    Virtual,
-}
+pub use crate::bytecode::ActorActivation;
 
 /// Minimal orthogonal execution profile.
 ///
@@ -214,29 +207,29 @@ impl std::fmt::Display for ActorRoleConflict {
 impl std::error::Error for ActorRoleConflict {}
 
 impl crate::hir::ActorDef {
-    /// Return the legacy compatibility role of this lowered actor.
-    ///
-    /// New HIR consumers should prefer this helper to testing the legacy flags
-    /// separately. Once all consumers use it, the flags can be replaced by a
-    /// single role field without changing source-language semantics.
+    /// Project a compatibility role from the surface flags and activation.
     pub fn role(&self) -> Result<ActorRole, ActorRoleConflict> {
-        ActorRole::from_flags(
+        compatibility_role(
             self.is_workflow,
             self.is_agent,
             self.is_organization,
-            self.virtual_,
+            self.activation,
         )
     }
 }
 
 impl crate::bytecode::ActorMeta {
-    /// Return the compatibility role encoded in serialized actor metadata without
-    /// changing the bytecode format.
-    ///
-    /// Keeping this derivation identical to HIR is the first migration step
-    /// toward replacing four serialized booleans with one versioned role
-    /// field in a future format revision.
+    /// Interpret legacy metadata with the original conflict rules. In new
+    /// metadata activation is independent of the specialized surface role.
     pub fn role(&self) -> Result<ActorRole, ActorRoleConflict> {
+        if let Some(activation) = self.activation {
+            return compatibility_role(
+                self.is_workflow,
+                self.is_agent,
+                self.is_organization,
+                activation,
+            );
+        }
         ActorRole::from_flags(
             self.is_workflow,
             self.is_agent,
@@ -244,6 +237,19 @@ impl crate::bytecode::ActorMeta {
             self.is_virtual,
         )
     }
+}
+
+fn compatibility_role(
+    is_workflow: bool,
+    is_agent: bool,
+    is_organization: bool,
+    activation: ActorActivation,
+) -> Result<ActorRole, ActorRoleConflict> {
+    let role = ActorRole::from_flags(is_workflow, is_agent, is_organization, false)?;
+    Ok(match (role, activation) {
+        (ActorRole::Plain, ActorActivation::Virtual) => ActorRole::Virtual,
+        _ => role,
+    })
 }
 
 impl crate::runtime::Actor {
@@ -395,6 +401,24 @@ mod tests {
 
         meta.is_workflow = true;
         assert!(meta.role().is_err());
+    }
+
+    #[test]
+    fn activation_is_independent_from_specialized_roles() {
+        let mut meta = crate::bytecode::ActorMeta::new("assistant");
+        meta.is_agent = true;
+        meta.is_virtual = true;
+        assert!(meta.role().is_err(), "legacy conflicts still fail closed");
+
+        meta.activation = Some(ActorActivation::Virtual);
+        assert_eq!(meta.role(), Ok(ActorRole::Agent));
+        assert_eq!(meta.activation_policy(), ActorActivation::Virtual);
+
+        meta.is_workflow = true;
+        assert!(
+            meta.role().is_err(),
+            "specialized role conflicts still fail closed"
+        );
     }
 
     #[test]

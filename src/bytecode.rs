@@ -536,6 +536,26 @@ pub struct BehaviorTableEntry {
     pub parallel_branches: Option<Vec<String>>,
 }
 
+/// Policy for acquiring a live actor from an actor definition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorActivation {
+    /// Create or restore explicitly.
+    Explicit,
+    /// Hydrate on demand for a stable key.
+    Virtual,
+}
+
+impl ActorActivation {
+    pub(crate) const fn from_virtual_flag(is_virtual: bool) -> Self {
+        if is_virtual {
+            Self::Virtual
+        } else {
+            Self::Explicit
+        }
+    }
+}
+
 /// Actor metadata for durable execution.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActorMeta {
@@ -554,10 +574,13 @@ pub struct ActorMeta {
     /// True if from organization (RFC 0009).
     #[serde(default)]
     pub is_organization: bool,
-    /// True if declared as `virtual entity` (RFC 0016 virtual actor
-    /// auto-hydration).
+    /// Compatibility field for readers that predate activation metadata.
     #[serde(default)]
     pub is_virtual: bool,
+    /// Activation policy emitted by new compilers (RFC 0024). Older bytecode
+    /// has no policy field and is read through the legacy virtual flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation: Option<ActorActivation>,
     /// Tool schemas exposed to this agent actor.
     pub tools: Vec<ToolSchema>,
     /// Semantic-memory vector dimensions, if configured for this agent.
@@ -590,6 +613,11 @@ fn default_version() -> u32 {
     1
 }
 impl ActorMeta {
+    pub fn activation_policy(&self) -> ActorActivation {
+        self.activation
+            .unwrap_or_else(|| ActorActivation::from_virtual_flag(self.is_virtual))
+    }
+
     pub fn new(name: impl Into<String>) -> Self {
         ActorMeta {
             name: name.into(),
@@ -601,6 +629,7 @@ impl ActorMeta {
             is_agent: false,
             is_organization: false,
             is_virtual: false,
+            activation: None,
             tools: Vec::new(),
             semantic_memory_dimensions: None,
             procedural_memory_namespace: None,

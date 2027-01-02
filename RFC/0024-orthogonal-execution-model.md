@@ -179,7 +179,10 @@ This remains valid as a compatibility discriminator while existing bytecode/runt
 
 In particular:
 
-- Virtual should migrate to activation metadata;
+- Virtual activation is carried separately from role in HIR and bytecode.
+  Grain registration and instance-name lookup consume that policy. The
+  compiler still emits the legacy virtual flag for older bytecode readers;
+  current readers fall back to it when activation metadata is absent.
 - workflow durability/history should migrate to explicit durable-computation metadata;
 - agent/inference behavior should migrate to effects/authority/library metadata;
 - organization should migrate to supervision/policy composition;

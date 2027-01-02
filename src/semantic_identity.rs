@@ -1320,7 +1320,7 @@ impl Encoder {
         self.bool(actor.is_workflow);
         self.bool(actor.is_agent);
         self.bool(actor.is_organization);
-        self.bool(actor.is_virtual);
+        self.bool(actor.activation_policy() == crate::bytecode::ActorActivation::Virtual);
 
         let mut tools: Vec<_> = actor.tools.iter().collect();
         tools.sort_by(|left, right| left.name.cmp(&right.name));
@@ -1614,6 +1614,20 @@ mod tests {
             semantic_id_for_mir(&native, []).unwrap(),
             semantic_id_for_mir(&wasm, []).unwrap()
         );
+    }
+
+    #[test]
+    fn legacy_and_current_virtual_activation_have_the_same_semantic_id() {
+        let current = lower("virtual entity Worker(key: String) { behavior ping() { nil } }");
+        let mut legacy = current.clone();
+        legacy.actor_metadata[0].activation = None;
+
+        let mut explicit = current.clone();
+        explicit.actor_metadata[0].activation = Some(crate::bytecode::ActorActivation::Explicit);
+
+        let current_id = semantic_id_for_mir(&current, []).unwrap();
+        assert_eq!(current_id, semantic_id_for_mir(&legacy, []).unwrap());
+        assert_ne!(current_id, semantic_id_for_mir(&explicit, []).unwrap());
     }
 
     #[test]

@@ -13,6 +13,7 @@
 
 use crate::ast;
 use crate::ast::{BinOp, Decl, Expr, FunctionAnnotation, Literal};
+use crate::bytecode::ActorActivation;
 use crate::hir;
 use crate::tool_schema::{function_to_tool_schema, ToolSchema};
 use crate::types::{Capability, EffectRow, Span, Type, TypeVar};
@@ -316,7 +317,7 @@ fn lower_decl(decl: &Decl, tools: &[ToolSchema]) -> hir::Decl {
             is_workflow: false,
             is_organization: *is_organization,
             is_agent: false,
-            virtual_: *virtual_,
+            activation: ActorActivation::from_virtual_flag(*virtual_),
             tools: Vec::new(),
             semantic_memory_dimensions: None,
             procedural_memory_namespace: None,
@@ -965,7 +966,7 @@ fn desugar_agent(
         is_workflow: false,
         is_organization: false,
         is_agent: true,
-        virtual_: false,
+        activation: ActorActivation::Explicit,
         tools: resolved_tools,
         semantic_memory_dimensions,
         procedural_memory_namespace,
@@ -1134,7 +1135,7 @@ fn desugar_workflow(name: &str, items: &[ast::WorkflowItem], span: Span) -> hir:
         is_workflow: true,
         is_organization: false,
         is_agent: false,
-        virtual_: false,
+        activation: ActorActivation::Explicit,
         tools: Vec::new(),
         semantic_memory_dimensions: None,
         procedural_memory_namespace: None,

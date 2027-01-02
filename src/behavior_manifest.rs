@@ -803,7 +803,7 @@ mod tests {
                 is_organization: false,
                 is_workflow: false,
                 is_agent: false,
-                virtual_: false,
+                activation: crate::bytecode::ActorActivation::Explicit,
                 tools: Vec::new(),
                 semantic_memory_dimensions: None,
                 procedural_memory_namespace: None,

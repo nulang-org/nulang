@@ -38,6 +38,7 @@ fn test_actor_module_hash_uses_exact_runtime_schema() {
             is_agent: false,
             is_organization: false,
             is_virtual: false,
+            activation: None,
             tools: vec![],
             semantic_memory_dimensions: None,
             procedural_memory_namespace: None,
@@ -1228,6 +1229,7 @@ fn dyn_worker_module(default_count: i64) -> crate::bytecode::CodeModule {
         is_agent: false,
         is_organization: false,
         is_virtual: false,
+        activation: None,
         tools: vec![],
         semantic_memory_dimensions: None,
         procedural_memory_namespace: None,
@@ -2702,6 +2704,7 @@ fn test_vm_spawn_creates_persistent_actor() {
         is_agent: false,
         is_organization: false,
         is_virtual: false,
+        activation: None,
         tools: vec![],
         semantic_memory_dimensions: None,
         procedural_memory_namespace: None,
@@ -2766,6 +2769,7 @@ fn test_vm_spawn_creates_non_persistent_actor() {
         is_agent: false,
         is_organization: false,
         is_virtual: false,
+        activation: None,
         tools: vec![],
         semantic_memory_dimensions: None,
         procedural_memory_namespace: None,
@@ -4836,6 +4840,7 @@ fn test_actor_migration_between_two_nodes() {
         is_agent: false,
         is_organization: false,
         is_virtual: false,
+        activation: None,
         tools: vec![],
         semantic_memory_dimensions: None,
         procedural_memory_namespace: None,
@@ -8282,6 +8287,7 @@ fn counter_grain_module() -> crate::bytecode::CodeModule {
         is_agent: false,
         is_organization: false,
         is_virtual: true,
+        activation: None,
         tools: vec![],
         semantic_memory_dimensions: None,
         procedural_memory_namespace: None,
@@ -8290,6 +8296,33 @@ fn counter_grain_module() -> crate::bytecode::CodeModule {
         retry_config: String::new(),
     });
     module
+}
+
+#[test]
+fn test_grain_registration_reads_activation_policy_and_legacy_flag() {
+    use crate::bytecode::ActorActivation;
+
+    let mut module = CodeModule::new("activation");
+    let mut legacy = ActorMeta::new("Legacy");
+    legacy.is_virtual = true;
+    module.add_actor_meta(legacy);
+    let mut current = ActorMeta::new("Current");
+    current.activation = Some(ActorActivation::Virtual);
+    module.add_actor_meta(current);
+    let mut explicit = ActorMeta::new("Explicit");
+    explicit.is_virtual = true;
+    explicit.activation = Some(ActorActivation::Explicit);
+    module.add_actor_meta(explicit);
+
+    let nbc = module.to_nbc(None).unwrap();
+    let decoded = CodeModule::from_nbc(&nbc).unwrap().module;
+    assert_eq!(decoded.actor_metadata, module.actor_metadata);
+
+    let mut rt = Runtime::new();
+    rt.register_module_grains(&decoded);
+    assert!(rt.grain_registry.contains("Legacy"));
+    assert!(rt.grain_registry.contains("Current"));
+    assert!(!rt.grain_registry.contains("Explicit"));
 }
 
 /// A grain message sent from shard 0 to a grain owned by shard 1 is routed

@@ -5,7 +5,7 @@
 //! through the target actor's ActorMeta instead of treating the module behavior
 //! table as one globally interchangeable namespace.
 
-use crate::bytecode::{ActorMeta, CodeModule};
+use crate::bytecode::{ActorActivation, ActorMeta, CodeModule};
 use crate::primitives::ActorRole;
 
 pub(crate) fn actor_meta_for_runtime_name<'a>(
@@ -21,10 +21,9 @@ pub(crate) fn actor_meta_for_runtime_name<'a>(
     }
 
     let (grain_type, _) = runtime_name.split_once('@')?;
-    module
-        .actor_metadata
-        .iter()
-        .find(|meta| meta.is_virtual && meta.name == grain_type)
+    module.actor_metadata.iter().find(|meta| {
+        meta.activation_policy() == ActorActivation::Virtual && meta.name == grain_type
+    })
 }
 
 pub(crate) fn actor_meta_for_schema<'a>(
@@ -214,7 +213,7 @@ mod tests {
 
     #[test]
     fn virtual_actor_instance_name_resolves_only_its_virtual_schema() {
-        let module = compile(
+        let mut module = compile(
             r#"
             virtual entity User(key: String) {
                 behavior hit() { nil }
@@ -225,6 +224,14 @@ mod tests {
             }
             "#,
         );
+        let user = module
+            .actor_metadata
+            .iter_mut()
+            .find(|meta| meta.name == "User")
+            .unwrap();
+        assert_eq!(user.activation, Some(ActorActivation::Virtual));
+        assert!(user.is_virtual, "older readers still receive the virtual bit");
+        user.is_virtual = false;
         let user = actor_meta_for_schema(&module, "User").expect("User metadata");
         let other = actor_meta_for_schema(&module, "Other").expect("Other metadata");
         let user_hit = user.behavior_indices[0];

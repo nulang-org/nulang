@@ -8,6 +8,7 @@
 //!   - patterns are preserved with type annotations.
 
 use crate::ast::{BinOp, CrdtType, Expr, Literal, Pattern, StateModel, UnOp};
+use crate::bytecode::ActorActivation;
 use crate::types::{Capability, EffectRow, Span, Type};
 
 // Re-exported AST types used in HIR declarations
@@ -137,9 +138,8 @@ pub struct ActorDef {
     /// memory-behavior names and implement them directly instead of running
     /// their placeholder bytecode bodies.
     pub is_agent: bool,
-    /// True if declared as `virtual entity` (RFC 0016 virtual actor
-    /// auto-hydration).
-    pub virtual_: bool,
+    /// Explicit or stable-key activation policy.
+    pub activation: ActorActivation,
     pub tools: Vec<crate::tool_schema::ToolSchema>,
     pub semantic_memory_dimensions: Option<usize>,
     pub procedural_memory_namespace: Option<String>,
@@ -656,7 +656,7 @@ mod tests {
             is_workflow: false,
             is_organization: false,
             is_agent: false,
-            virtual_: false,
+            activation: ActorActivation::Explicit,
             tools: vec![],
             semantic_memory_dimensions: None,
             procedural_memory_namespace: None,
