@@ -598,6 +598,7 @@ impl MirCodegen {
         // Function-relative pcs of each source statement's first instruction.
         let mut func_lines: Vec<(usize, u32)> = Vec::new();
         let mut effect_site_cursor = 0usize;
+        let mut parallel_stack: Vec<(u32, Vec<usize>)> = Vec::new();
 
         for (bi, block) in func.blocks.iter().enumerate() {
             block_offsets.insert(block.id, self.module.instructions.len());
@@ -652,6 +653,30 @@ impl MirCodegen {
                     }
                     _ => None,
                 };
+                if let mir::Stmt::ParallelMarker { marker } = stmt {
+                    use crate::parallel_marker::ParallelRegionMarker::*;
+                    let pc = function_start + self.current_offset();
+                    match *marker {
+                        Begin { branches } => parallel_stack.push((branches, Vec::new())),
+                        Branch { index } => {
+                            if let Some((_, starts)) = parallel_stack.last_mut() {
+                                if starts.len() == index as usize {
+                                    starts.push(pc);
+                                }
+                            }
+                        }
+                        End => {
+                            if let Some((count, mut boundaries)) = parallel_stack.pop() {
+                                if count >= 2 && boundaries.len() == count as usize {
+                                    boundaries.push(pc);
+                                    self.module.parallel_regions.push(
+                                        crate::bytecode::ParallelRegion { boundaries },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 self.compile_stmt(stmt, func, &mut handle_patches, effect_site)?;
                 if let Some(src) = drop_plan.ownership_transfer.get(&(bi, si)) {
                     self.clear_local_after_transfer(*src);
@@ -832,11 +857,7 @@ impl MirCodegen {
                     args.len() as u8,
                 ));
             }
-            mir::Stmt::ParallelMarker { .. } => {
-                // Compile-time structured-concurrency metadata only. The
-                // bytecode path remains sequential until RFC 0024 Phase 2
-                // scheduling semantics are implemented.
-            }
+            mir::Stmt::ParallelMarker { .. } => {}
         }
         Ok(())
     }
@@ -1504,7 +1525,13 @@ impl MirCodegen {
         self.module.instructions.len()
     }
 
-    pub fn finish(self) -> CodeModule {
+    pub fn finish(mut self) -> CodeModule {
+        self.module.parallel_regions.sort_by_key(|region| {
+            (
+                region.start(),
+                std::cmp::Reverse(*region.boundaries.last().unwrap()),
+            )
+        });
         self.module
     }
 }
@@ -3942,11 +3969,10 @@ mod tests {
     }
 
     #[test]
-    fn test_par_block_runs_as_sequential_block() {
-        // `par { .. }` is an independence annotation: sequential block
-        // semantics (last expression wins).
+    fn test_par_block_result_contract() {
         let value = run_mir_source("par { 1 + 2; 3 * 4 }").unwrap();
         assert_eq!(value.as_int(), Some(12));
+        assert!(run_mir_source("par {}").unwrap().is_unit());
     }
 }
 

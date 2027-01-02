@@ -24,6 +24,9 @@
 //! a 16-bit tag and 48-bit payload, while floats retain raw IEEE-754 bits with
 //! NaNs canonicalized to a reserved non-tag pattern.
 
+#[cfg(not(target_family = "wasm"))]
+mod parallel;
+
 use std::ffi::{c_char, CStr, CString};
 
 #[cfg(feature = "native-codegen")]
@@ -5064,6 +5067,19 @@ impl VM {
             span: Span::default(),
         })?;
 
+        let module_idx = self.frames[frame_idx].module_idx;
+        #[cfg(not(target_family = "wasm"))]
+        if self.debug_hook.is_none()
+            && self
+                .modules
+                .get(module_idx)
+                .is_some_and(|module| !module.parallel_regions.is_empty())
+        {
+            if let Some(result) = self.try_parallel_region(frame_idx) {
+                return result;
+            }
+        }
+
         // Try JIT execution for hot bytecode regions before interpreting.
         // Disabled while a debugger is attached so every instruction flows
         // through the interpreter (and the debug hook below).
@@ -5078,7 +5094,6 @@ impl VM {
         }
 
         // Fetch instruction - cache frame and module references to avoid repeated indexing
-        let module_idx = self.frames[frame_idx].module_idx;
         let pc = self.frames[frame_idx].pc;
         let module = self
             .modules
@@ -5123,6 +5138,12 @@ impl VM {
             }
         }
 
+        self.execute_instruction(frame_idx, instr)
+    }
+
+    fn execute_instruction(&mut self, frame_idx: usize, instr: Instruction) -> NuResult<()> {
+        let module_idx = self.frames[frame_idx].module_idx;
+        let constants = &self.modules[module_idx].constants;
         self.frames[frame_idx].pc += 1;
 
         // Cache a mutable reference to the current frame for the duration of
@@ -5132,8 +5153,6 @@ impl VM {
         // vector (Call, ClosureCall, Ret, RetVal) return immediately and do
         // not use the cached reference after mutating the vector.
         let frame = unsafe { &mut *self.frames.as_mut_ptr().add(frame_idx) };
-        let constants = &module.constants;
-
         match instr.opcode {
             // -- Frame-manipulating opcodes --
             OpCode::Call => {

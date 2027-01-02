@@ -659,7 +659,7 @@ impl EffectChecker {
                 Ok(row)
             }
 
-            // Par: independence annotation, sequential effect union.
+            // Par: the union includes effects from every source branch.
             Expr::Par { exprs, .. } => {
                 let mut row = EffectRow::empty();
                 for e in exprs {
@@ -2113,7 +2113,7 @@ impl CapabilityAnalyzer {
                 }
             }
 
-            // Par: independence annotation, sequential block semantics.
+            // Par: capability of the last source branch (or Unit/Val if empty).
             Expr::Par { exprs, .. } => {
                 if exprs.is_empty() {
                     Ok(Capability::Val)

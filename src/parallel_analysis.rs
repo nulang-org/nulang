@@ -1,12 +1,11 @@
 //! Static safety analysis for source-level structured parallelism.
 //!
-//! `par { ... }` is still executed sequentially today, but RFC 0024 reserves
-//! it for scoped concurrency. This module enforces invariants that must already
-//! hold before a future backend is allowed to run branches concurrently.
+//! This pass catches source-visible conflicts. The VM independently checks
+//! bytecode and live registers before running a branch concurrently.
 
-use crate::ast::{Expr, Pattern};
+use crate::ast::{BinOp, Expr, Pattern};
 use crate::types::{NuError, NuResult, Span};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ParallelBranchSummary {
@@ -105,7 +104,7 @@ pub fn summarize_branch(index: u32, expr: &Expr) -> ParallelBranchSummary {
         index,
         ..ParallelBranchSummary::default()
     };
-    summarize_expr(expr, &HashSet::new(), &mut summary);
+    summarize_expr(expr, &BranchScope::default(), &mut summary);
     summary
 }
 
@@ -156,7 +155,66 @@ fn branch_conflict(
     None
 }
 
-fn summarize_expr(expr: &Expr, bound: &HashSet<String>, out: &mut ParallelBranchSummary) {
+#[derive(Debug, Clone)]
+enum Capture {
+    Binding(String),
+    ActorState(String),
+}
+
+#[derive(Clone, Default)]
+struct BranchScope {
+    locals: HashMap<String, Option<Capture>>,
+}
+
+impl BranchScope {
+    fn bind(&mut self, name: String, capture: Option<Capture>) {
+        self.locals.insert(name, capture);
+    }
+
+    fn bind_pattern(&mut self, pattern: &Pattern, capture: Option<Capture>) {
+        match pattern {
+            Pattern::Wild | Pattern::Lit(_) | Pattern::Variant(_, None) => {}
+            Pattern::Var(name) => self.bind(name.clone(), capture),
+            Pattern::Alias(name, inner) => {
+                self.bind(name.clone(), capture.clone());
+                self.bind_pattern(inner, capture);
+            }
+            Pattern::Tuple(items) => {
+                for item in items {
+                    self.bind_pattern(item, capture.clone());
+                }
+            }
+            Pattern::Record(fields) => {
+                for (_, item) in fields {
+                    self.bind_pattern(item, capture.clone());
+                }
+            }
+            Pattern::Variant(_, Some(inner)) => self.bind_pattern(inner, capture),
+        }
+    }
+
+    fn capture(&self, expr: &Expr) -> Option<Capture> {
+        match expr {
+            Expr::SelfRef(_) => Some(Capture::ActorState("self".to_string())),
+            Expr::Var(name, _) => match self.locals.get(name) {
+                Some(capture) => capture.clone(),
+                None => Some(Capture::Binding(name.clone())),
+            },
+            Expr::FieldAccess { expr, field, .. } => match self.capture(expr)? {
+                Capture::ActorState(path) => Some(Capture::ActorState(format!("{path}.{field}"))),
+                binding => Some(binding),
+            },
+            Expr::Index { arr, .. } => match self.capture(arr)? {
+                Capture::ActorState(path) => Some(Capture::ActorState(format!("{path}[..]"))),
+                binding => Some(binding),
+            },
+            Expr::CapAnnotate { expr, .. } | Expr::TypeAnnotate { expr, .. } => self.capture(expr),
+            _ => None,
+        }
+    }
+}
+
+fn summarize_expr(expr: &Expr, bound: &BranchScope, out: &mut ParallelBranchSummary) {
     match expr {
         Expr::Literal(..) | Expr::SelfRef(_) | Expr::Panic(..) => {}
         Expr::FString(parts, _) | Expr::Tuple(parts, _) | Expr::Array(parts, _) => {
@@ -164,11 +222,15 @@ fn summarize_expr(expr: &Expr, bound: &HashSet<String>, out: &mut ParallelBranch
                 summarize_expr(part, bound, out);
             }
         }
-        Expr::Var(name, _) => {
-            if !bound.contains(name) {
-                out.reads.insert(name.clone());
+        Expr::Var(_, _) => match bound.capture(expr) {
+            Some(Capture::Binding(name)) => {
+                out.reads.insert(name);
             }
-        }
+            Some(Capture::ActorState(path)) => {
+                out.state_reads.insert(path);
+            }
+            None => {}
+        },
         Expr::Lambda { .. } => {
             // Creating a closure does not execute its body. Reference-capability
             // checking governs whether captured values may later cross a task
@@ -187,7 +249,7 @@ fn summarize_expr(expr: &Expr, bound: &HashSet<String>, out: &mut ParallelBranch
         } => {
             summarize_expr(value, bound, out);
             let mut nested = bound.clone();
-            nested.insert(name.clone());
+            nested.bind(name.clone(), bound.capture(value));
             summarize_expr(body, &nested, out);
         }
         Expr::LetRec {
@@ -198,15 +260,15 @@ fn summarize_expr(expr: &Expr, bound: &HashSet<String>, out: &mut ParallelBranch
             ..
         } => {
             let mut nested = bound.clone();
-            nested.insert(name.clone());
+            nested.bind(name.clone(), None);
             for param in params {
-                nested.insert(param.name.clone());
+                nested.bind(param.name.clone(), None);
             }
             // Conservative: recursive body construction may capture outer
             // values, so account for accesses even though execution is later.
             summarize_expr(value, &nested, out);
             let mut body_bound = bound.clone();
-            body_bound.insert(name.clone());
+            body_bound.bind(name.clone(), None);
             summarize_expr(body, &body_bound, out);
         }
         Expr::If {
@@ -227,7 +289,7 @@ fn summarize_expr(expr: &Expr, bound: &HashSet<String>, out: &mut ParallelBranch
             summarize_expr(scrutinee, bound, out);
             for (pattern, guard, body) in arms {
                 let mut arm_bound = bound.clone();
-                pattern_bindings(pattern, &mut arm_bound);
+                arm_bound.bind_pattern(pattern, bound.capture(scrutinee));
                 if let Some(guard) = guard {
                     summarize_expr(guard, &arm_bound, out);
                 }
@@ -244,14 +306,11 @@ fn summarize_expr(expr: &Expr, bound: &HashSet<String>, out: &mut ParallelBranch
                 summarize_expr(value, bound, out);
             }
         }
-        Expr::FieldAccess {
-            expr: base, field, ..
-        } => {
-            if rooted_at_self(base) {
-                out.state_reads.insert(state_path(base, field));
-            } else {
-                summarize_expr(base, bound, out);
+        Expr::FieldAccess { expr: base, .. } => {
+            if let Some(Capture::ActorState(path)) = bound.capture(expr) {
+                out.state_reads.insert(path);
             }
+            summarize_expr(base, bound, out);
         }
         Expr::RecordUpdate { base, fields, .. } => {
             summarize_expr(base, bound, out);
@@ -263,6 +322,17 @@ fn summarize_expr(expr: &Expr, bound: &HashSet<String>, out: &mut ParallelBranch
             summarize_expr(arr, bound, out);
             summarize_expr(idx, bound, out);
         }
+        // The parser uses an infix assignment for field and index targets.
+        Expr::Binary {
+            op: BinOp::Assign,
+            left: target,
+            right: value,
+            ..
+        }
+        | Expr::Assign { target, value, .. } => {
+            summarize_assignment_target(target, bound, out);
+            summarize_expr(value, bound, out);
+        }
         Expr::Binary { left, right, .. } | Expr::Pipe { left, right, .. } => {
             summarize_expr(left, bound, out);
             summarize_expr(right, bound, out);
@@ -273,10 +343,6 @@ fn summarize_expr(expr: &Expr, bound: &HashSet<String>, out: &mut ParallelBranch
         | Expr::Recover { body: expr, .. }
         | Expr::Hide { body: expr, .. }
         | Expr::Seal { body: expr, .. } => summarize_expr(expr, bound, out),
-        Expr::Assign { target, value, .. } => {
-            summarize_assignment_target(target, bound, out);
-            summarize_expr(value, bound, out);
-        }
         Expr::Spawn {
             actor_type,
             init,
@@ -329,7 +395,7 @@ fn summarize_expr(expr: &Expr, bound: &HashSet<String>, out: &mut ParallelBranch
             for (_, patterns, guard, body) in arms {
                 let mut arm_bound = bound.clone();
                 for pattern in patterns {
-                    pattern_bindings(pattern, &mut arm_bound);
+                    arm_bound.bind_pattern(pattern, None);
                 }
                 if let Some(guard) = guard {
                     summarize_expr(guard, &arm_bound, out);
@@ -367,7 +433,9 @@ fn summarize_expr(expr: &Expr, bound: &HashSet<String>, out: &mut ParallelBranch
             summarize_expr(body, bound, out);
             for handler in handlers {
                 let mut handler_bound = bound.clone();
-                handler_bound.extend(handler.params.iter().cloned());
+                for param in &handler.params {
+                    handler_bound.bind(param.clone(), None);
+                }
                 summarize_expr(&handler.body, &handler_bound, out);
             }
         }
@@ -384,7 +452,7 @@ fn summarize_expr(expr: &Expr, bound: &HashSet<String>, out: &mut ParallelBranch
         } => {
             summarize_expr(iterable, bound, out);
             let mut nested = bound.clone();
-            nested.insert(var.clone());
+            nested.bind(var.clone(), bound.capture(iterable));
             summarize_expr(body, &nested, out);
         }
         Expr::While { cond, body, .. } => {
@@ -406,7 +474,7 @@ fn summarize_expr(expr: &Expr, bound: &HashSet<String>, out: &mut ParallelBranch
         Expr::Consume { expr, .. } => {
             summarize_expr(expr, bound, out);
             if let Some(name) = root_var(expr) {
-                if !bound.contains(name) {
+                if !bound.locals.contains_key(name) {
                     out.writes.insert(name.to_string());
                 }
             }
@@ -420,45 +488,25 @@ fn summarize_expr(expr: &Expr, bound: &HashSet<String>, out: &mut ParallelBranch
 
 fn summarize_assignment_target(
     target: &Expr,
-    bound: &HashSet<String>,
+    bound: &BranchScope,
     out: &mut ParallelBranchSummary,
 ) {
-    match target {
-        Expr::Var(name, _) => {
-            if !bound.contains(name) {
-                out.writes.insert(name.clone());
-            }
+    if let Expr::Var(name, _) = target {
+        if !bound.locals.contains_key(name) {
+            out.writes.insert(name.clone());
         }
-        Expr::FieldAccess {
-            expr: base, field, ..
-        } if rooted_at_self(base) => {
-            out.state_writes.insert(state_path(base, field));
+        return;
+    }
+
+    summarize_expr(target, bound, out);
+    match bound.capture(target) {
+        Some(Capture::ActorState(path)) => {
+            out.state_writes.insert(path);
         }
-        Expr::FieldAccess { expr: base, .. } => {
-            summarize_expr(base, bound, out);
-            if let Some(name) = root_var(base) {
-                if !bound.contains(name) {
-                    out.heap_mutations.insert(name.to_string());
-                }
-            }
+        Some(Capture::Binding(name)) => {
+            out.heap_mutations.insert(name);
         }
-        Expr::Index { arr, idx, .. } => {
-            summarize_expr(arr, bound, out);
-            summarize_expr(idx, bound, out);
-            if let Some(name) = root_var(arr) {
-                if !bound.contains(name) {
-                    out.heap_mutations.insert(name.to_string());
-                }
-            }
-        }
-        other => {
-            summarize_expr(other, bound, out);
-            if let Some(name) = root_var(other) {
-                if !bound.contains(name) {
-                    out.heap_mutations.insert(name.to_string());
-                }
-            }
-        }
+        None => {}
     }
 }
 
@@ -472,63 +520,10 @@ fn root_var(expr: &Expr) -> Option<&str> {
     }
 }
 
-fn rooted_at_self(expr: &Expr) -> bool {
-    match expr {
-        Expr::SelfRef(_) => true,
-        Expr::FieldAccess { expr, .. } => rooted_at_self(expr),
-        Expr::Index { arr, .. } => rooted_at_self(arr),
-        Expr::CapAnnotate { expr, .. } | Expr::TypeAnnotate { expr, .. } => rooted_at_self(expr),
-        _ => false,
-    }
-}
-
-fn state_path(base: &Expr, leaf: &str) -> String {
-    fn collect(expr: &Expr, parts: &mut Vec<String>) {
-        match expr {
-            Expr::SelfRef(_) => {}
-            Expr::FieldAccess { expr, field, .. } => {
-                collect(expr, parts);
-                parts.push(field.clone());
-            }
-            _ => {}
-        }
-    }
-
-    let mut parts = Vec::new();
-    collect(base, &mut parts);
-    parts.push(leaf.to_string());
-    parts.join(".")
-}
-
-fn pattern_bindings(pattern: &Pattern, bound: &mut HashSet<String>) {
-    match pattern {
-        Pattern::Wild | Pattern::Lit(_) => {}
-        Pattern::Var(name) => {
-            bound.insert(name.clone());
-        }
-        Pattern::Alias(name, inner) => {
-            bound.insert(name.clone());
-            pattern_bindings(inner, bound);
-        }
-        Pattern::Tuple(items) => {
-            for item in items {
-                pattern_bindings(item, bound);
-            }
-        }
-        Pattern::Record(fields) => {
-            for (_, item) in fields {
-                pattern_bindings(item, bound);
-            }
-        }
-        Pattern::Variant(_, Some(inner)) => pattern_bindings(inner, bound),
-        Pattern::Variant(_, None) => {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::{BinOp, Literal};
+    use crate::ast::Literal;
 
     fn sp() -> Span {
         Span::default()
@@ -589,6 +584,90 @@ mod tests {
             int(2),
         ];
         assert!(validate_parallel_branches(&branches, sp()).is_err());
+    }
+
+    fn index(arr: Expr) -> Expr {
+        Expr::Index {
+            arr: Box::new(arr),
+            idx: Box::new(int(0)),
+            span: sp(),
+        }
+    }
+
+    fn assign(target: Expr) -> Expr {
+        Expr::Assign {
+            target: Box::new(target),
+            value: Box::new(int(1)),
+            span: sp(),
+        }
+    }
+
+    fn actor_items() -> Expr {
+        Expr::FieldAccess {
+            expr: Box::new(Expr::SelfRef(sp())),
+            field: "items".to_string(),
+            span: sp(),
+        }
+    }
+
+    fn with_local(name: &str, value: Expr, body: Expr) -> Expr {
+        Expr::Let {
+            name: name.to_string(),
+            ty: None,
+            value: Box::new(value),
+            body: Box::new(body),
+            mutable: false,
+            let_in: true,
+            span: sp(),
+        }
+    }
+
+    #[test]
+    fn test_indexed_actor_state_write_is_rejected() {
+        let branch = assign(index(actor_items()));
+        assert!(summarize_branch(0, &branch)
+            .state_writes
+            .contains("self.items[..]"));
+        assert!(validate_parallel_branches(&[branch], sp()).is_err());
+    }
+
+    #[test]
+    fn test_actor_state_write_through_local_alias_is_rejected() {
+        let branch = with_local("alias", actor_items(), assign(index(var("alias"))));
+        assert!(validate_parallel_branches(&[branch], sp()).is_err());
+    }
+
+    #[test]
+    fn test_write_through_local_alias_conflicts_with_captured_array_read() {
+        let write = with_local("alias", var("items"), assign(index(var("alias"))));
+        let read = index(var("items"));
+        assert!(validate_parallel_branches(&[write, read], sp()).is_err());
+    }
+
+    #[test]
+    fn test_typechecker_rejects_parallel_write_through_alias() {
+        let source = "let items = [0] in par { (let view = items in view[0] = 1); items[0] }";
+        let tokens = crate::lexer::Lexer::new(source).lex().unwrap();
+        let module = crate::parser::Parser::new(tokens).parse_module().unwrap();
+        let error = crate::typechecker::TypeChecker::new()
+            .check_module(&module)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            NuError::TypeError { msg, .. }
+                if msg.contains("shared aggregate mutation conflicts with access to 'items'")
+        ));
+    }
+
+    #[test]
+    fn test_shadowing_capture_with_fresh_array_allows_local_mutation() {
+        let write = with_local(
+            "items",
+            Expr::Array(vec![int(0)], sp()),
+            assign(index(var("items"))),
+        );
+        let read = index(var("items"));
+        assert!(validate_parallel_branches(&[write, read], sp()).is_ok());
     }
 
     #[test]

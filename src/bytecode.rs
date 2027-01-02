@@ -681,6 +681,19 @@ pub struct EffectSiteMetadata {
     pub effect_operation: String,
 }
 
+/// Candidate scoped region. Consecutive boundaries delimit source-ordered
+/// branches, with the final boundary identifying the join PC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParallelRegion {
+    pub boundaries: Vec<usize>,
+}
+
+impl ParallelRegion {
+    pub(crate) fn start(&self) -> usize {
+        self.boundaries.first().copied().unwrap_or(usize::MAX)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CodeModule {
     pub name: String,
@@ -738,6 +751,10 @@ pub struct CodeModule {
     /// change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effect_sites: Vec<EffectSiteMetadata>,
+    /// Optional execution hints. The reference VM proves eligibility against
+    /// the instructions and live registers before launching any branch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parallel_regions: Vec<ParallelRegion>,
 }
 
 impl CodeModule {
@@ -762,6 +779,7 @@ impl CodeModule {
             debug_functions: Vec::new(),
             export_table: Vec::new(),
             effect_sites: Vec::new(),
+            parallel_regions: Vec::new(),
         }
     }
 

@@ -80,7 +80,7 @@ Its intended invariants are:
 - actor mutable state cannot be concurrently mutated by ordinary task branches;
 - ownership/reference-capability rules govern values moved into branches.
 
-The existing par surface is the first candidate for this execution domain. It remains sequential today; Phase 2 changes lowering/runtime behavior only after these invariants are enforced.
+The reference bytecode VM uses the par surface for scoped scalar computation. It falls back to in-order execution when it cannot establish the required isolation.
 
 ### 3. Actors mean addressable isolation
 
@@ -206,8 +206,6 @@ Actor-backed execution is allowed and useful, but must remain an implementation 
 
 ## Relationship to par
 
-Current par implementation is an independence annotation with sequential execution.
-
 Phase 2 target:
 
 - preserve a distinct HIR/MIR representation instead of lowering immediately to an ordinary block;
@@ -218,7 +216,34 @@ Phase 2 target:
 - cancel sibling branches according to a documented failure policy;
 - retain sequential fallback when a backend cannot execute concurrently, while preserving observable semantics.
 
-No claim of parallel execution should be made until that phase lands.
+The join preserves the existing expression contract. An empty region returns
+unit, and a successful nonempty region returns the last source branch's value.
+The parent resumes only after all of its children have completed or acknowledged
+cancellation. If multiple branches fail, report the first failure in source
+order. An executor can request cancellation of branches after the earliest
+failure observed so far, while allowing earlier branches to finish and determine
+whether their failure takes precedence.
+
+Initially, concurrent execution should require a proof that the entire region
+can run with isolated or immutable captures and without observable external
+effects. Regions with unresolved calls, shared mutable access, or effect ordering
+requirements continue through the sequential implementation. The frontend
+checks direct capture conflicts, including simple lexical aliases. Those checks
+alone do not establish concurrent eligibility.
+
+The reference VM runs verified scalar regions with two workers, including the
+calling thread, and checks cancellation between bytecode instructions. It can
+parallelize scalar loops and arithmetic with scalar captures. Branches that
+require calls, effects, actor state access, heap values, or control flow outside
+their own bytecode slice use the existing sequential path. The debugger and
+other backends use the sequential path as well. A worker that encounters the
+step budget hands execution back to the ordinary interpreter so the reported
+limit follows source order.
+
+Bytecode carries optional branch boundaries alongside the ordinary sequential
+instructions. Older artifacts and engines can use those instructions directly.
+The VM validates the boundaries, opcode set, register dependencies, and live
+values before scheduling.
 
 ## Runtime semantic vocabulary
 

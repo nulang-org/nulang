@@ -529,7 +529,12 @@ pub(crate) fn native_leaf_plan(
     } else {
         module.instructions.len()
     };
-    if end <= start {
+    if end <= start
+        || module
+            .parallel_regions
+            .iter()
+            .any(|region| (start..end).contains(&region.start()))
+    {
         return None;
     }
 
@@ -642,7 +647,16 @@ pub(crate) fn find_compilable_region_with_calls(
     let mut has_back_edge = false;
     let mut max_forward_target = offset;
 
-    for i in offset..instructions.len().min(offset + 500) {
+    // Enter future scoped regions through the reference VM. Starting at
+    // one is allowed here after the VM has chosen the sequential fallback.
+    let next_parallel = module
+        .parallel_regions
+        .iter()
+        .map(crate::bytecode::ParallelRegion::start)
+        .filter(|&start| start > offset)
+        .min()
+        .unwrap_or(instructions.len());
+    for i in offset..instructions.len().min(offset + 500).min(next_parallel) {
         let op = instructions[i].opcode;
         if op == crate::bytecode::OpCode::Call {
             match native_direct_call(module, i, may_suspend, recursive) {
@@ -746,5 +760,24 @@ mod planner_tests {
 
         assert_eq!(plan.len, 0);
         assert!(plan.native_calls.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod parallel_tests {
+    use super::{native_leaf_plan, RegionPlanner};
+    use crate::bytecode::{CodeModule, Instruction, OpCode, ParallelRegion};
+
+    #[test]
+    fn test_parallel_boundary_stops_jit_region_and_leaf_inlining() {
+        let mut module = CodeModule::new("parallel-boundary");
+        module.function_table.push(0);
+        module.instructions = vec![Instruction::new0(OpCode::Nop); 24];
+        module.instructions.push(Instruction::new1(OpCode::RetVal, 0));
+        module.parallel_regions.push(ParallelRegion {
+            boundaries: vec![12, 16, 20],
+        });
+        assert_eq!(RegionPlanner::default().plan(0, 0, &module).len, 12);
+        assert!(native_leaf_plan(&module, 0).is_none());
     }
 }

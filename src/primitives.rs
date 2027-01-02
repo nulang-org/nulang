@@ -15,9 +15,8 @@
 /// This axis deliberately does not encode durability, identity, placement, or
 /// authority. Those properties compose independently.
 ///
-/// `ScopedTask` names the semantic target for structured concurrency. The
-/// current `par { ... }` implementation is still sequential until the scoped
-/// concurrency lowering described by RFC 0024 is implemented.
+/// `ScopedTask` covers `par { ... }` regions and their sequential fallback
+/// under the execution rules in RFC 0024.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExecutionDomain {
     /// Ordinary lexical computation: functions, expressions, and optimized

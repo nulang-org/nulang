@@ -126,12 +126,8 @@ pub enum Expr {
         exprs: Vec<Expr>,
         span: Span,
     },
-    /// `par { e1; e2; ... }` — an independence annotation and the source
-    /// surface reserved for scoped concurrency (RFC 0024). The current
-    /// implementation still evaluates branches in order, so keeping this AST
-    /// node distinct is semantically important: later lowering can introduce
-    /// structured concurrency only after capture, effect, cancellation, and
-    /// join invariants are enforced.
+    /// `par { e1; e2; ... }` — scoped branches with a source-ordered join
+    /// and a sequential fallback when the backend cannot isolate them.
     Par {
         exprs: Vec<Expr>,
         span: Span,

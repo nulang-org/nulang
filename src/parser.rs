@@ -3855,10 +3855,8 @@ impl Parser {
         })
     }
 
-    /// Parse a `par { e1; e2; ... }` block — an independence annotation
-    /// (see `Expr::Par`). The sub-expressions are evaluated in order, just
-    /// like a `Block`; the distinct node lets later passes exploit the
-    /// declared independence. Mirrors `parse_block`.
+    /// Parse a scoped `par { e1; e2; ... }` region (see `Expr::Par`).
+    /// Uses the same expression grammar as an ordinary block.
     fn parse_par(&mut self) -> NuResult<Expr> {
         let span = self.current_span();
         self.advance(); // consume 'par'

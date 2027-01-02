@@ -1975,8 +1975,8 @@ impl TypeChecker {
             // Block: sequence of expressions
             Expr::Block { exprs, span } => self.infer_block(ctx, exprs, *span),
 
-            // Par: validate independence now, even though execution remains
-            // sequential until RFC 0024's scoped-concurrency backend lands.
+            // Par: check source-visible capture conflicts and infer the
+            // source-ordered result using the existing block contract.
             Expr::Par { exprs, span } => {
                 crate::parallel_analysis::validate_parallel_branches(exprs, *span)?;
                 self.infer_block(ctx, exprs, *span)
