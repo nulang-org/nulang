@@ -564,6 +564,16 @@ pub enum WorkflowHistory {
     ReplayJournal,
 }
 
+/// Request and response handling for runtime-mediated inference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InferenceMode {
+    /// Use the arguments supplied to the inference effect.
+    Direct,
+    /// Read and update durable conversation, model, and usage state.
+    DurableConversation,
+}
+
 /// Actor metadata for durable execution.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActorMeta {
@@ -582,6 +592,9 @@ pub struct ActorMeta {
     pub workflow_history: Option<WorkflowHistory>,
     /// True if this actor was generated from an `agent` declaration.
     pub is_agent: bool,
+    /// Absent in older artifacts, which use the agent surface flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference_mode: Option<InferenceMode>,
     /// True if from organization (RFC 0009).
     #[serde(default)]
     pub is_organization: bool,
@@ -624,6 +637,15 @@ fn default_version() -> u32 {
     1
 }
 impl ActorMeta {
+    pub fn inference_policy(&self) -> InferenceMode {
+        self.inference_mode.unwrap_or(if self.is_agent {
+            InferenceMode::DurableConversation
+        } else {
+            InferenceMode::Direct
+        })
+    }
+
+
     pub fn workflow_history_policy(&self) -> Option<WorkflowHistory> {
         self.workflow_history
             .or(self.is_workflow.then_some(WorkflowHistory::ReplayJournal))
@@ -648,6 +670,7 @@ impl ActorMeta {
             is_workflow: false,
             workflow_history: None,
             is_agent: false,
+            inference_mode: None,
             is_organization: false,
             is_virtual: false,
             activation: None,

@@ -335,6 +335,7 @@ pub struct Actor {
     pub query_handlers: HashMap<String, Value>,
     /// True if this actor was generated from an `agent` declaration.
     pub is_agent: bool,
+    pub inference_mode: Option<crate::bytecode::InferenceMode>,
     /// Spawn-time capability manifest (canonical tokens such as
     /// `Net::TcpOut(host:port)`), installed by `spawn Foo() with [...]`.
     /// Network host functions reject destinations not present in this set;
@@ -419,6 +420,39 @@ pub struct BehaviorEntry {
 }
 
 impl Actor {
+    #[cfg(feature = "ai-runtime")]
+    pub(crate) fn uses_conversation_inference(&self) -> bool {
+        match self.inference_mode {
+            Some(mode) => mode == crate::bytecode::InferenceMode::DurableConversation,
+            None => self.is_agent,
+        }
+    }
+
+    pub(crate) fn install_inference_metadata(&mut self, meta: &crate::bytecode::ActorMeta) {
+        self.is_agent = meta.is_agent;
+        let policy = meta.inference_policy();
+        self.inference_mode = Some(policy);
+        if policy != crate::bytecode::InferenceMode::DurableConversation {
+            return;
+        }
+        // Older metadata may carry the config only among the state defaults.
+        let config = |name: &str, metadata: &str| {
+            if !metadata.is_empty() {
+                return Some(metadata.to_owned());
+            }
+            meta.state_defaults.iter().find_map(|(key, value)| match value {
+                crate::bytecode::Constant::String(json) if key == name => Some(json.clone()),
+                _ => None,
+            })
+        };
+        self.retry_config = config("retry_config", &meta.retry_config)
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .flatten();
+        self.fallback_config = config("fallback_config", &meta.fallback_config)
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+    }
+
     pub fn workflow_history_policy(&self) -> Option<crate::bytecode::WorkflowHistory> {
         self.workflow_history.or(
             (self.is_workflow && !self.is_agent)
@@ -482,6 +516,7 @@ impl Actor {
             received_signals: Vec::new(),
             query_handlers: HashMap::new(),
             is_agent: false,
+            inference_mode: None,
             capabilities: std::collections::BTreeSet::new(),
             backend: ActorBackend::default(),
             #[cfg(feature = "ai-runtime")]
@@ -553,6 +588,7 @@ impl Actor {
         self.received_signals.clear();
         self.query_handlers.clear();
         self.is_agent = false;
+        self.inference_mode = None;
         self.capabilities.clear();
         self.backend = ActorBackend::default();
         #[cfg(feature = "ai-runtime")]

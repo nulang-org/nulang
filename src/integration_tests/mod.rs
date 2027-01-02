@@ -6346,11 +6346,11 @@ match { a: 2, b: 9 } with {
         assert_eq!(calls[1].messages[2].content, "world");
     }
 
-    /// Regression test for ActorMeta.is_agent/semantic_memory_dimensions:
+    /// Regression test for semantic-memory library metadata:
     /// unlike `ask`/`usage` (ordinary compiled bytecode behaviors),
     /// `store_fact`/`recall` are placeholder bodies the RUNTIME intercepts
     /// by name, gated on `actor_is_agent(actor_id)` — which reads
-    /// `Actor.is_agent`, itself set from `ActorMeta.is_agent` at spawn time.
+    /// the actor's declared semantic-memory configuration at dispatch.
     /// If mir_lower.rs ever went back to hardcoding is_agent/
     /// semantic_memory_dimensions instead of reading them off the desugared
     /// hir::ActorDef, this interception would silently stop firing and the
@@ -8691,6 +8691,81 @@ match { a: 2, b: 9 } with {
 
     #[cfg(feature = "ai-runtime")]
     #[test]
+    fn test_inference_tool_authority_is_actor_scoped_and_checks_host_grants() {
+        use crate::authority::{AuthorityGrant, AuthorityManifest};
+
+        let (module, _) = compile_source(
+            r#"
+            @tool(description: "Write a note.")
+            fn write_note(path: String) { perform FS.write(path, "note") }
+
+            @tool(description: "Return a private value.")
+            fn private_value() -> Int { 42 }
+
+            agent Writer = { model: "mock", tools: [write_note] }
+            agent Reader = { model: "mock", tools: [private_value] }
+            "#,
+        )
+        .unwrap();
+        let writer_meta = module
+            .actor_metadata
+            .iter()
+            .find(|meta| meta.name == "Writer")
+            .unwrap();
+        let mut rt = Runtime::new();
+        let writer = rt
+            .spawn_from_module(&module, writer_meta.behavior_indices[0], Vec::new())
+            .as_actor_id()
+            .unwrap();
+        rt.current_actor = Some(writer);
+
+        let path = std::env::temp_dir().join(format!("nulang-tool-authority-{}", std::process::id()));
+        let path_string = path.to_string_lossy().into_owned();
+        let grant = AuthorityManifest::from_grants([AuthorityGrant::FsWrite {
+            path: path_string.clone(),
+        }]);
+        let mut arguments = serde_json::Map::new();
+        arguments.insert("path".to_string(), serde_json::Value::String(path_string));
+        let write = nulang_ai::ToolCall {
+            id: "write".to_string(),
+            name: "write_note".to_string(),
+            arguments,
+        };
+        let hidden = nulang_ai::ToolCall {
+            id: "hidden".to_string(),
+            name: "private_value".to_string(),
+            arguments: serde_json::Map::new(),
+        };
+        let response = |tool_calls| nulang_ai::LlmResponse {
+            content: None,
+            tool_calls,
+            model: "mock".to_string(),
+            finish_reason: "tool_calls".to_string(),
+            usage: nulang_ai::TokenUsage::default(),
+        };
+
+        let client = nulang_ai::MockLlmClient::new(response(vec![write.clone(), hidden]));
+        rt.set_llm_client(Box::new(client.clone()));
+        rt.actors.get_mut(&writer).unwrap().install_authority_manifest(&grant);
+        assert!(rt.complete_agent_llm(writer, "Write a note").is_none());
+        assert!(!path.exists(), "reject the batch before any tool executes");
+        let calls = client.recorded_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tools.len(), 1);
+        assert_eq!(calls[0].tools[0].name, "write_note");
+
+        rt.actors.get_mut(&writer).unwrap().install_authority_manifest(&AuthorityManifest::new());
+        rt.finish_tool_calls(&module, response(vec![write.clone()])).unwrap();
+        assert!(!path.exists(), "the tool cannot exceed the actor's host authority");
+
+        rt.actors.get_mut(&writer).unwrap().install_authority_manifest(&grant);
+        rt.finish_tool_calls(&module, response(vec![write])).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "note");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(feature = "ai-runtime")]
+    #[test]
     fn test_agent_workflow_researches_and_reports() {
         // v0.9 milestone: agent researches a topic, uses a tool, stores the
         // fact in semantic memory, and synthesizes a report.
@@ -8713,7 +8788,15 @@ match { a: 2, b: 9 } with {
             report
         "#;
 
-        let (module, _ty) = compile_source(source).unwrap();
+        let (mut module, _ty) = compile_source(source).unwrap();
+        let meta = module.actor_metadata.first_mut().unwrap();
+        assert_eq!(
+            meta.inference_mode,
+            Some(crate::bytecode::InferenceMode::DurableConversation)
+        );
+        meta.is_agent = false;
+        let nbc = module.to_nbc(None).unwrap();
+        let module = crate::bytecode::CodeModule::from_nbc(&nbc).unwrap().module;
 
         let rt = Rc::new(RefCell::new(Runtime::new()));
 
@@ -8815,7 +8898,8 @@ match { a: 2, b: 9 } with {
         "#;
 
         let store = SharedMemoryStore::new();
-        let (module, _ty) = compile_source(source).unwrap();
+        let (mut module, _ty) = compile_source(source).unwrap();
+        module.actor_metadata[0].inference_mode = None;
         let meta = module.actor_metadata.first().unwrap();
         let mut offsets = vec![0; module.behaviors.len()];
         for &idx in &meta.behavior_indices {

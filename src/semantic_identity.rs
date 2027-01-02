@@ -1318,7 +1318,7 @@ impl Encoder {
         }
 
         self.bool(actor.uses_workflow_history());
-        self.bool(actor.is_agent);
+        self.bool(actor.inference_policy() == crate::bytecode::InferenceMode::DurableConversation);
         self.bool(actor.is_organization);
         self.bool(actor.activation_policy() == crate::bytecode::ActorActivation::Virtual);
 

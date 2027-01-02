@@ -91,7 +91,7 @@ pub(crate) fn spawn_with_site_authority(
 /// effect may cross the runtime boundary. `None` means the effect is not an
 /// external-authority operation handled by this gate. Invalid resource
 /// descriptions are errors rather than permissive fallbacks.
-fn required_host_authority(
+pub(crate) fn required_host_authority(
     effect_name: &str,
     op_name: Option<&str>,
     constants: &[crate::bytecode::Constant],
@@ -289,14 +289,17 @@ pub(crate) fn authorize_actor_ffi(
         .actors
         .get(&actor_id)
         .ok_or_else(|| format!("authority source actor {actor_id} is missing"))?;
-    let grant = crate::authority::AuthorityGrant::Other {
+    actor
+        .require_authority(&ffi_call_grant(library, symbol))
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn ffi_call_grant(library: &str, symbol: &str) -> crate::authority::AuthorityGrant {
+    crate::authority::AuthorityGrant::Other {
         namespace: "FFI".to_string(),
         operation: "Call".to_string(),
         argument: Some(format!("{library}::{symbol}")),
-    };
-    actor
-        .require_authority(&grant)
-        .map_err(|error| error.to_string())
+    }
 }
 
 /// Shared Web effect host implementation for all runtime callback types.
@@ -1237,7 +1240,7 @@ impl crate::vm::ActorVmCallbacks for RuntimeVmCallbacks {
             if rt
                 .actors
                 .get(&actor_id)
-                .map(|a| a.is_agent)
+                .map(|a| a.uses_conversation_inference())
                 .unwrap_or(false)
             {
                 return rt.complete_agent_llm(actor_id, prompt);
@@ -1939,16 +1942,18 @@ impl crate::vm::ActorVmCallbacks for BytecodeRuntimeCallbacks {
             if rt
                 .actors
                 .get(&self.actor_id)
-                .map(|a| a.is_agent)
+                .map(|a| a.uses_conversation_inference())
                 .unwrap_or(false)
             {
                 return rt.complete_agent_llm(self.actor_id, prompt);
             }
             let request = rt.build_actor_llm_request(self.actor_id, model, prompt)?;
             let module = rt.actors.get(&self.actor_id)?.bytecode_module.clone()?;
-            rt.complete_llm_with_tools(request, Vec::new(), &module)
-                .ok()?
-                .content
+            let previous_actor = rt.current_actor;
+            rt.current_actor = Some(self.actor_id);
+            let response = rt.complete_llm_with_tools(request, Vec::new(), &module);
+            rt.current_actor = previous_actor;
+            response.ok()?.content
         }
     }
 
@@ -1977,12 +1982,12 @@ impl crate::vm::ActorVmCallbacks for BytecodeRuntimeCallbacks {
                         // durable-state write-back must not run on the worker.
                         let prev_current_actor = rt.current_actor;
                         rt.current_actor = Some(actor_id);
-                        let is_agent = rt
+                        let uses_conversation = rt
                             .actors
                             .get(&actor_id)
-                            .map(|a| a.is_agent)
+                            .map(|a| a.uses_conversation_inference())
                             .unwrap_or(false);
-                        let content = if is_agent {
+                        let content = if uses_conversation {
                             let module = rt
                                 .actors
                                 .get(&actor_id)
@@ -2044,12 +2049,12 @@ impl crate::vm::ActorVmCallbacks for BytecodeRuntimeCallbacks {
 
             // Build the request on the scheduler thread, then hand it to a
             // background worker for the HTTP call.
-            let is_agent = rt
+            let uses_conversation = rt
                 .actors
                 .get(&actor_id)
-                .map(|a| a.is_agent)
+                .map(|a| a.uses_conversation_inference())
                 .unwrap_or(false);
-            let request = if is_agent {
+            let request = if uses_conversation {
                 agent::build_agent_llm_request(rt, actor_id, prompt)
             } else {
                 rt.build_actor_llm_request(actor_id, model, prompt)

@@ -207,6 +207,35 @@ fn complete_agent_llm_inner(rt: &mut Runtime, actor_id: u64, prompt: &str) -> Op
     finish_agent_llm(rt, actor_id, prompt, &response)
 }
 
+/// Actor tools are declared by the actor schema. The module table is only
+/// an export index. Actor-free calls can still use the module's tool table.
+fn tool_schemas<'a>(
+    rt: &'a Runtime,
+    actor_id: Option<u64>,
+    module: &'a crate::bytecode::CodeModule,
+) -> &'a [crate::tool_schema::ToolSchema] {
+    match actor_id {
+        Some(id) => rt
+            .actor_inference_metadata(id)
+            .map_or(&[], |meta| meta.tools.as_slice()),
+        None => &module.tools,
+    }
+}
+
+fn provider_tools(
+    rt: &Runtime,
+    actor_id: Option<u64>,
+    module: &crate::bytecode::CodeModule,
+) -> Vec<nulang_ai::ToolSchema> {
+    let allowed = tool_schemas(rt, actor_id, module);
+    module
+        .tools
+        .iter()
+        .filter(|tool| allowed.iter().any(|declared| declared.name == tool.name))
+        .map(to_provider_tool_schema)
+        .collect()
+}
+
 /// Build the LLM request for an agent actor from its durable state
 /// (model, system prompt, episodic memory, pricing) without issuing any
 /// network call. Pure read/build: safe to run before handing the request
@@ -250,7 +279,7 @@ pub(crate) fn build_agent_llm_request(
     Some(LlmRequest {
         model,
         messages,
-        tools: module.tools.iter().map(to_provider_tool_schema).collect(),
+        tools: provider_tools(rt, Some(actor_id), &module),
         memory: Vec::new(),
         pricing: Some(pricing),
         response_format: None,
@@ -330,7 +359,7 @@ pub(crate) fn build_actor_llm_request(
             role: "user".to_string(),
             content: prompt.to_string(),
         }],
-        tools: module.tools.iter().map(to_provider_tool_schema).collect(),
+        tools: provider_tools(rt, Some(actor_id), &module),
         memory: Vec::new(),
         pricing: None,
         response_format: None,
@@ -388,20 +417,15 @@ pub(crate) fn complete_llm_request(
     Ok(response)
 }
 
-/// Execute an LLM request, optionally running tool calls from the response.
-///
-/// The request's `tools` list is populated from `module.tools`. If the
-/// response contains tool calls, the named functions are looked up in the
-/// module exports, invoked with the provided JSON arguments, and the results
-/// are sent back to the model for a final response. The supplied `memory`
-/// messages are preserved across tool-call rounds.
+/// Advertise the caller's allowed tools to the provider, then execute
+/// authorized calls against this module and return their results.
 pub(crate) fn complete_llm_with_tools(
     rt: &mut Runtime,
     mut request: LlmRequest,
     memory: Vec<LlmMessage>,
     module: &crate::bytecode::CodeModule,
 ) -> Result<LlmResponse, nulang_ai::LlmError> {
-    request.tools = module.tools.iter().map(to_provider_tool_schema).collect();
+    request.tools = provider_tools(rt, rt.current_actor, module);
     request.memory = memory.clone();
     let response = complete_llm_request(rt, request.clone(), memory.clone())?;
     finish_tool_calls(rt, module, response)
@@ -418,9 +442,18 @@ pub(crate) fn finish_tool_calls(
     mut response: LlmResponse,
 ) -> Result<LlmResponse, nulang_ai::LlmError> {
     if !response.tool_calls.is_empty() {
+        let allowed = tool_schemas(rt, rt.current_actor, module);
+        for call in &response.tool_calls {
+            if !allowed.iter().any(|tool| tool.name == call.name)
+                || !module.tools.iter().any(|tool| tool.name == call.name)
+            {
+                return Err(format!("Tool '{}' is not authorized for this request", call.name).into());
+            }
+        }
+
         let mut results = Vec::new();
         for call in &response.tool_calls {
-            let result = invoke_agent_tool_function(rt, module, &call.name, &call.arguments)?;
+            let result = invoke_tool(rt, module, &call.name, &call.arguments)?;
             results.push((call.name.clone(), result));
         }
 
@@ -439,20 +472,19 @@ pub(crate) fn finish_tool_calls(
     Ok(response)
 }
 
-/// Invoke a tool for an agent, routing memory behaviors to the agent's
-/// durable state and falling back to the module's exported function for
-/// other tools.
-pub(crate) fn invoke_agent_tool_function(
+/// Route attached memory tools to their library state. Other tools run
+/// their module's exported function.
+fn invoke_tool(
     rt: &mut Runtime,
     module: &crate::bytecode::CodeModule,
     name: &str,
     arguments: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<String, String> {
     if let Some(actor_id) = rt.current_actor {
-        if rt.actor_is_agent(actor_id) && rt.is_semantic_memory_behavior(name) {
+        if rt.actor_has_semantic_memory(actor_id) && rt.is_semantic_memory_behavior(name) {
             return invoke_semantic_memory_tool(rt, actor_id, name, arguments);
         }
-        if rt.actor_is_agent(actor_id) && rt.is_procedural_memory_behavior(name) {
+        if rt.actor_has_procedural_memory(actor_id) && rt.is_procedural_memory_behavior(name) {
             return invoke_procedural_memory_tool(rt, actor_id, name, arguments);
         }
     }
@@ -587,8 +619,8 @@ pub(crate) fn vm_value_to_string_or_default(
 }
 
 /// Look up a tool by name and invoke the corresponding exported function.
-pub(crate) fn invoke_tool_function(
-    _rt: &Runtime,
+fn invoke_tool_function(
+    rt: &Runtime,
     module: &crate::bytecode::CodeModule,
     name: &str,
     arguments: &serde_json::Map<String, serde_json::Value>,
@@ -623,6 +655,18 @@ pub(crate) fn invoke_tool_function(
         .ok_or_else(|| format!("Tool '{}' has no parameter schema", name))?;
 
     let mut vm = crate::vm::VM::new();
+    if let Some(actor_id) = rt.current_actor {
+        let actor = rt
+            .actors
+            .get(&actor_id)
+            .ok_or_else(|| format!("Tool authority source actor {actor_id} is missing"))?;
+        let authority = actor
+            .authority_manifest()
+            .map_err(|error| error.to_string())?;
+        vm.set_actor_callbacks(Box::new(crate::vm::StandaloneVmCallbacks::with_authority(
+            authority,
+        )));
+    }
     vm.load_module(module.clone());
     let module_idx = 0;
     let mut frame = crate::vm::Frame::new(None, module_idx);

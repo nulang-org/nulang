@@ -470,15 +470,19 @@ impl MirCodegen {
         }
         self.module.actor_metadata = mir.actor_metadata.clone();
 
-        // Collect tools from agent actors into module.tools so the runtime
-        // can resolve @tool-annotated functions for agent LLM requests.
-        for meta in &self.module.actor_metadata {
-            if meta.is_agent {
-                for tool in &meta.tools {
-                    if !self.module.tools.iter().any(|t| t.name == tool.name) {
-                        self.module.tools.push(tool.clone());
-                    }
-                }
+        // Per-actor metadata determines visibility. Emit one module-level
+        // schema and callable export for each referenced tool function.
+        for tool in self.module.actor_metadata.iter().flat_map(|meta| &meta.tools) {
+            if self.module.tools.iter().any(|existing| existing.name == tool.name) {
+                continue;
+            }
+            self.module.tools.push(tool.clone());
+        }
+        for tool in &self.module.tools {
+            if let Some(index) = mir.functions.iter().position(|function| function.name == tool.name) {
+                let constant = self.module.constants.len();
+                self.module.constants.push(Constant::FunctionRef(index));
+                self.module.exports.push((tool.name.clone(), constant));
             }
         }
 

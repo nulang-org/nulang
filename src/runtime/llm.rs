@@ -134,7 +134,6 @@ use super::{
     agent, compute_backoff, suspension_marker, BytecodeDistributedCallbacks,
     BytecodeRuntimeCallbacks, Runtime,
 };
-use crate::primitives::ActorRole;
 use crate::runtime::persistence::WorkflowEvent;
 use crate::vm::Value;
 
@@ -179,14 +178,14 @@ pub(crate) fn store_llm_completion(
 
 /// Process an LLM error: decide whether to retry, fall back, or fail.
 pub(crate) fn handle_llm_error(rt: &mut Runtime, actor_id: u64, error: LlmError) {
-    // Only agent actors have retry/fallback config.
-    let is_agent = rt
+    // Durable conversations carry retry/fallback configuration.
+    let uses_conversation = rt
         .actors
         .get(&actor_id)
-        .map(|a| matches!(a.role(), Ok(ActorRole::Agent)))
+        .map(|a| a.uses_conversation_inference())
         .unwrap_or(false);
-    if !is_agent {
-        // Non-agent actors: store the error and resume.
+    if !uses_conversation {
+        // Direct requests store the error and resume.
         if let Some(actor) = rt.actors.get_mut(&actor_id) {
             actor.llm_inflight = false;
             actor.llm_pending_prompt = None;
@@ -301,12 +300,12 @@ pub(crate) fn handle_llm_retry_timer(rt: &mut Runtime, actor_id: u64) {
 
 /// Build and dispatch an LLM request for the actor, marking it in-flight.
 pub(crate) fn redispatch_llm_request(rt: &mut Runtime, actor_id: u64, prompt: &str) {
-    let is_agent = rt
+    let uses_conversation = rt
         .actors
         .get(&actor_id)
-        .map(|a| matches!(a.role(), Ok(ActorRole::Agent)))
+        .map(|a| a.uses_conversation_inference())
         .unwrap_or(false);
-    let request = if is_agent {
+    let request = if uses_conversation {
         agent::build_agent_llm_request(rt, actor_id, prompt)
     } else {
         let model = rt

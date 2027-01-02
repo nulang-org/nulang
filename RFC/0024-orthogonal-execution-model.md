@@ -188,7 +188,11 @@ In particular:
   the surface role. The compiler still emits the legacy workflow flag, and
   readers use it when the history metadata is absent. Journal and snapshot
   formats retain their existing layout.
-- agent/inference behavior should migrate to effects/authority/library metadata;
+- The bytecode runtime chooses direct or durable-conversation inference
+  from explicit metadata, with the agent flag as a legacy decoding path.
+  Semantic and procedural memory dispatch use their library metadata.
+  Actor inference advertises and validates only the declaring actor's tools,
+  and an invoked tool inherits the actor's host authority.
 - organization should migrate to supervision/policy composition;
 - actor execution semantics remain actor execution semantics independent of those origins.
 

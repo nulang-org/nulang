@@ -413,6 +413,7 @@ pub trait ActorVmCallbacks: std::any::Any + std::fmt::Debug {
 pub(crate) struct StandaloneVmCallbacks {
     heap: ActorHeap,
     gc: crate::runtime::OrcaGc,
+    authority: Option<crate::authority::AuthorityManifest>,
     /// Test hook: when set, `IO.print` output is recorded here instead of
     /// written to stdout.
     io_output: Option<std::rc::Rc<std::cell::RefCell<Vec<String>>>>,
@@ -428,8 +429,17 @@ impl StandaloneVmCallbacks {
         Self {
             heap,
             gc: crate::runtime::OrcaGc::new(0),
+            authority: None,
             io_output: None,
             routes: Vec::new(),
+        }
+    }
+
+    #[cfg(feature = "ai-runtime")]
+    pub(crate) fn with_authority(authority: crate::authority::AuthorityManifest) -> Self {
+        Self {
+            authority: Some(authority),
+            ..Self::new()
         }
     }
 }
@@ -954,6 +964,14 @@ pub(crate) fn hashmap_op(
 }
 
 impl ActorVmCallbacks for StandaloneVmCallbacks {
+    fn authorize_ffi(&mut self, library: &str, symbol: &str) -> bool {
+        self.authority.as_ref().is_none_or(|manifest| {
+            !library.is_empty()
+                && !symbol.is_empty()
+                && manifest.allows(&crate::runtime::callbacks::ffi_call_grant(library, symbol))
+        })
+    }
+
     fn alloc(&mut self, size: usize, type_tag: HeapTypeTag) -> Option<*mut u8> {
         self.heap.alloc(size, type_tag)
     }
@@ -1015,6 +1033,18 @@ impl ActorVmCallbacks for StandaloneVmCallbacks {
         constants: &[Constant],
         regs: &[Value],
     ) -> Option<Value> {
+        if let Some(manifest) = &self.authority {
+            match crate::runtime::callbacks::required_host_authority(
+                effect_name,
+                op_name,
+                constants,
+                regs,
+            ) {
+                Ok(None) => {}
+                Ok(Some(grant)) if manifest.allows(&grant) => {}
+                _ => return Some(Value::nil()),
+            }
+        }
         if effect_name == "Actor" || effect_name == "Otp" {
             return Some(Value::nil());
         }

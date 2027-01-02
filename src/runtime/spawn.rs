@@ -6,7 +6,6 @@ use std::collections::HashMap;
 
 use crate::authority::AuthorityManifest;
 use crate::authority_runtime::RuntimeAuthorityError;
-use crate::primitives::ActorRole;
 use crate::runtime::actor::{Actor, ActorBackend, BehaviorEntry};
 use crate::runtime::persistence::{ActorSnapshot, PersistedValue, StateModel, WorkflowEvent};
 use crate::runtime::timer_fired_handler;
@@ -327,20 +326,16 @@ fn try_spawn_from_module(
         .actor_metadata
         .iter()
         .find(|m| m.behavior_indices.contains(&behavior_idx));
-    let role = match meta {
-        Some(meta) => match meta.role() {
-            Ok(role) => role,
-            Err(error) => {
-                tracing::warn!(
-                    actor = %meta.name,
-                    %error,
-                    "refusing to spawn actor with conflicting role metadata"
-                );
-                return Ok(Value::nil());
-            }
-        },
-        None => ActorRole::Plain,
-    };
+    if let Some(meta) = meta {
+        if let Err(error) = meta.role() {
+            tracing::warn!(
+                actor = %meta.name,
+                %error,
+                "refusing to spawn actor with conflicting role metadata"
+            );
+            return Ok(Value::nil());
+        }
+    }
 
     let uses_history = meta.is_some_and(|meta| meta.uses_workflow_history());
     let id = if let Some(meta) = meta {
@@ -410,20 +405,7 @@ fn try_spawn_from_module(
             actor.name = meta.name.clone();
             actor.is_workflow = meta.is_workflow;
             actor.workflow_history = meta.workflow_history_policy();
-            if matches!(role, ActorRole::Agent) {
-                // Legacy storage flag retained until the serialized role enum
-                // replaces the compatibility booleans.
-                actor.is_agent = true;
-                for (name, c) in &meta.state_defaults {
-                    if let crate::bytecode::Constant::String(json) = c {
-                        if name == "retry_config" {
-                            actor.retry_config = serde_json::from_str(json).ok();
-                        } else if name == "fallback_config" {
-                            actor.fallback_config = serde_json::from_str(json).unwrap_or_default();
-                        }
-                    }
-                }
-            }
+            actor.install_inference_metadata(meta);
             for (name, c) in &meta.state_defaults {
                 if let crate::bytecode::Constant::String(s) = c {
                     let ptr = actor.allocate_string(s);

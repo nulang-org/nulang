@@ -141,6 +141,9 @@ pub struct RestartTemplate {
     pub is_workflow: bool,
     pub workflow_history: Option<crate::bytecode::WorkflowHistory>,
     pub is_agent: bool,
+    pub inference_mode: Option<crate::bytecode::InferenceMode>,
+    pub retry_config: Option<crate::ast::AgentRetryConfig>,
+    pub fallback_config: Vec<crate::ast::AgentFallbackEntry>,
 }
 
 // ---------------------------------------------------------------------------
@@ -363,6 +366,9 @@ impl Supervisor {
         new_actor.is_workflow = template.is_workflow;
         new_actor.workflow_history = template.workflow_history;
         new_actor.is_agent = template.is_agent;
+        new_actor.inference_mode = template.inference_mode;
+        new_actor.retry_config = template.retry_config.clone();
+        new_actor.fallback_config = template.fallback_config.clone();
         new_actor.state = ActorState::Running;
         new_actor.parent = Some(self.id);
         if let Some(module) = &template.bytecode_module {
