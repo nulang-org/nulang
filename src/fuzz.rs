@@ -1000,6 +1000,79 @@ mod tests {
         }
     }
 
+    /// Exact first diverging mutant from nightly run 44289859849 (shard 3).
+    /// Regression must compile and preserve observable cold/warm agreement.
+    #[test]
+    fn differential_nov18_shard3_first_float_loop_agrees() {
+        let source =
+            "var i = 0.0; var s = 01.0 / 0.0 100.0 { s = s + i * 2.5 - i / 3.0; i = i + 1.0; }; s";
+        let outcome = differential_fuzz_one(source);
+        assert!(
+            matches!(outcome, Ok(DiffOutcome::Agreed { .. })),
+            "Nov 18 shard 3 first mutant: {outcome:?}"
+        );
+    }
+
+    /// Shard 6 repro: float div-by-zero yields nil, but interpreter FAdd
+    /// coerces its nil operand to 0.0 before adding the array element.
+    #[test]
+    fn differential_nov18_shard6_float_nil_array_agrees() {
+        let source = "let a = [1.5, 2.5]; 1.0 / 0.0 + a[1]";
+        let outcome = differential_fuzz_one(source);
+        assert!(
+            matches!(outcome, Ok(DiffOutcome::Agreed { .. })),
+            "Nov 18 shard 6 float/array mutant: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn differential_fuzz_direct_call_runtime_error_has_one_prefix() {
+        // October 15 nightly repro: warmed JIT must not wrap a callee's
+        // formatted RuntimeError in another RuntimeError prefix.
+        let source =
+            "fn cond(c, a, b) { if- c then a else b }; cond(true, 1, 2) + cond(false, 10, 20)";
+        let outcome = differential_fuzz_one(source)
+            .expect("JIT direct-call runtime error must match interpreter formatting");
+        assert!(
+            matches!(outcome, DiffOutcome::Agreed { .. }),
+            "must compare the actual compiler backends: {:?}",
+            outcome
+        );
+    }
+
+    /// October 27/28 shard 3: AOT must preserve the interpreter's unhandled
+    /// effect category; merely returning a generic runtime error is divergent.
+    #[test]
+    fn differential_fuzz_oct28_aot_unhandled_effect_category_agrees() {
+        let source = "let x = 42; match x { 0 => (fn(x) { x + 1 })(41)}";
+        let outcome = differential_fuzz_one(source)
+            .expect("unhandled effect kind must match across interpreter and AOT");
+        assert!(
+            matches!(outcome, DiffOutcome::Agreed { aot: true, .. }),
+            "AOT must execute and preserve the effect error category: {outcome:?}"
+        );
+    }
+
+    /// Until WASM has typed unhandled-effect propagation, compilation must
+    /// reject the compiler-generated match fallback rather than return nil.
+    #[cfg(feature = "wasm-backend")]
+    #[test]
+    fn wasm_rejects_non_exhaustive_match_effect_without_error_support() {
+        use crate::backends::WasmBackend;
+        let mutant = compile_for_diff_verbose("let x = 42; match x { 0 => (fn(x) { x + 1 })(41)}")
+            .expect("regression must compile to MIR");
+        let mut wasm = crate::backends::DefaultWasmBackend;
+        let error = wasm
+            .compile(&mutant.mir_module, "main")
+            .expect_err("unhandled match effect must fail closed in WASM");
+        assert!(
+            error
+                .to_string()
+                .contains("WASM backend restricted profile"),
+            "unexpected WASM rejection: {error}"
+        );
+    }
+
     /// Differential regression cases: known kernels that must agree across
     /// all backends. Added from nightly fuzz captures (2026-10-10).
     #[test]
