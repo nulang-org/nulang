@@ -54,12 +54,105 @@ pub(crate) fn find_either_byte(
     Value::int(find().map_or(-1, |index| index as i64))
 }
 
+/// Pack the value above the low four bits, which hold the digit count.
+pub(crate) fn ascii_digit_chunk(
+    constants: &[Constant],
+    text: Value,
+    start: Value,
+    limit: Value,
+) -> Value {
+    let read = || {
+        let start = usize::try_from(start.as_int()?).ok()?;
+        let limit = usize::try_from(limit.as_int()?).ok()?;
+        if limit > 8 {
+            return None;
+        }
+        with_bytes(constants, text, |bytes| {
+            bytes.get(start..).map(|tail| digit_chunk(tail, limit))
+        })
+        .flatten()
+    };
+    Value::int(read().unwrap_or(0))
+}
+
+fn digit_chunk(tail: &[u8], limit: usize) -> i64 {
+    #[cfg(target_arch = "x86_64")]
+    if tail.len() >= 8 && std::is_x86_feature_detected!("ssse3") {
+        // SAFETY: detection guarantees SSSE3 and eight bytes are readable.
+        return unsafe { digit_chunk_simd(tail, limit) };
+    }
+    digit_chunk_scalar(tail, limit)
+}
+
+fn digit_chunk_scalar(tail: &[u8], limit: usize) -> i64 {
+    let mut count = 0;
+    let mut number = 0;
+    for &byte in tail.iter().take(limit) {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
+            break;
+        }
+        number = number * 10 + i64::from(digit);
+        count += 1;
+    }
+    (number << 4) | count
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn digit_chunk_simd(tail: &[u8], limit: usize) -> i64 {
+    use std::arch::x86_64::*;
+
+    let bytes = unsafe { _mm_loadl_epi64(tail.as_ptr().cast()) };
+    let digits = _mm_sub_epi8(bytes, _mm_set1_epi8(b'0' as i8));
+    let nine = _mm_set1_epi8(9);
+    let valid = _mm_cmpeq_epi8(_mm_min_epu8(digits, nine), digits);
+    let mask = _mm_movemask_epi8(valid) as u8;
+    let count = (mask.trailing_ones() as usize).min(limit);
+    if count == 0 {
+        return 0;
+    }
+    // Move the recognized prefix to the right end of the low eight bytes.
+    // Pair digits, then pair two-digit values into four-digit values.
+    let shift = _mm_cvtsi32_si128(((8 - count) * 8) as i32);
+    let aligned = _mm_sll_epi64(digits, shift);
+    let pairs = _mm_maddubs_epi16(aligned, _mm_set1_epi16(0x010a));
+    let groups = _mm_madd_epi16(pairs, _mm_set1_epi32(0x0001_0064));
+    let lo = i64::from(_mm_cvtsi128_si32(groups));
+    let hi = i64::from(_mm_cvtsi128_si32(_mm_srli_si128::<4>(groups)));
+    ((lo * 10_000 + hi) << 4) | count as i64
+}
+
 pub(crate) fn perform(constants: &[Constant], op: Option<&str>, args: &[Value]) -> Option<Value> {
     match (op?, args) {
         ("byte_at", [text, index, ..]) => Some(byte_at(constants, *text, *index)),
         ("find_either_byte", [text, start, a, b, ..]) => {
             Some(find_either_byte(constants, *text, *start, *a, *b))
         }
+        ("ascii_digit_chunk", [text, start, limit, ..]) => {
+            Some(ascii_digit_chunk(constants, *text, *start, *limit))
+        }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digit_chunks_match_scalar_for_short_tails_and_all_byte_values() {
+        for byte in 0..=255 {
+            for index in 0..10 {
+                let mut input = *b"9876543201";
+                input[index] = byte;
+                for end in 0..=input.len() {
+                    for limit in 0..=8 {
+                        let tail = &input[..end];
+                        assert_eq!(digit_chunk(tail, limit), digit_chunk_scalar(tail, limit));
+                    }
+                }
+            }
+        }
     }
 }

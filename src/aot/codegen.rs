@@ -1396,6 +1396,7 @@ pub fn compile_mir_function_body(
         }
         for (name, arity) in [
             ("nulang_aot_byte_at", 2),
+            ("nulang_aot_ascii_digit_chunk", 3),
             ("nulang_aot_find_either_byte", 4),
             ("nulang_aot_wide_float_update", 6),
             ("nulang_aot_int_text", 1),
@@ -2889,6 +2890,7 @@ fn compile_rvalue(
                 return compile_string_byte(builder, helpers, *text, *index);
             }
             let direct_helper = match (effect.as_str(), op.as_str(), arg_vals.len()) {
+                ("String", "ascii_digit_chunk", 3) => Some("nulang_aot_ascii_digit_chunk"),
                 ("String", "find_either_byte", 4) => Some("nulang_aot_find_either_byte"),
                 ("Int", "to_string", 1) if inline_scalar_math => Some("nulang_aot_int_text"),
                 ("StrBuilder", "push", 2) => Some("nulang_aot_builder_push"),

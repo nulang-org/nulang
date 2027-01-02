@@ -291,6 +291,14 @@ impl StdLib {
                     description: "Add a scaled float range to an owned destination. Invalid bounds, non-float elements, and partially overlapping ranges return false without writing.",
                 },
                 BuiltinOp {
+                    name: "Array.quadratic_escape_row",
+                    effect: "Array",
+                    op: "quadratic_escape_row",
+                    signature: "quadratic_escape_row(dst: [Int], offset: Int, width: Int, origin: Float, spacing: Float, imaginary: Float, radius_squared: Float, limit: Int) -> [Int]",
+                    implemented_in: ImplSite::RuntimeHost,
+                    description: "Iterate z = z² + c from zero for equally spaced real coordinates. Write MSB-first bytes for points reaching the limit and return [inside, iterations]. Invalid ranges or arguments return nil.",
+                },
+                BuiltinOp {
                     name: "Array.matmul_add",
                     effect: "Array",
                     op: "matmul_add",
@@ -546,6 +554,14 @@ impl StdLib {
                     signature: "byte_at(s: String, index: Int) -> Int",
                     implemented_in: ImplSite::RuntimeHost,
                     description: "Read a UTF-8 byte at the given offset, including embedded NUL bytes. Returns -1 for an invalid offset.",
+                },
+                BuiltinOp {
+                    name: "String.ascii_digit_chunk",
+                    effect: "String",
+                    op: "ascii_digit_chunk",
+                    signature: "ascii_digit_chunk(s: String, start: Int, limit: Int) -> Int",
+                    implemented_in: ImplSite::RuntimeHost,
+                    description: "Read up to limit (0–8) ASCII digits starting at a byte offset. Return the numeric value shifted left by four bits, with the digit count in the low four bits. Invalid arguments return zero.",
                 },
                 BuiltinOp {
                     name: "String.find_either_byte",

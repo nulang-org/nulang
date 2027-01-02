@@ -1982,6 +1982,10 @@ fn register_runtime_helpers(builder: &mut JITBuilder) {
         "nulang_aot_prepare_float_update",
         prepare_float_update as *const u8,
     );
+    builder.symbol(
+        "nulang_aot_ascii_digit_chunk",
+        nulang_aot_ascii_digit_chunk as *const u8,
+    );
     builder.symbol("nulang_aot_byte_at", aot_byte_at as *const u8);
     builder.symbol(
         "nulang_aot_find_either_byte",
@@ -2041,6 +2045,14 @@ unsafe extern "C" fn nulang_aot_builder_push(builder: u64, text: u64) -> u64 {
         crate::vm::Value::nil()
     })
     .as_raw()
+}
+
+#[no_mangle]
+unsafe extern "C" fn nulang_aot_ascii_digit_chunk(text: u64, start: u64, limit: u64) -> u64 {
+    // SAFETY: the caller passes live boxed values from AOT-generated code.
+    let [text, start, limit] =
+        [text, start, limit].map(|bits| unsafe { crate::vm::Value::from_bits(bits) });
+    crate::string_bytes::ascii_digit_chunk(aot_module_constants(), text, start, limit).as_raw()
 }
 
 unsafe extern "C" fn aot_byte_at(text: u64, index: u64) -> u64 {

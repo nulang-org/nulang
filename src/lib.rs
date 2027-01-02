@@ -93,6 +93,7 @@ pub mod runtime;
 pub mod semantic_identity;
 pub mod semantic_schema;
 pub mod stdlib;
+mod quadratic_row;
 mod string_bytes;
 #[cfg(test)]
 pub mod stress_tests;

@@ -1481,6 +1481,7 @@ impl ActorVmCallbacks for StandaloneVmCallbacks {
                 Some("add_scaled_floats") => {
                     return Some(crate::float_array::add_scaled(self, regs))
                 }
+                Some("quadratic_escape_row") => return Some(crate::quadratic_row::perform(self, regs)),
                 Some("matmul_add") => return Some(crate::float_array::matmul_add(self, regs)),
                 Some("new") => return Some(new_filled_array(self, regs)),
                 Some("set") => {
