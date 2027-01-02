@@ -10,9 +10,15 @@ on:
       - '.github/workflows/release.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'LICENSE'
+      - 'NOTICE'
       - 'src/main.rs'
+      - 'src/stdlib/**'
       - 'scripts/check_release_linux.sh'
+      - 'scripts/check_release_sdk.py'
       - 'scripts/tests/test_release_cli_profile.py'
+      - 'docs/RELEASE_SDK.md'
+      - 'examples/durable_jobs/**'
 
 env:
   CARGO_TERM_COLOR: always
@@ -210,7 +216,12 @@ jobs:
           mkdir -p dist
           if [ "${{ runner.os }}" = "Windows" ]; then BIN=nulang.exe; else BIN=nulang; fi
           cp target/${{ matrix.target }}/release/$BIN dist/${{ matrix.artifact }}
-          tar czf dist/${{ matrix.artifact }}.tar.gz -C dist ${{ matrix.artifact }}
+          mkdir -p dist/nulang-sdk/durable_jobs
+          cp docs/RELEASE_SDK.md dist/nulang-sdk/README.md
+          cp LICENSE NOTICE dist/nulang-sdk/
+          cp examples/durable_jobs/{README.md,jobs.nula,check_recovery.py} dist/nulang-sdk/durable_jobs/
+          cp -R src/stdlib dist/stdlib
+          tar czf dist/${{ matrix.artifact }}.tar.gz -C dist ${{ matrix.artifact }} nulang-sdk stdlib
           (
             cd dist
             if command -v sha256sum >/dev/null 2>&1; then
@@ -231,7 +242,11 @@ jobs:
               shasum -a 256 -c "${{ matrix.artifact }}.tar.gz.sha256"
             fi
           )
-          test "$(tar tzf dist/${{ matrix.artifact }}.tar.gz)" = "${{ matrix.artifact }}"
+
+      - uses: actions/setup-python@v6
+        if: matrix.target != 'aarch64-unknown-linux-gnu'
+        with:
+          python-version: '3.12'
 
       - name: Smoke extracted native release archive
         if: matrix.target != 'aarch64-unknown-linux-gnu'
@@ -240,17 +255,13 @@ jobs:
           mkdir -p release-smoke
           tar xzf dist/${{ matrix.artifact }}.tar.gz -C release-smoke
           bin="$PWD/release-smoke/${{ matrix.artifact }}"
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            mv "$bin" "$bin.exe"
-            bin="$bin.exe"
-          fi
+          installed="$PWD/release-smoke/nulang"
+          if [ "$RUNNER_OS" = "Windows" ]; then installed="$installed.exe"; fi
+          mv "$bin" "$installed"
           if [ "$RUNNER_OS" = "Linux" ]; then
-            bash scripts/check_release_linux.sh "$bin"
-          else
-            "$bin" --version
-            output="$("$bin" --eval 'perform IO.print("release-smoke")')"
-            test "$output" = "release-smoke"
+            bash scripts/check_release_linux.sh "$installed"
           fi
+          python scripts/check_release_sdk.py "$installed" release-smoke/nulang-sdk
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -260,11 +271,32 @@ jobs:
             dist/${{ matrix.artifact }}.tar.gz
             dist/${{ matrix.artifact }}.tar.gz.sha256
 
+  arm64-sdk:
+    name: Smoke extracted Linux ARM64 SDK
+    needs: release
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: nulang-linux-aarch64
+          path: release-smoke
+      - name: Run SDK checks on ARM64
+        working-directory: release-smoke
+        run: |
+          sha256sum -c nulang-linux-aarch64.tar.gz.sha256
+          tar xzf nulang-linux-aarch64.tar.gz
+          mv nulang-linux-aarch64 nulang
+          bash ../scripts/check_release_linux.sh ./nulang
+          python3 ../scripts/check_release_sdk.py ./nulang nulang-sdk
+
   publish:
     name: Publish Release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    needs: release
+    needs: [release, arm64-sdk]
     permissions:
       contents: write
     steps:

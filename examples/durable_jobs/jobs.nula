@@ -1,0 +1,67 @@
+// This example always spawns the same single persistent actor first.
+persistent actor JobWorker {
+    state durable status: Int = 0
+    state durable attempts: Int = 0
+
+    behavior begin() {
+        if self.status == 0 then {
+            self.status = 1
+            self.attempts = 1
+        }
+        self.status
+    }
+
+    behavior retry() {
+        if self.status == 1 then {
+            self.attempts = self.attempts + 1
+        }
+        self.attempts
+    }
+
+    behavior complete() {
+        if self.status == 1 then {
+            self.status = 2
+        }
+        self.status
+    }
+
+    behavior status_code() { self.status }
+    behavior attempt_count() { self.attempts }
+}
+
+fn main() {
+    let worker = spawn JobWorker {} as "report-001"
+    let supervisor = perform Otp.create_supervisor("jobs", 0)
+    perform Otp.supervise_child(supervisor, worker, 0)
+
+    let command = perform IO.read()
+    if command == "start" then {
+        let status = ask worker begin()
+        perform Test.assert_eq(status, 1)
+        perform IO.print("report-001 running")
+        // Pause after recording the attempt and before completing the job.
+        // This gate makes the process crash reproducible.
+        let next = perform IO.read()
+        if next == "finish" then {
+            let completed = ask worker complete()
+            perform Test.assert_eq(completed, 2)
+            perform IO.print("report-001 completed")
+        }
+    }
+    if command == "recover" then {
+        let status = ask worker status_code()
+        perform Test.assert_eq(status, 1)
+        let attempts = ask worker retry()
+        perform IO.print("report-001 recovered attempt=" + perform Int.to_string(attempts))
+        let completed = ask worker complete()
+        perform Test.assert_eq(completed, 2)
+        perform IO.print("report-001 completed")
+    }
+    if command == "status" then {
+        let status = ask worker status_code()
+        let attempts = ask worker attempt_count()
+        perform IO.print("report-001 status=" + perform Int.to_string(status) +
+            " attempts=" + perform Int.to_string(attempts))
+    }
+    unit
+}

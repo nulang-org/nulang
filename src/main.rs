@@ -42,7 +42,7 @@ use mimalloc::MiMalloc;
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
-const VERSION: &str = "0.1.0";
+const VERSION: &str = "0.1.3";
 use nulang::effect_checker::{CapContext, CapabilityAnalyzer, EffectChecker};
 use nulang::lexer::Lexer;
 use nulang::parser::Parser;

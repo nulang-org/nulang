@@ -8,7 +8,7 @@ exclude = ["crates/nulang-playground"]
 
 [package]
 name = "nulang"
-version = "0.1.0"
+version = "0.1.3"
 edition = "2021"
 authors = ["David Porkka"]
 license = "Apache-2.0"

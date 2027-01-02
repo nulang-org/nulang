@@ -1,4 +1,7 @@
 # Nulang Changelog
+### Release SDK and durable job reference service — 2027-01-02
+- The v0.1.3 release archives bundle an SDK guide and a durable job service. The release workflow verifies the extracted CLI by scaffolding, formatting, building, testing, and running packages, then kills and restarts the service against the same file-backed store. The checks run on all four release targets before publication.
+
 ### The REPL keeps its step cap when opened with options — 2027-01-02
 - **`nulang -v`, `nulang --color always` and other option-only runs that open the interactive REPL keep the 10M-step safety net again**, like plain `nulang` and `--repl`. The step cap change above lifted the cap for them too, so a runaway loop typed at that prompt never stopped. `--step-limit` and `NULANG_STEP_LIMIT` still set the cap there.
 
