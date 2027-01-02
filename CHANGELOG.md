@@ -4,6 +4,14 @@
 - **Add `--step-limit <N|none>`**, which wins over `NULANG_STEP_LIMIT`. Both now accept `0`, `none`, `off` or `unlimited` for no limit, and `_` digit separators.
 - **Breaking for scripts that relied on the cap to stop a runaway loop:** set `NULANG_STEP_LIMIT=10000000` or pass `--step-limit 10000000` to restore it. Embedders can call `VM::set_default_step_limit` / `VM::set_step_limit_override`.
 
+### Five more LangBench ports run natively — 2027-01-01
+- **FFT, raytrace, SHA-256, BLAKE3 and binary trees** join sieve, nbody and matmul as fixtures in `tests/fixtures/langbench/`, with bytecode-vs-native parity tests at reduced sizes. At full size each prints the exact `RESULT=` line hbench expects, on the VM and with `--backend native`.
+- **Native timings on a 4-vCPU cloud VM against gcc -O3:** sieve 5.3x, FFT 7.8x, binary trees 14.4x, SHA-256 14.7x, nbody 15.9x, matmul 26.6x, BLAKE3 48x and raytrace 53x slower than C, about 18x as a geometric mean of the eight. No language change.
+
+### Type checker no longer overflows the stack on recursive variants — 2027-01-01
+- **A recursive function that passes its own result straight to a constructor of a recursive type now type-checks.** For `type Tree = Leaf | Node((Tree, Tree))`, a function such as `fn mk(d: Int) -> Tree { if d > 0 then Node((mk(d - 1), mk(d - 1))) else Leaf }` crashed `nulang` (and `--check`) with a stack overflow, because unification bound the inner `Tree` variable to an unrolling of itself. Binding through the extra `let` that worked around it is no longer needed.
+- Wrong payloads are still rejected (`Node((1, Leaf))`, a branch returning `Int`), and a value that would have to contain itself, such as `if b then x else Some(x)`, is now an infinite-type error instead of a stack overflow. Found while porting LangBench's binary-trees workload.
+
 ### Node identity bound to the TLS certificate — 2026-12-31
 - **Outbound mutual-TLS connections now verify that the peer's certificate proves the node id it claims.** The check ran before the TLS handshake, when no certificate was available yet, and was silently skipped, so any holder of a certificate from the cluster CA could impersonate another node to a peer that dialed it. A TLS peer whose certificate cannot be checked is now refused.
 - **Packets that name their sender are dropped unless they name the connection's authenticated peer.** This covers heartbeats, goodbyes, actor messages, links, monitors and `Down` notices. Previously one member could revive or remove another, or report its actors dead.
@@ -477,6 +485,8 @@ version + migration.*
 
 ### Typed JIT native SSA across arithmetic, loops, and simple CFGs — 2026-09-22
 - **The typed Cranelift JIT now keeps proven Int/Float values in native SSA form across arithmetic chains, simple loop backedges, and conservative forward-branch joins** (`src/jit/typed_compiler.rs`). It preserves Nulang's 48-bit integer wrap, nullable division/modulo behavior, NaN canonicalization, and runtime-helper fallbacks while avoiding repeated tag/unbox/register-file round trips. Per-block forward must-type analysis makes type facts CFG-derived rather than bytecode-emission-order-dependent. The implementation is the current-main replay of the independently tested #738→#768→#770→#771→#773→#774 stack.
+### MIR scalar copy propagation and constant-branch pruning — 2026-09-22
+- **Canonical MIR optimization now removes redundant definitely-scalar block-local copies and folds locally-proven constant branches before bytecode lowering** (`src/mir_codegen.rs`). The pass remains conservative across CFG boundaries and excludes heap-capable locals so ownership/drop semantics are unchanged. Unreachable pruning preserves effect-handler roots, and reachable `Panic` is explicitly treated as observable/divergent so DCE cannot erase contract failures.
 
 ### Candidate-only JIT hotness probing — 2026-09-22
 - **Cold interpreted execution now probes JIT hotness only at candidate compiled-region entries** (`src/vm.rs`). The VM precomputes per-module candidates for execution/function/behavior entries, source-statement starts, branch targets/fallthroughs, and successors of compilation boundaries, avoiding JIT backend dispatch and hot-counter mutation at ordinary straight-line bytecode PCs without changing language semantics.
@@ -495,6 +505,19 @@ version + migration.*
 *Breaking changes require an accepted RFC and a deprecation cycle of at least
 two major versions.*
 
+### WASM component authority unification — 2026-09-20
+- **Wasmtime component host imports now use the typed runtime authority model**
+  (Experimental, `src/wasm_component_runtime.rs`). The backend-specific
+  `Capabilities { allow_log, allow_clock, allow_random }` policy has been
+  removed. `ComponentRuntime::new` is deny-by-default and
+  `ComponentRuntime::new_with_authority` accepts the same
+  `AuthorityManifest` used by the actor/runtime authority stack.
+- **WIT host operations require exact grants at both link and dispatch time.**
+  `IO::Log`, `Time::Now`, and `Random::U64` are represented through the
+  existing typed `AuthorityGrant::Other` extension point. A sibling grant does
+  not authorize another operation, and unauthorized imports are omitted from
+  the linker so component instantiation fails closed. This advances #334
+  without introducing a second WASM-specific sandbox policy.
 ### Actor-capable `.nbc` execution — 2026-09-22
 - **Precompiled actor/workflow artifacts execute through the real Runtime**
   instead of standalone VM actor callbacks. Serialized modules carrying actor

@@ -1,0 +1,40 @@
+// Same algorithm as hbench 08_binary_trees/bench.c: bottom-up trees,
+// stretch depth 17, long-lived depth 16, depths 4..16 step 2.
+// Nulang is garbage-collected, so there is no explicit free_tree.
+type Tree = Leaf | Node((Tree, Tree))
+
+fn make_tree(depth: Int) -> Tree {
+    if depth > 0 then Node((make_tree(depth - 1), make_tree(depth - 1))) else Node((Leaf, Leaf))
+}
+
+fn check_tree(t: Tree) -> Int {
+    match t {
+        Node((l, r)) => match l {
+            Leaf => 1,
+            Node(_) => 1 + check_tree(l) + check_tree(r)
+        },
+        Leaf => 0
+    }
+}
+
+fn run_trees(min_depth: Int, max_depth: Int) -> Int {
+    let stretch_check = check_tree(make_tree(max_depth + 1))
+    let long_lived = make_tree(max_depth)
+    var total = 0
+    var depth = min_depth
+    while depth <= max_depth {
+        let iterations = 1 << (max_depth - depth + min_depth)
+        var check = 0
+        var i = 0
+        while i < iterations {
+            check = check + check_tree(make_tree(depth))
+            i = i + 1
+        }
+        total = total + check
+        depth = depth + 2
+    }
+    let long_check = check_tree(long_lived)
+    perform IO.print("RESULT=" + perform Int.to_string(stretch_check) + ":" + perform Int.to_string(total) + ":" + perform Int.to_string(long_check))
+    total
+}
+run_trees(4, 16)

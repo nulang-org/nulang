@@ -5702,7 +5702,7 @@ impl Parser {
         let self_tv = *self
             .global_type_constructors
             .entry(name.to_string())
-            .or_insert_with(TypeVar::fresh);
+            .or_insert_with(TypeVar::fresh_recursive_placeholder);
         self.local_type_params.insert(name.to_string(), self_tv);
 
         // Position the cursor just past the keyword(s): 'type' or 'opaque type'.
