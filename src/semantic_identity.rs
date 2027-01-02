@@ -1317,7 +1317,7 @@ impl Encoder {
             self.behavior_ref(behavior);
         }
 
-        self.bool(actor.is_workflow);
+        self.bool(actor.uses_workflow_history());
         self.bool(actor.is_agent);
         self.bool(actor.is_organization);
         self.bool(actor.activation_policy() == crate::bytecode::ActorActivation::Virtual);

@@ -2434,7 +2434,13 @@ fn hot_reload_behavior(
     };
     // Rebuild bytecode offsets from the cached module (compressed to the
     // actor's own behaviors for workflow actors — local step ids).
-    let offsets = crate::runtime::spawn::bytecode_offsets_for(module, actor.is_workflow);
+    let meta = if actor.uses_workflow_history() {
+        super::behavior_ownership::actor_meta_for_runtime_name(module, &actor.name)
+            .or_else(|| module.actor_metadata.iter().find(|meta| meta.uses_workflow_history()))
+    } else {
+        None
+    };
+    let offsets = crate::runtime::spawn::bytecode_offsets_for(module, meta);
     actor.bytecode_module = Some(Box::new(module.clone()));
     actor.bytecode_offsets = offsets;
     warn!(

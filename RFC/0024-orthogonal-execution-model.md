@@ -183,7 +183,11 @@ In particular:
   Grain registration and instance-name lookup consume that policy. The
   compiler still emits the legacy virtual flag for older bytecode readers;
   current readers fall back to it when activation metadata is absent.
-- workflow durability/history should migrate to explicit durable-computation metadata;
+- Workflow bytecode declares its replay journal through explicit history
+  metadata. Dispatch, timers, and recovery use that policy independently of
+  the surface role. The compiler still emits the legacy workflow flag, and
+  readers use it when the history metadata is absent. Journal and snapshot
+  formats retain their existing layout.
 - agent/inference behavior should migrate to effects/authority/library metadata;
 - organization should migrate to supervision/policy composition;
 - actor execution semantics remain actor execution semantics independent of those origins.

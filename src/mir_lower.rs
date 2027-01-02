@@ -275,6 +275,9 @@ fn reserve_decl(ctx: &mut ModuleCtx, decl: &hir::Decl) -> NuResult<()> {
                 state_defaults,
                 behavior_indices,
                 is_workflow: a.is_workflow,
+                workflow_history: a
+                    .is_workflow
+                    .then_some(crate::bytecode::WorkflowHistory::ReplayJournal),
                 is_agent: a.is_agent,
                 is_organization: a.is_organization,
                 is_virtual: a.activation == crate::bytecode::ActorActivation::Virtual,

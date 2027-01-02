@@ -2701,7 +2701,7 @@ fn run_nbc_module(
     let has_actors = !module.actor_metadata.is_empty() || !module.behaviors.is_empty();
     let has_durable = module.actor_metadata.iter().any(|meta| {
         meta.persistent
-            || meta.is_workflow
+            || meta.uses_workflow_history()
             || meta.state_models.iter().any(|(_, model)| {
                 matches!(
                     model,

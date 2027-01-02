@@ -6,7 +6,6 @@
 //! table as one globally interchangeable namespace.
 
 use crate::bytecode::{ActorActivation, ActorMeta, CodeModule};
-use crate::primitives::ActorRole;
 
 pub(crate) fn actor_meta_for_runtime_name<'a>(
     module: &'a CodeModule,
@@ -55,12 +54,13 @@ pub(crate) fn module_behavior_index_for_actor(
 }
 
 fn module_behavior_index_for_meta(meta: &ActorMeta, runtime_behavior_idx: usize) -> Option<usize> {
-    match meta.role().ok()? {
-        ActorRole::Workflow => meta.behavior_indices.get(runtime_behavior_idx).copied(),
-        _ => meta
-            .behavior_indices
+    meta.role().ok()?;
+    if meta.uses_workflow_history() {
+        meta.behavior_indices.get(runtime_behavior_idx).copied()
+    } else {
+        meta.behavior_indices
             .contains(&runtime_behavior_idx)
-            .then_some(runtime_behavior_idx),
+            .then_some(runtime_behavior_idx)
     }
 }
 
@@ -87,7 +87,7 @@ fn runtime_behavior_id_for_meta(
     meta: &ActorMeta,
     behavior: &str,
 ) -> Option<usize> {
-    let role = meta.role().ok()?;
+    meta.role().ok()?;
 
     for (local_idx, &module_idx) in meta.behavior_indices.iter().enumerate() {
         let full_name = module.behaviors.get(module_idx)?.name.as_str();
@@ -95,9 +95,10 @@ fn runtime_behavior_id_for_meta(
             .strip_prefix(meta.name.as_str())
             .and_then(|rest| rest.strip_prefix('.'));
         if full_name == behavior || short_name == Some(behavior) {
-            return Some(match role {
-                ActorRole::Workflow => local_idx,
-                _ => module_idx,
+            return Some(if meta.uses_workflow_history() {
+                local_idx
+            } else {
+                module_idx
             });
         }
     }

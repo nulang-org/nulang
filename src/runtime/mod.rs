@@ -204,7 +204,7 @@ const DEHYDRATE_CHECK_INTERVAL: u64 = 50;
 fn suspension_marker(actor: &Actor, signal_name: Option<String>) -> Option<String> {
     match signal_name {
         Some(name) => Some(name),
-        None if actor.is_workflow => Some(LLM_SUSPEND_MARKER.to_string()),
+        None if actor.uses_workflow_history() => Some(LLM_SUSPEND_MARKER.to_string()),
         None => None,
     }
 }
@@ -972,7 +972,7 @@ impl Runtime {
                 .map(|(name, model)| (name.clone(), map_ast_state_model(*model)))
                 .collect();
             let bytecode_offsets =
-                crate::runtime::spawn::bytecode_offsets_for(module, meta.is_workflow);
+                crate::runtime::spawn::bytecode_offsets_for(module, Some(meta));
             let compensation_offsets: Vec<Option<usize>> = meta
                 .behavior_indices
                 .iter()
@@ -5406,7 +5406,7 @@ impl Runtime {
         let actor_ids: Vec<u64> = self
             .actors
             .iter()
-            .filter(|(_, a)| a.is_workflow)
+            .filter(|(_, a)| a.uses_workflow_history())
             .map(|(id, _)| *id)
             .collect();
         for actor_id in actor_ids {
@@ -5499,7 +5499,17 @@ impl Runtime {
                     module,
                     snapshot.schema_name.as_deref(),
                 ) {
-                    Ok(meta) => Some(meta.clone()),
+                    Ok(meta) => {
+                        if let Err(error) = meta.role() {
+                            warn!(
+                                actor_id,
+                                %error,
+                                "refusing to recover actor with conflicting role metadata"
+                            );
+                            return None;
+                        }
+                        Some(meta.clone())
+                    }
                     Err(err) => {
                         warn!(
                             "nulang-recover: refusing actor {} with invalid schema identity: {}",
@@ -5529,10 +5539,12 @@ impl Runtime {
                 }
             };
         let workflow_events = self.persistence.read_workflow_events(actor_id);
-        let is_workflow = selected_meta
-            .as_ref()
-            .map(|meta| meta.is_workflow)
-            .unwrap_or(!workflow_events.is_empty());
+        let workflow_history = match &selected_meta {
+            Some(meta) => meta.workflow_history_policy(),
+            None => (!workflow_events.is_empty())
+                .then_some(crate::bytecode::WorkflowHistory::ReplayJournal),
+        };
+        let is_workflow = workflow_history.is_some();
         let is_agent = selected_meta
             .as_ref()
             .map(|meta| meta.is_agent)
@@ -5710,7 +5722,10 @@ impl Runtime {
             0,
         );
         actor.persistent = true;
-        actor.is_workflow = is_workflow;
+        actor.is_workflow = selected_meta
+            .as_ref()
+            .map_or(is_workflow, |meta| meta.is_workflow);
+        actor.workflow_history = workflow_history;
         actor.is_agent = is_agent;
         actor.sequence = snapshot.sequence;
         actor.activation_epoch = snapshot.activation_epoch;
@@ -6083,12 +6098,12 @@ impl Runtime {
             ),
         }
         .map_err(|err| err.to_string())?;
-        let role = meta.role().map_err(|err| err.to_string())?;
+        meta.role().map_err(|err| err.to_string())?;
         let authority_manifest =
             crate::authority::AuthorityManifest::from_token_set(&snapshot.authority_tokens)
                 .map_err(|err| err.to_string())?;
-        let offsets = crate::runtime::spawn::bytecode_offsets_for_role(module, role);
-        let compensation_offsets: Vec<Option<usize>> = if meta.is_workflow {
+        let offsets = crate::runtime::spawn::bytecode_offsets_for(module, Some(meta));
+        let compensation_offsets: Vec<Option<usize>> = if meta.uses_workflow_history() {
             meta.behavior_indices
                 .iter()
                 .map(|&i| module.behaviors[i].compensate_offset)
@@ -6108,6 +6123,7 @@ impl Runtime {
         );
         actor.persistent = true;
         actor.is_workflow = meta.is_workflow;
+        actor.workflow_history = meta.workflow_history_policy();
         actor.is_agent = meta.is_agent;
         actor.sequence = snapshot.sequence;
         actor.activation_epoch = snapshot.activation_epoch;
@@ -6340,7 +6356,7 @@ impl Runtime {
                 }
             }
         };
-        let is_workflow = schema_meta.as_ref().is_some_and(|meta| meta.is_workflow);
+        let is_workflow = schema_meta.as_ref().is_some_and(|meta| meta.uses_workflow_history());
 
         let actor =
             match Self::restore_actor_from_snapshot(actor_id, &module, &snapshot, None, None) {
@@ -7081,6 +7097,7 @@ impl Runtime {
             compensation_offsets: actor.compensation_offsets.clone(),
             persistent: actor.persistent,
             is_workflow: actor.is_workflow,
+            workflow_history: actor.workflow_history,
             is_agent: actor.is_agent,
         });
         let spec = ChildSpec { restart, ..spec };

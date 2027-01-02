@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::primitives::ActorRole;
 use crate::types::ExitReason;
 
 use tracing::warn;
@@ -140,6 +139,7 @@ pub struct RestartTemplate {
     pub compensation_offsets: Vec<Option<usize>>,
     pub persistent: bool,
     pub is_workflow: bool,
+    pub workflow_history: Option<crate::bytecode::WorkflowHistory>,
     pub is_agent: bool,
 }
 
@@ -361,6 +361,7 @@ impl Supervisor {
         new_actor.compensation_offsets = template.compensation_offsets.clone();
         new_actor.persistent = template.persistent;
         new_actor.is_workflow = template.is_workflow;
+        new_actor.workflow_history = template.workflow_history;
         new_actor.is_agent = template.is_agent;
         new_actor.state = ActorState::Running;
         new_actor.parent = Some(self.id);
@@ -373,19 +374,16 @@ impl Supervisor {
                 template.compensation_offsets.clone(),
             );
         }
-        let role = match new_actor.role() {
-            Ok(role) => role,
-            Err(error) => {
-                warn!(
-                    supervisor = %self.name,
-                    child = %spec.id,
-                    %error,
-                    "refusing to restart child with conflicting role metadata"
-                );
-                return None;
-            }
-        };
-        let is_workflow = matches!(role, ActorRole::Workflow);
+        if let Err(error) = new_actor.role() {
+            warn!(
+                supervisor = %self.name,
+                child = %spec.id,
+                %error,
+                "refusing to restart child with conflicting role metadata"
+            );
+            return None;
+        }
+        let is_workflow = new_actor.uses_workflow_history();
         runtime.actors.insert(new_id, new_actor);
         // Register CRDT-backed fields with the CrdtManager.
         if let Some(ref mut mgr) = runtime.crdt_manager {

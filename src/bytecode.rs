@@ -556,6 +556,14 @@ impl ActorActivation {
     }
 }
 
+/// Durable history contract used to resume a workflow after interruption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowHistory {
+    /// Resume from the existing workflow event and activation journal.
+    ReplayJournal,
+}
+
 /// Actor metadata for durable execution.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActorMeta {
@@ -569,6 +577,9 @@ pub struct ActorMeta {
     pub behavior_indices: Vec<usize>,
     /// True if this actor was generated from a `workflow` declaration.
     pub is_workflow: bool,
+    /// Explicit replay contract. Older artifacts use the workflow flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_history: Option<WorkflowHistory>,
     /// True if this actor was generated from an `agent` declaration.
     pub is_agent: bool,
     /// True if from organization (RFC 0009).
@@ -613,6 +624,15 @@ fn default_version() -> u32 {
     1
 }
 impl ActorMeta {
+    pub fn workflow_history_policy(&self) -> Option<WorkflowHistory> {
+        self.workflow_history
+            .or(self.is_workflow.then_some(WorkflowHistory::ReplayJournal))
+    }
+
+    pub fn uses_workflow_history(&self) -> bool {
+        self.workflow_history_policy().is_some()
+    }
+
     pub fn activation_policy(&self) -> ActorActivation {
         self.activation
             .unwrap_or_else(|| ActorActivation::from_virtual_flag(self.is_virtual))
@@ -626,6 +646,7 @@ impl ActorMeta {
             state_defaults: Vec::new(),
             behavior_indices: Vec::new(),
             is_workflow: false,
+            workflow_history: None,
             is_agent: false,
             is_organization: false,
             is_virtual: false,

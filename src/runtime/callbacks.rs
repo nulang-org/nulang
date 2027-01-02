@@ -1598,7 +1598,7 @@ impl crate::vm::ActorVmCallbacks for BytecodeRuntimeCallbacks {
                 return None;
             }
             let actor = (*self.runtime).actors.get(&self.actor_id)?;
-            if !actor.is_workflow {
+            if !actor.uses_workflow_history() {
                 return Some(crate::vm::Value::unit());
             }
             let vm = (*self.runtime).vm.as_mut()?;

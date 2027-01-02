@@ -3851,11 +3851,21 @@ match { a: 2, b: 9 } with {
 
     #[test]
     fn test_workflow_survives_node_restart() {
+        assert_workflow_survives_node_restart(false);
+    }
+
+    #[test]
+    fn test_legacy_workflow_survives_node_restart() {
+        assert_workflow_survives_node_restart(true);
+    }
+
+    fn assert_workflow_survives_node_restart(legacy: bool) {
         // A two-step workflow that emits durable events and advances its
         // step_index in each step.  We run the first step, simulate a node
         // restart by loading the actor into a fresh runtime sharing the same
         // persistence store, then run the second step and verify final state.
         let source = r#"
+            actor Prefix { behavior ping() { nil } }
             workflow Counter {
                 step start { (emit Started(0), self.step_index = self.step_index + 1) }
                 step second { (emit Incremented(1), self.step_index = self.step_index + 1) }
@@ -3864,14 +3874,29 @@ match { a: 2, b: 9 } with {
         "#;
 
         let store = SharedMemoryStore::new();
-        let (module, _ty) = compile_source(source).unwrap();
-        let meta = module.actor_metadata.first().unwrap();
-        let mut offsets = vec![0; module.behaviors.len()];
-        for &idx in &meta.behavior_indices {
-            if let Some(entry) = module.behaviors.get(idx) {
-                offsets[idx] = entry.code_offset;
-            }
+        let (mut module, _ty) = compile_source(source).unwrap();
+        let meta = module
+            .actor_metadata
+            .iter_mut()
+            .find(|meta| meta.name == "Counter")
+            .unwrap();
+        assert_eq!(
+            meta.workflow_history,
+            Some(crate::bytecode::WorkflowHistory::ReplayJournal)
+        );
+        if legacy {
+            meta.workflow_history = None;
+        } else {
+            meta.is_workflow = false;
+            meta.persistent = false;
         }
+        let offsets: Vec<_> = meta
+            .behavior_indices
+            .iter()
+            .map(|&index| module.behaviors[index].code_offset)
+            .collect();
+        let nbc = module.to_nbc(None).unwrap();
+        let module = crate::bytecode::CodeModule::from_nbc(&nbc).unwrap().module;
 
         // First runtime: spawn, advance the first step, and run scheduler.
         let rt1 = Rc::new(RefCell::new(Runtime::new()));

@@ -172,9 +172,8 @@ fn try_spawn_actor_with_id(
     actor.persistent = persistent;
     let workflow_name = workflow.map(|n| n.to_string());
     if let Some(name) = workflow {
-        // Legacy storage field retained until the versioned ActorRole format
-        // migration. Semantic reads use Actor::role()/ActorMeta::role().
         actor.is_workflow = true;
+        actor.workflow_history = Some(crate::bytecode::WorkflowHistory::ReplayJournal);
         actor.name = name.to_string();
         actor.register_behavior("__timer_fired", timer_fired_handler);
     }
@@ -295,49 +294,23 @@ fn restore_persistent_state(
     }
 }
 
-/// Compatibility wrapper for recovery/distribution paths that still carry the
-/// legacy workflow boolean. New semantic code should call
-/// [`bytecode_offsets_for_role`] with the canonical [`ActorRole`].
+/// Ordinary actors use module-global behavior IDs. A workflow journal
+/// records step-local IDs in the declaring workflow's behavior order.
 pub(crate) fn bytecode_offsets_for(
     module: &crate::bytecode::CodeModule,
-    is_workflow: bool,
+    meta: Option<&crate::bytecode::ActorMeta>,
 ) -> Vec<usize> {
-    let role = if is_workflow {
-        ActorRole::Workflow
-    } else {
-        ActorRole::Plain
-    };
-    bytecode_offsets_for_role(module, role)
-}
-
-/// Build a bytecode actor's `bytecode_offsets` vector from its canonical role.
-///
-/// Ordinary bytecode actors are dispatched by WHOLE-MODULE behavior id
-/// (`bytecode_offsets` indexes the module's full behavior list). Workflow
-/// actors are the exception: `layout_workflow_behavior_table` assigns
-/// steps LOCAL ids 0..step_count-1 (internal behaviors like
-/// `__timer_fired` come after), so a workflow's offsets must be its OWN
-/// behaviors compressed to local order — a plain actor declared before
-/// the workflow would otherwise shift every step (SPEC2 §10 known-issue
-/// #2, also seen at recover/migrate/hot-reload).
-pub(crate) fn bytecode_offsets_for_role(
-    module: &crate::bytecode::CodeModule,
-    role: ActorRole,
-) -> Vec<usize> {
-    if matches!(role, ActorRole::Workflow) {
-        module
-            .actor_metadata
+    if let Some(meta) = meta.filter(|meta| meta.uses_workflow_history()) {
+        meta.behavior_indices
             .iter()
-            .find(|m| matches!(m.role(), Ok(ActorRole::Workflow)))
-            .map(|meta| {
-                meta.behavior_indices
-                    .iter()
-                    .map(|&i| module.behaviors[i].code_offset)
-                    .collect()
-            })
-            .unwrap_or_else(|| module.behaviors.iter().map(|b| b.code_offset).collect())
+            .map(|&index| module.behaviors[index].code_offset)
+            .collect()
     } else {
-        module.behaviors.iter().map(|b| b.code_offset).collect()
+        module
+            .behaviors
+            .iter()
+            .map(|behavior| behavior.code_offset)
+            .collect()
     }
 }
 
@@ -369,6 +342,7 @@ fn try_spawn_from_module(
         None => ActorRole::Plain,
     };
 
+    let uses_history = meta.is_some_and(|meta| meta.uses_workflow_history());
     let id = if let Some(meta) = meta {
         let state_models: HashMap<String, StateModel> = meta
             .state_models
@@ -387,8 +361,8 @@ fn try_spawn_from_module(
                 fields
             }),
             state_models,
-            meta.persistent,
-            if matches!(role, ActorRole::Workflow) {
+            meta.persistent || uses_history,
+            if uses_history {
                 Some(meta.name.as_str())
             } else {
                 None
@@ -409,7 +383,7 @@ fn try_spawn_from_module(
     if !rt.actors.contains_key(&id) {
         return Ok(Value::nil());
     }
-    let offsets: Vec<usize> = bytecode_offsets_for_role(module, role);
+    let offsets: Vec<usize> = bytecode_offsets_for(module, meta);
     // compensation_offsets filtered to this actor's own behaviors so
     // step-local indices in run_saga_compensation match.
     let compensation_offsets: Vec<Option<usize>> = if let Some(meta) = meta {
@@ -434,6 +408,8 @@ fn try_spawn_from_module(
             // actor_<id>, which made runtime ownership checks guess globally.
             // Manual/native actors still retain their synthetic instance name.
             actor.name = meta.name.clone();
+            actor.is_workflow = meta.is_workflow;
+            actor.workflow_history = meta.workflow_history_policy();
             if matches!(role, ActorRole::Agent) {
                 // Legacy storage flag retained until the serialized role enum
                 // replaces the compatibility booleans.
@@ -465,7 +441,7 @@ fn try_spawn_from_module(
     // Wire AOT-native dispatch only when native codegen is present.
     #[cfg(feature = "native-codegen")]
     if let Some(meta) = meta.as_ref() {
-        if !matches!(role, ActorRole::Workflow) {
+        if !uses_history {
             let module_ptr = rt.aot_modules.get(&meta.name).copied();
             if let Some(module_ptr) = module_ptr {
                 let aot_module = unsafe { &*module_ptr };
@@ -500,7 +476,7 @@ fn try_spawn_from_module(
             }
         }
     }
-    if matches!(role, ActorRole::Workflow) {
+    if uses_history {
         layout_workflow_behavior_table(rt, id);
     }
     register_recovery_module(rt, id, module.clone(), offsets, compensation_offsets);
@@ -567,7 +543,7 @@ pub(crate) fn spawn_from_module_with_authority(
 /// each bytecode step plus the internal `__timer_fired` handler.
 pub(crate) fn layout_workflow_behavior_table(rt: &mut Runtime, actor_id: u64) {
     if let Some(actor) = rt.actors.get_mut(&actor_id) {
-        if !matches!(actor.role(), Ok(ActorRole::Workflow)) {
+        if !actor.uses_workflow_history() {
             return;
         }
         let step_count = actor.bytecode_offsets.len();
