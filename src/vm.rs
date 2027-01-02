@@ -355,6 +355,18 @@ pub trait ActorVmCallbacks: std::any::Any + std::fmt::Debug {
         PerformAsyncResult::Ready(None)
     }
 
+    /// Interpreter dispatch with the exact bytecode site. Runtime adapters
+    /// that need semantic site identity can inspect the executing module and PC.
+    fn perform_async_at_site(
+        &mut self,
+        effect_op: &str,
+        module: &CodeModule,
+        _pc: usize,
+        args: &[Value],
+    ) -> NuResult<PerformAsyncResult> {
+        Ok(self.perform_async(effect_op, &module.constants, args))
+    }
+
     /// Try to receive a message from the current actor's mailbox.
     /// Returns `Some((behavior_id, value))` if a message is available,
     /// or `None` if the mailbox is empty. Default returns `None`.
@@ -3402,6 +3414,13 @@ impl VM {
     /// (e.g. set by the actor runtime with pre-populated argument registers),
     /// reuse it; otherwise create a fresh frame. This lets actor behavior
     /// handlers receive their arguments.
+    pub(crate) fn run_from_interpreted(&mut self, module_idx: usize, pc: usize) -> NuResult<Value> {
+        let jit = self.jit_session.take();
+        let result = self.run_from(module_idx, pc);
+        self.jit_session = jit;
+        result
+    }
+
     pub fn run_from(&mut self, module_idx: usize, pc: usize) -> NuResult<Value> {
         self.yield_pending = false;
 
@@ -4461,14 +4480,11 @@ impl VM {
         // Pass the full frame register slice and the module's constant pool
         // so the callback can resolve string-id arguments from registers.
         let args = &self.frames[frame_idx].regs;
-        let constants = self
-            .modules
-            .get(module_idx)
-            .map(|m| &m.constants[..])
-            .unwrap_or(&[]);
+        let module = &self.modules[module_idx];
+        let pc = self.frames[frame_idx].pc - 1;
         match self
             .actor_callbacks
-            .perform_async(&effect_op, constants, args)
+            .perform_async_at_site(&effect_op, module, pc, args)?
         {
             PerformAsyncResult::Ready(result) => {
                 let value = match result {

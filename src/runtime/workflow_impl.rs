@@ -211,6 +211,24 @@ fn build_actor_snapshot_at_sequence(
 /// commits, signals, compensation) must use this path so storage failure cannot
 /// be mistaken for a committed transition.
 pub(crate) fn try_checkpoint_actor(rt: &mut Runtime, actor_id: u64) -> std::io::Result<()> {
+    if crate::runtime::durable_async::enabled(rt, actor_id) {
+        let snapshot_sequence = rt
+            .persistence
+            .load_snapshot(actor_id)
+            .map_or(0, |snapshot| snapshot.sequence);
+        if rt
+            .persistence
+            .read_journal(actor_id)
+            .iter()
+            .any(|entry| entry.sequence > snapshot_sequence)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "cannot checkpoint over an unfinished durable inference command",
+            ));
+        }
+        return commit_actor_checkpoint(rt, actor_id, |_| Vec::new());
+    }
     let sequence = next_sequence(rt, actor_id);
     let Some(snapshot) = build_actor_snapshot_at_sequence(rt, actor_id, sequence)? else {
         return Ok(());
@@ -241,6 +259,20 @@ pub(crate) fn commit_workflow_command(
     behavior_id: u16,
     payload: Vec<PersistedValue>,
 ) -> std::io::Result<WorkflowActivationId> {
+    let sequence = commit_actor_command(rt, actor_id, behavior_id, payload)?;
+    let activation = WorkflowActivationId::new(actor_id, sequence);
+    if let Some(actor) = rt.actors.get_mut(&actor_id) {
+        actor.current_workflow_activation = Some(activation);
+    }
+    Ok(activation)
+}
+
+pub(crate) fn commit_actor_command(
+    rt: &mut Runtime,
+    actor_id: u64,
+    behavior_id: u16,
+    payload: Vec<PersistedValue>,
+) -> std::io::Result<u64> {
     let activation_epoch = rt
         .actors
         .get(&actor_id)
@@ -249,17 +281,16 @@ pub(crate) fn commit_workflow_command(
         .ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                "workflow command admission requires a live persistent actor",
+                "durable command admission requires a live persistent actor",
             )
         })?;
     let expected_previous_sequence = rt.persistence.latest_sequence(actor_id);
     let sequence = expected_previous_sequence.checked_add(1).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "workflow command transition sequence overflow",
+            "durable command transition sequence overflow",
         )
     })?;
-    let activation = WorkflowActivationId::new(actor_id, sequence);
 
     rt.persistence.commit_transition(DurableTransition {
         version: DURABLE_TRANSITION_VERSION,
@@ -281,9 +312,8 @@ pub(crate) fn commit_workflow_command(
 
     if let Some(actor) = rt.actors.get_mut(&actor_id) {
         actor.sequence = sequence;
-        actor.current_workflow_activation = Some(activation);
     }
-    Ok(activation)
+    Ok(sequence)
 }
 
 /// Atomically commit the durable state produced by one successful workflow
@@ -298,17 +328,31 @@ pub(crate) fn commit_step_completed(
     activation: Option<WorkflowActivationId>,
     step_name: String,
 ) -> std::io::Result<()> {
+    commit_actor_checkpoint(rt, actor_id, |sequence| {
+        vec![WorkflowEvent::StepCompleted {
+            sequence,
+            activation,
+            step_name,
+        }]
+    })
+}
+
+pub(crate) fn commit_actor_checkpoint(
+    rt: &mut Runtime,
+    actor_id: u64,
+    events: impl FnOnce(u64) -> Vec<WorkflowEvent>,
+) -> std::io::Result<()> {
     let expected_previous_sequence = rt.persistence.latest_sequence(actor_id);
     let sequence = expected_previous_sequence.checked_add(1).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "workflow terminal transition sequence overflow",
+            "durable checkpoint sequence overflow",
         )
     })?;
     let snapshot = build_actor_snapshot_at_sequence(rt, actor_id, sequence)?.ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            "workflow terminal transition requires a live persistent actor",
+            "durable checkpoint requires a live persistent actor",
         )
     })?;
     let activation_epoch = snapshot.activation_epoch;
@@ -321,11 +365,7 @@ pub(crate) fn commit_step_completed(
         expected_previous_sequence,
         command: None,
         snapshot: Some(snapshot.clone()),
-        workflow_events: vec![WorkflowEvent::StepCompleted {
-            sequence,
-            activation,
-            step_name,
-        }],
+        workflow_events: events(sequence),
         domain_events: vec![],
         durable_effects: vec![],
         outbox: vec![],

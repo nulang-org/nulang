@@ -1379,6 +1379,7 @@ fn id_arg(constants: &[crate::bytecode::Constant], args: &[crate::vm::Value], id
 pub(crate) struct BytecodeRuntimeCallbacks {
     runtime: *mut Runtime,
     actor_id: u64,
+    durable_turn: Option<super::durable_async::DurableAsyncTurn>,
 }
 
 // SAFETY: `runtime` is a transient borrow of the executing `Runtime` that
@@ -1395,7 +1396,16 @@ unsafe impl Sync for BytecodeRuntimeCallbacks {}
 
 impl BytecodeRuntimeCallbacks {
     pub(crate) fn new(runtime: *mut Runtime, actor_id: u64) -> Self {
-        BytecodeRuntimeCallbacks { runtime, actor_id }
+        BytecodeRuntimeCallbacks {
+            runtime,
+            actor_id,
+            durable_turn: None,
+        }
+    }
+
+    pub(crate) fn with_durable_command(mut self, sequence: Option<u64>) -> Self {
+        self.durable_turn = sequence.map(super::durable_async::DurableAsyncTurn::new);
+        self
     }
 
     fn authority_actor_id(&self) -> Option<u64> {
@@ -2071,6 +2081,28 @@ impl crate::vm::ActorVmCallbacks for BytecodeRuntimeCallbacks {
         }
     }
 
+    fn perform_async_at_site(
+        &mut self,
+        effect_op: &str,
+        module: &crate::bytecode::CodeModule,
+        pc: usize,
+        args: &[crate::vm::Value],
+    ) -> crate::types::NuResult<crate::vm::PerformAsyncResult> {
+        let rt = unsafe { &mut *self.runtime };
+        if super::durable_async::enabled(rt, self.actor_id) {
+            return super::durable_async::dispatch(
+                rt,
+                self.actor_id,
+                self.durable_turn.as_mut(),
+                effect_op,
+                module,
+                pc,
+                args,
+            );
+        }
+        Ok(self.perform_async(effect_op, &module.constants, args))
+    }
+
     #[cfg_attr(not(feature = "ai-runtime"), allow(unused_variables))]
     fn perform_async(
         &mut self,
@@ -2079,6 +2111,13 @@ impl crate::vm::ActorVmCallbacks for BytecodeRuntimeCallbacks {
         args: &[crate::vm::Value],
     ) -> crate::vm::PerformAsyncResult {
         use crate::vm::PerformAsyncResult;
+        if super::durable_async::enabled(unsafe { &*self.runtime }, self.actor_id) {
+            tracing::error!(
+                actor_id = self.actor_id,
+                "durable async dispatch requires an interpreted mailbox turn"
+            );
+            return PerformAsyncResult::Ready(None);
+        }
         match effect_op {
             #[cfg(feature = "ai-runtime")]
             "Inference.ask" | "LLM.ask" => {

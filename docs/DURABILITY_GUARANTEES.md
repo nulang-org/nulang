@@ -149,6 +149,31 @@ execute the VM's live `PerformAsync` callback, kill a process, verify provider
 side-effect deduplication, or prove atomic actor-turn completion. Those require
 separate integration and crash tests.
 
+## Interpreted mailbox dispatch with a durable inference provider (experimental)
+
+An embedder can install `Runtime::set_durable_inference_provider` and opt a
+persistent bytecode actor in with the `Inference::durable_ask` grant alongside
+`Inference::ask`. The adapter covers `perform Inference.ask(prompt)` in
+non-suspending mailbox behaviors of non-workflow actors. Use an atomic
+persistence backend, install the same deduplicating provider on recovery, and
+register the verified actor artifact. Deduplication is the responsibility of
+the installed provider.
+
+The runtime journals the command before executing bytecode. The interpreter
+passes the actual `PerformAsync` site to the host, which combines it with the
+persisted command sequence and the site's occurrence within the turn. The
+coordinator persists intent before dispatch, and the runtime checkpoints actor
+state after the behavior succeeds. Failed turns are discarded from live
+execution and can be recovered from the last committed snapshot and command
+journal.
+
+`tests/durable_actor_process_restart.rs` runs this path against file-backed
+SQLite. The subprocess pauses inside the provider after an independent
+mutation has committed. The parent kills it with SIGKILL, checks that the
+Nulang record is still `Prepared`, and starts a second process to recover the actor.
+The provider sees two attempts with the same operation ID and commits one
+mutation. This verifies the contract with a provider that honors deduplication.
+
 ## What is not yet a production-wide guarantee
 
 Passing this gate does **not** prove that every `perform`, workflow activity,
@@ -180,9 +205,14 @@ Run:
 bash scripts/test-durability-guarantees.sh
 ```
 
-The gate is deterministic and performs no public network calls, sleeps, or
-wall-clock assertions. It covers semantic-site artifact propagation, storage
-recovery, crash-window behavior, and the lower-level durable-effect contracts.
+The gate uses local fixtures and covers semantic-site artifact
+propagation, storage recovery, crash-window behavior, and the lower-level
+durable-effect contracts. The Unix process test uses a provider commit barrier
+and a bounded wait solely to detect a stalled child.
+
+The CI **Release Build** job also runs the named SIGKILL test under the public
+`release-cli` profile. Its job summary records the checked-out revision, runner,
+runtime, store, and outcome for that test.
 
 ## Competitive benchmark contract
 

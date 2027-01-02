@@ -159,6 +159,38 @@ jobs:
       - name: Build (public CLI release profile)
         run: cargo build --locked --release --no-default-features --features release-cli --bin nulang
 
+      - name: Verify durable actor recovery after SIGKILL
+        id: durable-actor-recovery
+        shell: bash
+        run: |
+          cargo test --locked --release --no-default-features --features release-cli \
+            --test durable_actor_process_restart -- --exact perform_async_reuses_operation_id_after_sigkill \
+            | tee "$RUNNER_TEMP/durable-actor-recovery.log"
+          grep -Fx 'test perform_async_reuses_operation_id_after_sigkill ... ok' \
+            "$RUNNER_TEMP/durable-actor-recovery.log"
+
+      - name: Record durable actor recovery evidence
+        if: always()
+        env:
+          RECOVERY_OUTCOME: ${{ steps.durable-actor-recovery.outcome }}
+        shell: bash
+        run: |
+          case "$RECOVERY_OUTCOME" in
+            success) result=PASS ;;
+            failure) result=FAIL ;;
+            cancelled) result=CANCELLED ;;
+            *) result=NOT_RUN ;;
+          esac
+          revision=$(git rev-parse --verify HEAD 2>/dev/null || printf 'unavailable')
+          {
+            echo '### Durable actor recovery after SIGKILL'
+            echo
+            printf '| Checkout | Runner | Cargo profile | Runtime | Store | Result |\n'
+            printf '| --- | --- | --- | --- | --- | --- |\n'
+            printf '| %s | %s %s | release-cli (release) | Bytecode interpreter | Local SQLite | %s |\n' \
+              "$revision" "$RUNNER_OS" "$RUNNER_ARCH" "$result"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Test (same profile as public release artifacts)
         run: cargo test --locked --release --no-default-features --features release-cli
 
