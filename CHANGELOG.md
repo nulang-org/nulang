@@ -1,4 +1,9 @@
 # Nulang Changelog
+### No VM step cap for programs run from the CLI — 2027-01-01
+- **`nulang <file>`, `--eval`, `--bench`, `--watch` and piped stdin no longer stop a program after 10 million VM steps.** Long computations (the LangBench ports, for example) ran out of steps unless `NULANG_STEP_LIMIT` was raised. The REPL, LSP, DAP, fuzzers, tests and embedders that create a `VM` keep the 10M-step safety net.
+- **Add `--step-limit <N|none>`**, which wins over `NULANG_STEP_LIMIT`. Both now accept `0`, `none`, `off` or `unlimited` for no limit, and `_` digit separators.
+- **Breaking for scripts that relied on the cap to stop a runaway loop:** set `NULANG_STEP_LIMIT=10000000` or pass `--step-limit 10000000` to restore it. Embedders can call `VM::set_default_step_limit` / `VM::set_step_limit_override`.
+
 ### Five more LangBench ports run natively — 2027-01-01
 - **FFT, raytrace, SHA-256, BLAKE3 and binary trees** join sieve, nbody and matmul as fixtures in `tests/fixtures/langbench/`, with bytecode-vs-native parity tests at reduced sizes. At full size each prints the exact `RESULT=` line hbench expects, on the VM and with `--backend native`.
 - **Native timings on a 4-vCPU cloud VM against gcc -O3:** sieve 5.3x, FFT 7.8x, binary trees 14.4x, SHA-256 14.7x, nbody 15.9x, matmul 26.6x, BLAKE3 48x and raytrace 53x slower than C, about 18x as a geometric mean of the eight. No language change.

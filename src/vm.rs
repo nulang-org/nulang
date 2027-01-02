@@ -2513,6 +2513,26 @@ fn compute_jit_candidate_pcs(module: &CodeModule) -> Vec<bool> {
     candidates
 }
 
+/// Default VM step limit for embedders that don't choose one: a safety net
+/// against runaway programs in the REPL, fuzzers and hosted runtimes.
+pub const DEFAULT_STEP_LIMIT: usize = 10_000_000;
+
+const STEP_LIMIT_UNSET: usize = 0;
+static STEP_LIMIT_OVERRIDE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(STEP_LIMIT_UNSET);
+static STEP_LIMIT_PROCESS_DEFAULT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(STEP_LIMIT_UNSET);
+
+/// Parse a step-limit setting: a positive count, or `0` / `none` / `off` /
+/// `unlimited` for no limit. Anything else is ignored (`None`).
+pub fn parse_step_limit(s: &str) -> Option<usize> {
+    let s = s.trim();
+    match s.to_ascii_lowercase().as_str() {
+        "0" | "none" | "off" | "unlimited" => Some(usize::MAX),
+        _ => s.replace('_', "").parse::<usize>().ok(),
+    }
+}
+
 /// Register-based bytecode virtual machine.
 ///
 /// Executes Nulang bytecode modules with:
@@ -3545,17 +3565,59 @@ impl VM {
         }
     }
 
-    /// Step limit, read once from the `NULANG_STEP_LIMIT` env var and
-    /// cached: re-reading the environment on every instruction costs an
-    /// env-mutex lock plus a String allocation per VM step.
+    /// Step limit, resolved once and cached: re-reading the environment on
+    /// every instruction costs an env-mutex lock plus a String allocation
+    /// per VM step.
+    ///
+    /// Precedence, highest first:
+    /// 1. [`VM::set_step_limit_override`] (the CLI's `--step-limit` flag),
+    /// 2. the `NULANG_STEP_LIMIT` env var,
+    /// 3. [`VM::set_default_step_limit`] (the CLI sets "unlimited" for
+    ///    script runs),
+    /// 4. [`DEFAULT_STEP_LIMIT`] (10M) for every other embedder: the REPL,
+    ///    fuzzers, tests and hosted runtimes keep the safety net.
+    ///
+    /// `0`, `none`, `off` and `unlimited` all mean no limit.
     pub(crate) fn step_limit() -> usize {
         static STEP_LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         *STEP_LIMIT.get_or_init(|| {
-            std::env::var("NULANG_STEP_LIMIT")
+            use std::sync::atomic::Ordering;
+            let over = STEP_LIMIT_OVERRIDE.load(Ordering::Relaxed);
+            if over != STEP_LIMIT_UNSET {
+                return over;
+            }
+            if let Some(n) = std::env::var("NULANG_STEP_LIMIT")
                 .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(10_000_000)
+                .and_then(|s| parse_step_limit(&s))
+            {
+                return n;
+            }
+            let dflt = STEP_LIMIT_PROCESS_DEFAULT.load(Ordering::Relaxed);
+            if dflt != STEP_LIMIT_UNSET {
+                return dflt;
+            }
+            DEFAULT_STEP_LIMIT
         })
+    }
+
+    /// Set the step limit that applies when `NULANG_STEP_LIMIT` is unset.
+    /// `None` means no limit. Must be called before the first VM step in
+    /// the process; later calls have no effect because the limit is cached.
+    pub fn set_default_step_limit(limit: Option<usize>) {
+        STEP_LIMIT_PROCESS_DEFAULT.store(
+            limit.map_or(usize::MAX, |n| if n == 0 { usize::MAX } else { n }),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Set a step limit that wins over `NULANG_STEP_LIMIT` (the CLI's
+    /// `--step-limit` flag). `None` means no limit. Same timing rule as
+    /// [`VM::set_default_step_limit`].
+    pub fn set_step_limit_override(limit: Option<usize>) {
+        STEP_LIMIT_OVERRIDE.store(
+            limit.map_or(usize::MAX, |n| if n == 0 { usize::MAX } else { n }),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// Attempt JIT execution for the current PC.
@@ -4989,7 +5051,7 @@ impl VM {
             if self.step_count > limit {
                 return Err(NuError::VMError {
                     msg: format!(
-                        "Step limit exceeded ({} steps). Set NULANG_STEP_LIMIT env var to increase.",
+                        "Step limit exceeded ({} steps). Set NULANG_STEP_LIMIT (or --step-limit) to a larger count, or to 0 for no limit.",
                         self.step_count
                     ),
                     span: Span::default(),
@@ -6638,11 +6700,16 @@ mod vm_tests {
     fn test_step_limit_default() {
         // This test just verifies the step limit mechanism exists.
         // Running 10M steps would take too long, so we verify the env var parsing.
-        let limit = std::env::var("NULANG_STEP_LIMIT")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(10_000_000);
-        assert_eq!(limit, 10_000_000, "Default step limit should be 10M");
+        assert_eq!(
+            DEFAULT_STEP_LIMIT, 10_000_000,
+            "Default step limit should be 10M"
+        );
+        assert_eq!(parse_step_limit("0"), Some(usize::MAX));
+        assert_eq!(parse_step_limit("none"), Some(usize::MAX));
+        assert_eq!(parse_step_limit("Unlimited"), Some(usize::MAX));
+        assert_eq!(parse_step_limit("250_000"), Some(250_000));
+        assert_eq!(parse_step_limit(" 42 "), Some(42));
+        assert_eq!(parse_step_limit("lots"), None);
     }
 
     /// Test 8: Python opcodes trap with error.
