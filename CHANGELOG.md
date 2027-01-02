@@ -1,4 +1,8 @@
 # Nulang Changelog
+### Durable artifact inspection — 2027-01-02
+- `nula artifact inspect` verifies a bytecode artifact against its behavior manifest, looks up archived artifacts by ID, and reports the schema migrations required by a proposed upgrade.
+- `nula durable inspect` reports snapshot and candidate schema metadata. Exact replay is reported as blocked when the snapshot has no artifact pin.
+
 ### The REPL keeps its step cap when opened with options — 2027-01-02
 - **`nulang -v`, `nulang --color always` and other option-only runs that open the interactive REPL keep the 10M-step safety net again**, like plain `nulang` and `--repl`. The step cap change above lifted the cap for them too, so a runaway loop typed at that prompt never stopped. `--step-limit` and `NULANG_STEP_LIMIT` still set the cap there.
 

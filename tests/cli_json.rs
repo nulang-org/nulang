@@ -222,6 +222,186 @@ fn nula_build_json_success() {
 }
 
 #[test]
+fn nula_inspection_verifies_historical_bundles_and_reports_unpinned_snapshots() {
+    use nulang::runtime::{ActorSnapshot, PersistedValue};
+
+    let dir = temp_dir("inspect");
+    scaffold_package(
+        &dir,
+        r#"
+persistent actor Counter {
+    state durable count: Int = 0
+    behavior get() { self.count }
+}
+fn main() = 1
+"#,
+        &[],
+    );
+    let build = run_nula(&dir, &["build", "--json"]);
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let file = ".nula/dist/jsonprobe.nbc";
+    let out = run_nula(&dir, &["artifact", "inspect", file]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let manifest: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let id = manifest["artifact"]["artifact_id"].as_str().unwrap();
+    std::fs::create_dir(dir.join("history")).unwrap();
+    let archived = dir.join(format!("history/{id}.nbc"));
+    std::fs::copy(dir.join(file), &archived).unwrap();
+    std::fs::copy(
+        dir.join(".nula/dist/jsonprobe.behavior.json"),
+        archived.with_extension("behavior.json"),
+    )
+    .unwrap();
+    let out = run_nula(&dir, &["artifact", "inspect", "--store", "history", id]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+        manifest
+    );
+    let digest = manifest["artifact"]["digest"].as_str().unwrap();
+    let out = run_nula(
+        &dir,
+        &[
+            "artifact", "inspect", "--store", "history", id, "--digest", digest,
+        ],
+    );
+    assert!(out.status.success());
+    let other_digest = format!("blake3:{}", "00".repeat(32));
+    let out = run_nula(
+        &dir,
+        &[
+            "artifact",
+            "inspect",
+            "--store",
+            "history",
+            id,
+            "--digest",
+            &other_digest,
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("historical byte digest mismatch"));
+
+    let actor_name = manifest["actors"][0]["name"].as_str().unwrap();
+    let snapshot = ActorSnapshot {
+        actor_id: 42,
+        sequence: 3,
+        activation_epoch: 2,
+        schema_name: Some(actor_name.into()),
+        state: [("count".into(), PersistedValue::Int(91))].into(),
+        ..ActorSnapshot::default()
+    };
+    std::fs::write(
+        dir.join("snapshot.json"),
+        serde_json::to_vec(&snapshot).unwrap(),
+    )
+    .unwrap();
+    let out = run_nula(
+        &dir,
+        &["durable", "inspect", "snapshot.json", "--candidate", file],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["snapshot"]["activation_epoch"], 2);
+    assert!(report["snapshot"].get("state").is_none());
+    assert_eq!(report["candidate"]["artifact"]["artifact_id"], id);
+    assert_eq!(report["candidate"]["durable_actor"]["name"], actor_name);
+    assert_eq!(report["exact_replay"]["status"], "blocked");
+    assert_eq!(
+        report["exact_replay"]["reason"],
+        "snapshot_has_no_artifact_pin"
+    );
+
+    write_temp(
+        &dir,
+        "src/main.nula",
+        r#"
+persistent actor Counter {
+    version: 2
+    state durable count: Int = 0
+    behavior get() { self.count }
+    migration from 1 to 2 { state => { 0 } }
+}
+fn main() = 1
+"#,
+    );
+    let build = run_nula(&dir, &["build", "--json"]);
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let archived_path = archived.to_str().unwrap();
+    let out = run_nula(
+        &dir,
+        &["artifact", "inspect", file, "--previous", archived_path],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let upgrade: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(upgrade["structural_preflight"], "migration_required");
+    assert_eq!(upgrade["required_migrations"][0]["steps"][0]["from"], 1);
+    assert_eq!(upgrade["required_migrations"][0]["steps"][0]["to"], 2);
+    assert_eq!(upgrade["migration_identity"], "topology-only");
+    let out = run_nula(
+        &dir,
+        &["artifact", "inspect", archived_path, "--previous", file],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let downgrade: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(downgrade["structural_preflight"], "blocked");
+    assert!(downgrade["reason"].as_str().unwrap().contains("downgrade"));
+
+    let other_id = if id == "00".repeat(32) {
+        "11".repeat(32)
+    } else {
+        "00".repeat(32)
+    };
+    let mislabeled = dir.join(format!("history/{other_id}.nbc"));
+    std::fs::copy(&archived, &mislabeled).unwrap();
+    std::fs::copy(
+        archived.with_extension("behavior.json"),
+        mislabeled.with_extension("behavior.json"),
+    )
+    .unwrap();
+    let out = run_nula(
+        &dir,
+        &["artifact", "inspect", "--store", "history", &other_id],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("artifact ID mismatch"));
+
+    std::fs::write(archived, b"not the original bytecode").unwrap();
+    let out = run_nula(&dir, &["artifact", "inspect", "--store", "history", id]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("digest mismatch"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn nula_build_json_type_error_forwards_diagnostics() {
     let dir = temp_dir("buildbad");
     scaffold_package(&dir, "fn main() = countr + 1\n", &[]);

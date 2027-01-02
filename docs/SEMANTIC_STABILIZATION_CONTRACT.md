@@ -119,6 +119,26 @@ Recovery must follow exactly one path:
 
 Missing historical code, ambiguous identity, corrupt history, stale activation epochs, incompatible schemas, and unknown protocol behavior are errors, never implicit coercions.
 
+### Read-only inspection
+
+`nulang nula artifact inspect app.nbc` reads the sibling `app.behavior.json`
+and checks that its digest matches the bytecode. For historical lookup, keep
+the pair as `<artifact-id>.nbc` and `<artifact-id>.behavior.json` under a
+local archive directory and run `nulang nula artifact inspect --store DIR ID`.
+The lookup checks the requested artifact ID and verifies the sidecar's digest
+against the bytecode. Pass `--digest blake3:…` to require a specific historical
+byte representation when you have an independently recorded digest.
+
+`nulang nula artifact inspect new.nbc --previous old.nbc` reports structural
+compatibility and the declared migration steps, or the reason preflight is
+blocked. Migration identity in the current manifest covers topology only.
+
+`nulang nula durable inspect snapshot.json --candidate app.nbc` reports
+snapshot metadata and the candidate's matching durable schema when available.
+Current snapshots lack an artifact pin, so the report marks exact replay as
+blocked even when the candidate declares an actor with the same schema name.
+These commands never start an activation or run a migration.
+
 ## External-effect contract
 
 Durability does not imply exactly-once execution against arbitrary external systems.
@@ -134,6 +154,13 @@ For durable external effects, Nulang should provide:
 - activation fencing so stale writers cannot commit receipts.
 
 Claims stronger than effectively-once observation require participation from the external provider or a stronger transaction protocol.
+
+The receipt epoch check can be run with
+`cargo test --locked --no-default-features --lib runtime::cluster_dst_trace_tests::receipt_model -- --nocapture`.
+It explores ordered completion attempts for one prepared effect, at most two
+activation epochs, and one attempt per epoch against `MemoryStore`. The
+report includes the search depth and whether the model was exhausted. If an
+invariant fails, it emits the shortest failing trace within those bounds.
 
 ## Web/mobile scope during stabilization
 

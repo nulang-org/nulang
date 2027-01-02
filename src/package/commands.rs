@@ -86,6 +86,8 @@ pub fn run(args: &[String]) -> NuResult<()> {
             cmd_new_styled(path_arg, template, style)
         }
         Some("init") => cmd_init(),
+        Some("artifact") => super::inspection::inspect_artifact(&args[1..]),
+        Some("durable") => super::inspection::inspect_durable(&args[1..]),
         Some("build") => {
             let web = args.get(1).map(String::as_str) == Some("--web");
             if web {
@@ -276,7 +278,7 @@ pub fn run(args: &[String]) -> NuResult<()> {
 
         Some(other) => Err(NuError::PackageError {
             msg: format!(
-                "unknown nula subcommand '{}' (expected new, init, build, build-wasm, test, run, add, remove, publish, deploy, watch, doc, list, or clean)",
+                "unknown nula subcommand '{}' (expected new, init, build, build-wasm, test, run, add, remove, publish, deploy, watch, doc, list, clean, artifact, or durable)",
                 other
             ),
             span: Span::default(),
@@ -300,6 +302,12 @@ fn print_usage() {
     println!("  init          Scaffold a new package in the current directory");
     println!("  build         Build .nbc + RFC 0020 behavior sidecar in .nula/dist/");
     println!("  build-wasm    Build package to .wasm + .cwasm in .nula/dist/");
+    println!("  artifact inspect <file.nbc>   Show the verified behavior manifest");
+    println!("                --previous <file.nbc>  Run structural migration preflight");
+    println!("  artifact inspect --store <dir> <artifact-id> [--digest <byte-digest>]");
+    println!("                Look up <dir>/<artifact-id>.nbc and its behavior sidecar");
+    println!("  durable inspect <snapshot.json> [--candidate <file.nbc>]");
+    println!("                Report exact-replay provenance and candidate schema metadata");
     println!("  test [--filter <substr>] [--verbose|-v] [--watch|-w]  Run .nula test files");
     println!("  run           Build and run the package entry point");
     println!("  run --watch   Build and re-run on source changes");
