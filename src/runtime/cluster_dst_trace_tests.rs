@@ -1,5 +1,7 @@
 //! Deterministic fault replay and trace shrinking against real Runtime nodes.
 
+mod receipt_model;
+
 use super::cluster_dst::DeterministicCluster;
 use super::{
     spawn, DurableTailPosition, DurableTransition, MemoryStore, PersistenceStore,
@@ -127,7 +129,7 @@ fn replay_receipt_crash(trace: &ReceiptCrashTrace) {
     let owner = cluster.node_mut(1);
     assert!(!owner.actors.contains_key(&ACTOR_ID));
     owner.persistence = store;
-    claim_receipt_actor(owner.persistence.as_mut(), ACTOR_ID, current_epoch);
+    claim_receipt_actor(owner.persistence.as_mut(), ACTOR_ID, current_epoch).unwrap();
     assert_eq!(owner.recover_actor(ACTOR_ID), Some(ACTOR_ID));
     assert_eq!(owner.actors[&ACTOR_ID].activation_epoch, current_epoch);
     cluster.run_rounds(after_restart);
@@ -194,11 +196,17 @@ fn replay_receipt_crash(trace: &ReceiptCrashTrace) {
     );
 }
 
-fn claim_receipt_actor(store: &mut dyn PersistenceStore, actor_id: u64, epoch: u64) {
+fn claim_receipt_actor(
+    store: &mut dyn PersistenceStore,
+    actor_id: u64,
+    epoch: u64,
+) -> std::io::Result<()> {
     // The test plays the placement layer. Commit the new owner and its
     // checkpoint atomically so recover_actor can restore the claimed epoch.
     let previous = store.latest_sequence(actor_id);
-    let mut snapshot = store.load_snapshot(actor_id).expect("actor checkpoint");
+    let mut snapshot = store
+        .load_snapshot(actor_id)
+        .ok_or_else(|| std::io::Error::new(ErrorKind::NotFound, "actor checkpoint missing"))?;
     snapshot.sequence = previous + 1;
     snapshot.activation_epoch = epoch;
     store
@@ -215,7 +223,7 @@ fn claim_receipt_actor(store: &mut dyn PersistenceStore, actor_id: u64, epoch: u
             durable_effects: vec![],
             outbox: vec![],
         })
-        .unwrap();
+        .map(|_| ())
 }
 
 fn addr(port: u16) -> SocketAddr {
