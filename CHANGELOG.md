@@ -1,4 +1,7 @@
 # Nulang Changelog
+### The REPL keeps its step cap when opened with options — 2027-01-02
+- **`nulang -v`, `nulang --color always` and other option-only runs that open the interactive REPL keep the 10M-step safety net again**, like plain `nulang` and `--repl`. The step cap change above lifted the cap for them too, so a runaway loop typed at that prompt never stopped. `--step-limit` and `NULANG_STEP_LIMIT` still set the cap there.
+
 ### No VM step cap for programs run from the CLI — 2027-01-01
 - **`nulang <file>`, `--eval`, `--bench`, `--watch` and piped stdin no longer stop a program after 10 million VM steps.** Long computations (the LangBench ports, for example) ran out of steps unless `NULANG_STEP_LIMIT` was raised. The REPL, LSP, DAP, fuzzers, tests and embedders that create a `VM` keep the 10M-step safety net.
 - **Add `--step-limit <N|none>`**, which wins over `NULANG_STEP_LIMIT`. Both now accept `0`, `none`, `off` or `unlimited` for no limit, and `_` digit separators.

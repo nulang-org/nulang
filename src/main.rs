@@ -1047,6 +1047,13 @@ fn main() {
         }
         return;
     }
+    // Options such as `-v` or `--color` with no program fall through to the
+    // interactive REPL here. The step cap was lifted above for program runs
+    // only, so put the REPL's safety net back (NULANG_STEP_LIMIT and
+    // `--step-limit` still win over it).
+    if opts.step_limit.is_none() {
+        VM::set_default_step_limit(Some(nulang::vm::DEFAULT_STEP_LIMIT));
+    }
     let mut repl = Repl::new();
     repl.run();
 }
