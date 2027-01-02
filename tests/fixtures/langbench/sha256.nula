@@ -1,0 +1,158 @@
+// Same algorithm as hbench 06_sha256/bench.c: SHA-256 of 128 x 1 MiB.
+// Nulang Int is a 48-bit two's-complement value, so 32-bit words are kept
+// in range by masking with 0xFFFFFFFF after each add and shift.
+fn rotr32(x: Int, n: Int) -> Int {
+    ((x >> n) ||| (x << (32 - n))) & 4294967295
+}
+
+fn compress(h: [Int], kk: [Int], w: [Int], blk: [Int], off: Int) -> Int {
+    let m = 4294967295
+    var i = 0
+    while i < 16 {
+        let o = off + i * 4
+        w[i] = (blk[o] << 24) ||| (blk[o + 1] << 16) ||| (blk[o + 2] << 8) ||| blk[o + 3]
+        i = i + 1
+    }
+    while i < 64 {
+        let w15 = w[i - 15]
+        let w2 = w[i - 2]
+        let s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3)
+        let s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >> 10)
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & m
+        i = i + 1
+    }
+    var a = h[0]
+    var b = h[1]
+    var c = h[2]
+    var d = h[3]
+    var e = h[4]
+    var f = h[5]
+    var g = h[6]
+    var hh = h[7]
+    i = 0
+    while i < 64 {
+        let s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+        let ch = (e & f) ^ ((m ^ e) & g)
+        let t1 = (hh + s1 + ch + kk[i] + w[i]) & m
+        let s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let t2 = (s0 + maj) & m
+        hh = g
+        g = f
+        f = e
+        e = (d + t1) & m
+        d = c
+        c = b
+        b = a
+        a = (t1 + t2) & m
+        i = i + 1
+    }
+    h[0] = (h[0] + a) & m
+    h[1] = (h[1] + b) & m
+    h[2] = (h[2] + c) & m
+    h[3] = (h[3] + d) & m
+    h[4] = (h[4] + e) & m
+    h[5] = (h[5] + f) & m
+    h[6] = (h[6] + g) & m
+    h[7] = (h[7] + hh) & m
+    0
+}
+
+// st = [buf_len, total_len]
+fn update(h: [Int], kk: [Int], w: [Int], buf: [Int], st: [Int], data: [Int], len: Int) -> Int {
+    st[1] = st[1] + len
+    var off = 0
+    if st[0] > 0 then {
+        let need = 64 - st[0]
+        let take = if len < need then len else need
+        var i = 0
+        while i < take {
+            buf[st[0] + i] = data[i]
+            i = i + 1
+        }
+        st[0] = st[0] + take
+        off = take
+        if st[0] == 64 then {
+            compress(h, kk, w, buf, 0)
+            st[0] = 0
+        } else { unit }
+    } else { unit }
+    while off + 64 <= len {
+        compress(h, kk, w, data, off)
+        off = off + 64
+    }
+    if off < len then {
+        let rem = len - off
+        var i = 0
+        while i < rem {
+            buf[st[0] + i] = data[off + i]
+            i = i + 1
+        }
+        st[0] = st[0] + rem
+    } else { unit }
+    0
+}
+
+fn hex2(b: Int, digits: [String]) -> String { digits[b >> 4] + digits[b & 15] }
+
+fn run_sha256(chunk_len: Int, rounds: Int) -> Int {
+    let kk = [
+        1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221,
+        3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580,
+        3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986,
+        2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895,
+        666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037,
+        2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344,
+        430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779,
+        1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298
+    ]
+    let h = [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225]
+    let w = perform Array.new(64, 0)
+    let buf = perform Array.new(64, 0)
+    let st = [0, 0]
+    let chunk = perform Array.new(chunk_len, 0)
+    var i = 0
+    while i < chunk_len {
+        chunk[i] = ((i * 31 + 17) ^ (i >> 7)) & 255
+        i = i + 1
+    }
+    var r = 0
+    while r < rounds {
+        update(h, kk, w, buf, st, chunk, chunk_len)
+        r = r + 1
+    }
+    // finish
+    let bits = st[1] * 8
+    buf[st[0]] = 128
+    st[0] = st[0] + 1
+    if st[0] > 56 then {
+        while st[0] < 64 {
+            buf[st[0]] = 0
+            st[0] = st[0] + 1
+        }
+        compress(h, kk, w, buf, 0)
+        st[0] = 0
+    } else { unit }
+    while st[0] < 56 {
+        buf[st[0]] = 0
+        st[0] = st[0] + 1
+    }
+    i = 0
+    while i < 8 {
+        let sh = 56 - i * 8
+        buf[56 + i] = if sh >= 48 then 0 else (bits >> sh) & 255
+        i = i + 1
+    }
+    compress(h, kk, w, buf, 0)
+    let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    var out = "RESULT="
+    i = 0
+    while i < 8 {
+        let v = h[i]
+        out = out + hex2((v >> 24) & 255, digits) + hex2((v >> 16) & 255, digits) + hex2((v >> 8) & 255, digits) + hex2(v & 255, digits)
+        i = i + 1
+    }
+    perform IO.print(out)
+    h[0]
+}
+run_sha256(1048576, 128)

@@ -2,6 +2,15 @@
 ### Loopback-only NATS gateway for Fabric — 2026-12-25
 - **Add `fabric_gateway_start` / `_poll` / `_listen` / `_take` and `fabric_publish_bytes`**: NATS core publish, subscribe, queue groups and request/reply for programs on the same machine. Off until started, loopback addresses only, no authentication. Client messages are not delivered to actors. See `docs/FABRIC_NATS_GATEWAY.md`.
 
+### No VM step cap for programs run from the CLI — 2027-01-01
+- **`nulang <file>`, `--eval`, `--bench`, `--watch` and piped stdin no longer stop a program after 10 million VM steps.** Long computations (the LangBench ports, for example) ran out of steps unless `NULANG_STEP_LIMIT` was raised. The REPL, LSP, DAP, fuzzers, tests and embedders that create a `VM` keep the 10M-step safety net.
+- **Add `--step-limit <N|none>`**, which wins over `NULANG_STEP_LIMIT`. Both now accept `0`, `none`, `off` or `unlimited` for no limit, and `_` digit separators.
+- **Breaking for scripts that relied on the cap to stop a runaway loop:** set `NULANG_STEP_LIMIT=10000000` or pass `--step-limit 10000000` to restore it. Embedders can call `VM::set_default_step_limit` / `VM::set_step_limit_override`.
+
+### Five more LangBench ports run natively — 2027-01-01
+- **FFT, raytrace, SHA-256, BLAKE3 and binary trees** join sieve, nbody and matmul as fixtures in `tests/fixtures/langbench/`, with bytecode-vs-native parity tests at reduced sizes. At full size each prints the exact `RESULT=` line hbench expects, on the VM and with `--backend native`.
+- **Native timings on a 4-vCPU cloud VM against gcc -O3:** sieve 5.3x, FFT 7.8x, binary trees 14.4x, SHA-256 14.7x, nbody 15.9x, matmul 26.6x, BLAKE3 48x and raytrace 53x slower than C, about 18x as a geometric mean of the eight. No language change.
+
 ### Type checker no longer overflows the stack on recursive variants — 2027-01-01
 - **A recursive function that passes its own result straight to a constructor of a recursive type now type-checks.** For `type Tree = Leaf | Node((Tree, Tree))`, a function such as `fn mk(d: Int) -> Tree { if d > 0 then Node((mk(d - 1), mk(d - 1))) else Leaf }` crashed `nulang` (and `--check`) with a stack overflow, because unification bound the inner `Tree` variable to an unrolling of itself. Binding through the extra `let` that worked around it is no longer needed.
 - Wrong payloads are still rejected (`Node((1, Leaf))`, a branch returning `Int`), and a value that would have to contain itself, such as `if b then x else Some(x)`, is now an infinite-type error instead of a stack overflow. Found while porting LangBench's binary-trees workload.

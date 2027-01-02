@@ -1,0 +1,176 @@
+// Same algorithm as hbench 14_blake3/bench.c: BLAKE3 of 128 x 1 MiB,
+// 1 KiB chunks merged through a chaining-value stack. 32-bit words are
+// kept in range by masking with 0xFFFFFFFF after each add and shift.
+fn rotr32(x: Int, n: Int) -> Int {
+    ((x >> n) ||| (x << (32 - n))) & 4294967295
+}
+
+fn g_fn(st: [Int], a: Int, b: Int, c: Int, d: Int, mx: Int, my: Int) -> Int {
+    let m = 4294967295
+    st[a] = (st[a] + st[b] + mx) & m
+    st[d] = rotr32(st[d] ^ st[a], 16)
+    st[c] = (st[c] + st[d]) & m
+    st[b] = rotr32(st[b] ^ st[c], 12)
+    st[a] = (st[a] + st[b] + my) & m
+    st[d] = rotr32(st[d] ^ st[a], 8)
+    st[c] = (st[c] + st[d]) & m
+    st[b] = rotr32(st[b] ^ st[c], 7)
+    0
+}
+
+// cv: 8 words at cv[cvo..]; words: 16 words; out: 16 words.
+fn compress(cv: [Int], cvo: Int, words: [Int], counter: Int, block_len: Int, flags: Int,
+            out: [Int], st: [Int], msg: [Int], tmp: [Int], iv: [Int], perm: [Int]) -> Int {
+    var i = 0
+    while i < 8 {
+        st[i] = cv[cvo + i]
+        i = i + 1
+    }
+    st[8] = iv[0]
+    st[9] = iv[1]
+    st[10] = iv[2]
+    st[11] = iv[3]
+    st[12] = counter & 4294967295
+    st[13] = (counter >> 32) & 4294967295
+    st[14] = block_len
+    st[15] = flags
+    i = 0
+    while i < 16 {
+        msg[i] = words[i]
+        i = i + 1
+    }
+    var r = 0
+    while r < 7 {
+        g_fn(st, 0, 4, 8, 12, msg[0], msg[1])
+        g_fn(st, 1, 5, 9, 13, msg[2], msg[3])
+        g_fn(st, 2, 6, 10, 14, msg[4], msg[5])
+        g_fn(st, 3, 7, 11, 15, msg[6], msg[7])
+        g_fn(st, 0, 5, 10, 15, msg[8], msg[9])
+        g_fn(st, 1, 6, 11, 12, msg[10], msg[11])
+        g_fn(st, 2, 7, 8, 13, msg[12], msg[13])
+        g_fn(st, 3, 4, 9, 14, msg[14], msg[15])
+        if r < 6 then {
+            i = 0
+            while i < 16 {
+                tmp[i] = msg[perm[i]]
+                i = i + 1
+            }
+            i = 0
+            while i < 16 {
+                msg[i] = tmp[i]
+                i = i + 1
+            }
+        } else { unit }
+        r = r + 1
+    }
+    i = 0
+    while i < 8 {
+        out[i] = st[i] ^ st[i + 8]
+        out[i + 8] = st[i + 8] ^ cv[cvo + i]
+        i = i + 1
+    }
+    0
+}
+
+fn run_blake3(buf_len: Int, reps: Int) -> Int {
+    let iv = [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225]
+    let perm = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+    let st = perform Array.new(16, 0)
+    let msg = perform Array.new(16, 0)
+    let tmp = perform Array.new(16, 0)
+    let words = perform Array.new(16, 0)
+    let out = perform Array.new(16, 0)
+    let cv = perform Array.new(8, 0)
+    let new_cv = perform Array.new(8, 0)
+    let cv_stack = perform Array.new(54 * 8, 0)
+    let buf = perform Array.new(buf_len, 0)
+    var i = 0
+    while i < buf_len {
+        buf[i] = ((i * 31 + 17) ^ (i >> 7)) & 255
+        i = i + 1
+    }
+    let total = (buf_len >> 10) * reps
+    var stack_len = 0
+    var chunk_counter = 0
+    var rep = 0
+    while rep < reps {
+        var off = 0
+        while off < buf_len {
+            // hash_chunk_1024
+            i = 0
+            while i < 8 {
+                cv[i] = iv[i]
+                i = i + 1
+            }
+            var b = 0
+            while b < 16 {
+                let bp = off + b * 64
+                i = 0
+                while i < 16 {
+                    let p = bp + i * 4
+                    words[i] = buf[p] ||| (buf[p + 1] << 8) ||| (buf[p + 2] << 16) ||| (buf[p + 3] << 24)
+                    i = i + 1
+                }
+                var fl = 0
+                if b == 0 then { fl = fl ||| 1 } else { unit }
+                if b == 15 then { fl = fl ||| 2 } else { unit }
+                compress(cv, 0, words, chunk_counter, 64, fl, out, st, msg, tmp, iv, perm)
+                i = 0
+                while i < 8 {
+                    cv[i] = out[i]
+                    i = i + 1
+                }
+                b = b + 1
+            }
+            i = 0
+            while i < 8 {
+                new_cv[i] = cv[i]
+                i = i + 1
+            }
+            chunk_counter = chunk_counter + 1
+            var total_chunks = chunk_counter
+            while (total_chunks & 1) == 0 {
+                stack_len = stack_len - 1
+                i = 0
+                while i < 8 {
+                    words[i] = cv_stack[stack_len * 8 + i]
+                    words[8 + i] = new_cv[i]
+                    i = i + 1
+                }
+                var fl = 4
+                if total_chunks == total && stack_len == 0 then { fl = fl ||| 8 } else { unit }
+                compress(iv, 0, words, 0, 64, fl, out, st, msg, tmp, iv, perm)
+                i = 0
+                while i < 8 {
+                    new_cv[i] = out[i]
+                    i = i + 1
+                }
+                total_chunks = total_chunks >> 1
+            }
+            i = 0
+            while i < 8 {
+                cv_stack[stack_len * 8 + i] = new_cv[i]
+                i = i + 1
+            }
+            stack_len = stack_len + 1
+            off = off + 1024
+        }
+        rep = rep + 1
+    }
+    let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    var res = "RESULT="
+    i = 0
+    while i < 8 {
+        let w = cv_stack[i]
+        var k = 0
+        while k < 4 {
+            let byte = (w >> (k * 8)) & 255
+            res = res + digits[byte >> 4] + digits[byte & 15]
+            k = k + 1
+        }
+        i = i + 1
+    }
+    perform IO.print(res)
+    cv_stack[0]
+}
+run_blake3(1048576, 128)

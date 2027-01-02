@@ -33,6 +33,8 @@
 //!   --version, -V            Print version and exit
 //!   -v, --verbose            Show bytecode and AST
 //!   --bench [N]             Benchmark: run N times (default 10), print min/mean/median/max
+//!   --step-limit <N|none>    VM instruction budget for this run (default: none for
+//!                            script runs; NULANG_STEP_LIMIT also works)
 //!   --color auto|always|never  Colorize error output (default: auto)
 //!   -h, --help               Show this help message
 use mimalloc::MiMalloc;
@@ -109,6 +111,9 @@ fn main() {
                 .expect("Failed to read stdin");
             let opts = Options::default();
             let use_color = color_enabled(&opts);
+            // Script runs have no step cap by default, like other language
+            // CLIs; NULANG_STEP_LIMIT still sets one.
+            VM::set_default_step_limit(None);
             if let Err(e) = run_source(
                 &source,
                 None,
@@ -309,6 +314,23 @@ fn main() {
             "--lsp" => opts.lsp = true,
             "--dap" => opts.dap = true,
             "--doc" => opts.doc = true,
+            "--step-limit" => {
+                match args
+                    .get(i + 1)
+                    .and_then(|v| nulang::vm::parse_step_limit(v))
+                {
+                    Some(n) => {
+                        opts.step_limit = Some(n);
+                        i += 1;
+                    }
+                    None => {
+                        eprintln!(
+                            "Error: --step-limit requires a step count, or 0 / none for no limit"
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
             "--backend" => {
                 if i + 1 < args.len() {
                     opts.backend = args[i + 1].clone();
@@ -536,6 +558,7 @@ fn main() {
                     "--dap",
                     "--doc",
                     "--backend",
+                    "--step-limit",
                     "--out",
                     "--emit-nbc",
                     "--emit-behavior-manifest",
@@ -583,6 +606,15 @@ fn main() {
 
     // Resolve color mode once after all args are parsed.
     let use_color = color_enabled(&opts);
+    // VM step budget. Running a program from the CLI (a file, --eval,
+    // --bench, --watch) has no cap by default, like python or node; the
+    // REPL, LSP/DAP, fuzzers and embedders keep the 10M-step safety net
+    // unless NULANG_STEP_LIMIT says otherwise. `--step-limit` wins over both.
+    if let Some(n) = opts.step_limit {
+        VM::set_step_limit_override(Some(n));
+    } else if !opts.repl && !opts.lsp && !opts.dap {
+        VM::set_default_step_limit(None);
+    }
     // Wave D4: --iso-arena enables the VM's per-activation arena path for
     // every VM created in this process (the VM also honors the env var
     // directly; set_var keeps runtimes that construct VMs internally in
@@ -1057,6 +1089,8 @@ struct Options {
     /// `nulang::json_diagnostics` for the schema).
     json: bool,
     bench_count: Option<usize>,
+    /// `--step-limit`: VM instruction budget (usize::MAX = none).
+    step_limit: Option<usize>,
     /// Start a Prometheus-format metrics server on this port.
     metrics_port: Option<u16>,
     ffi_sandbox: bool,
@@ -1107,6 +1141,7 @@ impl Default for Options {
             all_errors: false,
             json: false,
             bench_count: None,
+            step_limit: None,
             metrics_port: None,
             ffi_sandbox: false,
             iso_arena: false,
@@ -1184,6 +1219,7 @@ fn print_help() {
     println!("  --json           Emit machine-readable JSON diagnostics on stdout");
     println!("  --deny-warnings  Treat warnings (e.g. RFC 0015 deprecations) as errors");
     println!("  --bench [N]      Benchmark: run N times (default 10), print timing stats");
+    println!("  --step-limit <N> VM step budget; 0 or none = no limit (default for scripts)");
     println!("  fmt [--check] [<file>]  Format file(s); no file → all src/**/*.nula");
     println!("  -v, --verbose    Show bytecode and AST");
     println!("  --metrics-port <N>  Start Prometheus metrics server on port N");
